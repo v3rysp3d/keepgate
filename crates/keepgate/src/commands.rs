@@ -1,0 +1,327 @@
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
+
+use anyhow::Context as _;
+use keepgate_audit::AuditLog;
+use keepgate_core::{Decision, ToolCall};
+use keepgate_policy::{Config, Policy, PolicyError};
+use keepgate_proxy::Mediator;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{
+    cli::{AuditCommand, Cli, Command, PolicyCommand, RunArgs},
+    exit,
+};
+
+pub(crate) fn dispatch(cli: Cli) -> u8 {
+    let result = match cli.command {
+        Command::Run(args) => run(args),
+        Command::Policy(PolicyCommand::Check { config }) => policy_check(&config),
+        Command::Policy(PolicyCommand::Explain { config, call }) => policy_explain(&config, &call),
+        Command::Audit(AuditCommand::Verify { path }) => audit_verify(&path),
+    };
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("keepgate: {error:#}");
+            exit::FAILURE
+        }
+    }
+}
+
+/// Report an invalid policy and give the exit code for it.
+fn policy_failure(path: &Path, error: &PolicyError) -> u8 {
+    eprintln!("keepgate: {}: {error}", path.display());
+    exit::POLICY
+}
+
+fn run(args: RunArgs) -> anyhow::Result<u8> {
+    // Fail closed: everything that can be wrong with the configuration is
+    // found before the server is started.
+    let (policy, audit_path) = match &args.config {
+        Some(path) => match Config::load(path) {
+            Ok(config) => (config.policy, config.audit.path),
+            Err(error) => {
+                eprintln!("keepgate: not starting the server: the policy is invalid");
+                return Ok(policy_failure(path, &error));
+            }
+        },
+        None => {
+            eprintln!("keepgate: no policy file given (--config); forwarding everything");
+            (Policy::allow_all(), None)
+        }
+    };
+    let audit = match args.audit_log.or(audit_path) {
+        Some(path) => {
+            let path = expand_home(&path);
+            Some(AuditLog::open(&path).context("not starting the server")?)
+        }
+        None => {
+            eprintln!("keepgate: no audit log configured; decisions are enforced but not recorded");
+            None
+        }
+    };
+    let mediator = Mediator::new(args.server, policy, audit);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?;
+    runtime.block_on(keepgate_proxy::run_wrapped(
+        &args.command,
+        mediator,
+        shutdown_signal(),
+    ))?;
+    Ok(exit::SUCCESS)
+}
+
+/// Completes when the process is asked to stop.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut interrupt), Ok(mut terminate)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Replace a leading `~/` with the user's home directory.
+fn expand_home(path: &Path) -> PathBuf {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match (path.strip_prefix("~"), home) {
+        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => path.to_owned(),
+    }
+}
+
+fn policy_check(path: &Path) -> anyhow::Result<u8> {
+    match Config::load(path) {
+        Ok(config) => {
+            let policy = &config.policy;
+            let defaults = policy.defaults();
+            println!("{}: ok", path.display());
+            println!("  rules:    {}", policy.rule_count());
+            println!(
+                "  default:  {} (when no human can be asked: {})",
+                defaults.decision,
+                match defaults.on_ask_unavailable {
+                    keepgate_policy::AskFallback::Deny => "deny",
+                    keepgate_policy::AskFallback::Allow => "allow",
+                }
+            );
+            println!("  policy:   {}", policy.hash());
+            Ok(exit::SUCCESS)
+        }
+        Err(error) => Ok(policy_failure(path, &error)),
+    }
+}
+
+/// The `--call` argument of `policy explain`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallSpec {
+    server: String,
+    tool: String,
+    #[serde(default)]
+    arguments: serde_json::Map<String, Value>,
+}
+
+fn policy_explain(path: &Path, call: &str) -> anyhow::Result<u8> {
+    let config = match Config::load(path) {
+        Ok(config) => config,
+        Err(error) => return Ok(policy_failure(path, &error)),
+    };
+    let call: CallSpec = serde_json::from_str(call)
+        .context(r#"--call must be JSON like {"server": "fs", "tool": "read_file", "arguments": {"path": "/tmp/x"}}"#)?;
+    print!("{}", explain(&config.policy, &call));
+    Ok(exit::SUCCESS)
+}
+
+fn explain(policy: &Policy, call: &CallSpec) -> String {
+    let arguments = Value::Object(call.arguments.clone());
+    let verdict = policy.evaluate(&ToolCall {
+        server: &call.server,
+        tool: &call.tool,
+        arguments: &arguments,
+    });
+
+    let mut out = String::new();
+    // Writing to a String cannot fail.
+    let _ = writeln!(out, "decision: {}", verdict.decision);
+    if verdict.is_default() {
+        let _ = writeln!(out, "  no rule matched; the default applies");
+    }
+    let width = verdict
+        .matched
+        .iter()
+        .map(|rule| rule.id.len())
+        .max()
+        .unwrap_or(0);
+    let beaten: Vec<&str> = [Decision::Ask, Decision::Allow]
+        .into_iter()
+        .filter(|other| {
+            *other < verdict.decision && verdict.matched.iter().any(|rule| rule.decision == *other)
+        })
+        .map(Decision::as_str)
+        .collect();
+    for rule in &verdict.matched {
+        let _ = write!(out, "  matched  {:width$}  {:5}", rule.id, rule.decision);
+        if rule.decision == verdict.decision {
+            let _ = write!(out, "  <- wins");
+            if !beaten.is_empty() {
+                let _ = write!(out, " ({} > {})", verdict.decision, beaten.join(" > "));
+            }
+        }
+        let _ = writeln!(out);
+    }
+    if let Some(reason) = verdict.reason() {
+        let _ = writeln!(out, "reason: {reason}");
+    }
+    if verdict.decision == Decision::Ask {
+        let _ = writeln!(
+            out,
+            "note: this version has no approval channel, so `ask` is treated as `{}` (defaults.on_ask_unavailable)",
+            match policy.defaults().on_ask_unavailable {
+                keepgate_policy::AskFallback::Deny => "deny",
+                keepgate_policy::AskFallback::Allow => "allow",
+            }
+        );
+    }
+    if policy.is_denied_outright(&call.server, &call.tool) {
+        let _ = writeln!(
+            out,
+            "note: this tool is denied whatever its arguments, so it is hidden from tools/list"
+        );
+    }
+    out
+}
+
+fn audit_verify(path: &Path) -> anyhow::Result<u8> {
+    match keepgate_audit::verify_file(path) {
+        Ok(verified) => {
+            println!("{}: ok", path.display());
+            println!("  records:  {}", verified.records);
+            println!("  head:     {}", verified.head);
+            println!(
+                "The chain is intact. A truncated log also verifies: to detect truncation, keep \
+                 the head hash somewhere this user cannot write and compare it later."
+            );
+            Ok(exit::SUCCESS)
+        }
+        Err(keepgate_audit::VerifyError::Io(error)) => {
+            Err(error).with_context(|| format!("cannot read {}", path.display()))
+        }
+        Err(error) => {
+            eprintln!("keepgate: {}: verification FAILED: {error}", path.display());
+            Ok(exit::AUDIT)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POLICY: &str = r#"
+        version = 1
+        [[rule]]
+        id = "fs-reads"
+        match = { server = "fs", tool = "read_*" }
+        decision = "allow"
+        [[rule]]
+        id = "fs-never-dotfiles"
+        match = { server = "fs" }
+        args = [{ pointer = "/path", glob = "**/.ssh/**" }]
+        decision = "deny"
+        reason = "credential paths are never readable or writable through the gateway"
+        [[rule]]
+        id = "no-shell"
+        match = { tool = "run_shell" }
+        decision = "deny"
+    "#;
+
+    fn explain_call(call: &str) -> String {
+        let policy = Config::from_toml(POLICY).unwrap().policy;
+        explain(&policy, &serde_json::from_str(call).unwrap())
+    }
+
+    #[test]
+    fn explain_shows_every_match_and_the_winner() {
+        assert_eq!(
+            explain_call(
+                r#"{"server":"fs","tool":"read_file","arguments":{"path":"/home/me/.ssh/id_ed25519"}}"#
+            ),
+            "decision: deny\n\
+             \x20 matched  fs-reads           allow\n\
+             \x20 matched  fs-never-dotfiles  deny   <- wins (deny > allow)\n\
+             reason: credential paths are never readable or writable through the gateway\n"
+        );
+    }
+
+    #[test]
+    fn explain_a_single_match() {
+        assert_eq!(
+            explain_call(r#"{"server":"fs","tool":"read_file","arguments":{"path":"/tmp/a"}}"#),
+            "decision: allow\n\x20 matched  fs-reads  allow  <- wins\n"
+        );
+    }
+
+    #[test]
+    fn explain_the_default_and_the_ask_fallback() {
+        assert_eq!(
+            explain_call(r#"{"server":"fs","tool":"write_file"}"#),
+            "decision: ask\n\
+             \x20 no rule matched; the default applies\n\
+             note: this version has no approval channel, so `ask` is treated as `deny` (defaults.on_ask_unavailable)\n"
+        );
+    }
+
+    #[test]
+    fn explain_notes_a_hidden_tool() {
+        let out = explain_call(r#"{"server":"gh","tool":"run_shell"}"#);
+        assert!(out.starts_with("decision: deny\n"), "{out}");
+        assert!(out.ends_with("so it is hidden from tools/list\n"), "{out}");
+    }
+
+    #[test]
+    fn home_is_expanded_only_as_a_leading_component() {
+        let home = PathBuf::from(
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .unwrap(),
+        );
+        assert_eq!(
+            expand_home(Path::new("~/state/audit.jsonl")),
+            home.join("state/audit.jsonl")
+        );
+        assert_eq!(
+            expand_home(Path::new("/var/log/~/audit.jsonl")),
+            Path::new("/var/log/~/audit.jsonl")
+        );
+        assert_eq!(
+            expand_home(Path::new("~user/audit.jsonl")),
+            Path::new("~user/audit.jsonl")
+        );
+        assert_eq!(
+            expand_home(Path::new("relative.jsonl")),
+            Path::new("relative.jsonl")
+        );
+    }
+}

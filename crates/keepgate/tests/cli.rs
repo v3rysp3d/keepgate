@@ -1,0 +1,434 @@
+//! Tests of the real `keepgate` binary: it is started as a child process, and
+//! in the wrap-mode tests it in turn starts the demo server as its own child.
+#![allow(clippy::unwrap_used, reason = "tests fail by panicking")]
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use rmcp::{
+    ServiceExt,
+    model::{CallToolRequestParams, CallToolResult},
+    transport::TokioChildProcess,
+};
+use serde_json::{Value, json};
+
+const KEEPGATE: &str = env!("CARGO_BIN_EXE_keepgate");
+
+/// The demo server, which Cargo builds next to the test binaries.
+fn demo_server() -> PathBuf {
+    let name = format!("demo-server{}", std::env::consts::EXE_SUFFIX);
+    let path = Path::new(KEEPGATE)
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join(name);
+    assert!(
+        path.exists(),
+        "{} is missing; run the whole test suite (`cargo test`) so the example is built",
+        path.display()
+    );
+    path
+}
+
+fn example_policy() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/keepgate.toml")
+}
+
+fn keepgate(args: &[&str]) -> Output {
+    Command::new(KEEPGATE)
+        .args(args)
+        .output()
+        .expect("keepgate runs")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn call(tool: &'static str, arguments: Value) -> CallToolRequestParams {
+    CallToolRequestParams::new(tool).with_arguments(arguments.as_object().cloned().unwrap())
+}
+
+fn text(result: &CallToolResult) -> String {
+    serde_json::to_value(result).unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The whole slice in one session: a real MCP client talks to the demo
+/// server through `keepgate run`, with the example policy and an audit log.
+#[tokio::test]
+async fn wrap_mode_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("audit.jsonl");
+
+    let mut command = tokio::process::Command::new(KEEPGATE);
+    command
+        .args(["run", "--server", "notes", "--config"])
+        .arg(example_policy())
+        .arg("--audit-log")
+        .arg(&audit)
+        .arg("--")
+        .arg(demo_server());
+    let client = ().serve(TokioChildProcess::new(command).unwrap()).await.expect("initialize");
+
+    // initialize went end to end.
+    let server = client.peer_info().expect("server info");
+    assert_eq!(
+        server.instructions.as_deref(),
+        Some("A demo notes server for keepgate")
+    );
+
+    // tools/list: the tool the policy denies outright is hidden.
+    let tools = client.list_tools(None).await.unwrap();
+    let names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    assert_eq!(names, ["list_notes", "read_note", "write_note"]);
+
+    // tools/call: allowed.
+    let result = client
+        .call_tool(call("read_note", json!({ "path": "notes/todo.md" })))
+        .await
+        .unwrap();
+    assert_eq!(text(&result), "- ship keepgate");
+    assert_eq!(result.is_error, Some(false));
+
+    // tools/call: denied by argument.
+    let result = client
+        .call_tool(call("read_note", json!({ "path": "notes/.env" })))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        text(&result).contains("(rule never-dotfiles)"),
+        "{}",
+        text(&result)
+    );
+    assert!(!text(&result).contains("not-a-real-key"));
+
+    // tools/call: a hidden tool cannot be called by name either.
+    let result = client
+        .call_tool(call("delete_all_notes", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert!(text(&result).contains("(rule no-mass-deletion)"));
+    // The notes are still there, so the deletion never reached the server.
+    let result = client
+        .call_tool(call("list_notes", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(text(&result), "notes/.env\nnotes/todo.md");
+
+    // tools/call: no rule matches, so the default (ask) applies, and with
+    // nobody to ask the call is blocked.
+    let result = client
+        .call_tool(call(
+            "write_note",
+            json!({ "path": "elsewhere/x", "content": "hi" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        text(&result).contains("needs human approval"),
+        "{}",
+        text(&result)
+    );
+
+    // Closing the client ends keepgate, which ends the server.
+    client.cancel().await.unwrap();
+
+    // The audit log verifies...
+    let output = keepgate(&["audit", "verify", audit.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("records:  8"),
+        "{}",
+        stdout(&output)
+    );
+
+    // ...and stops verifying once a record is edited.
+    let log = std::fs::read_to_string(&audit).unwrap();
+    assert_eq!(log.matches("\"action\":\"blocked\"").count(), 3);
+    std::fs::write(
+        &audit,
+        log.replacen("\"action\":\"blocked\"", "\"action\":\"forwarded\"", 1),
+    )
+    .unwrap();
+    let output = keepgate(&["audit", "verify", audit.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(4));
+    assert!(
+        stderr(&output).contains("verification FAILED"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("hash does not match"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// With no policy file, `keepgate run` is a transparent pass-through.
+#[tokio::test]
+async fn wrap_mode_without_a_policy_forwards_everything() {
+    let mut command = tokio::process::Command::new(KEEPGATE);
+    command.arg("run").arg("--").arg(demo_server());
+    let client = ().serve(TokioChildProcess::new(command).unwrap()).await.expect("initialize");
+
+    let tools = client.list_tools(None).await.unwrap();
+    assert_eq!(tools.tools.len(), 4);
+    let result = client
+        .call_tool(call("read_note", json!({ "path": "notes/.env" })))
+        .await
+        .unwrap();
+    assert_eq!(text(&result), "API_KEY=not-a-real-key");
+    client.cancel().await.unwrap();
+}
+
+#[test]
+fn run_refuses_to_start_the_server_when_the_policy_is_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("keepgate.toml");
+    let marker = dir.path().join("server-was-started");
+    std::fs::write(
+        &policy,
+        "version = 1\n[scan.secrets]\nresults = \"redact\"\n",
+    )
+    .unwrap();
+
+    // If keepgate did start the "server", it would create the marker file.
+    let output = Command::new(KEEPGATE)
+        .args(["run", "--config"])
+        .arg(&policy)
+        .args(["--", "touch"])
+        .arg(&marker)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        stderr(&output).contains("not starting the server"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("unknown field `scan`"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "nothing but protocol goes to stdout"
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn run_reports_a_server_that_cannot_be_started() {
+    let output = keepgate(&["run", "--", "keepgate-test-no-such-program"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("cannot start the server `keepgate-test-no-such-program`"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn usage_errors_exit_with_2() {
+    for args in [&["run"][..], &["policy", "check"], &["frobnicate"]] {
+        let output = Command::new(KEEPGATE)
+            .args(args)
+            .env_remove("KEEPGATE_CONFIG")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn policy_check_accepts_the_example_and_rejects_a_bad_file() {
+    let example = example_policy();
+    let output = keepgate(&["policy", "check", "--config", example.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("rules:    4"),
+        "{}",
+        stdout(&output)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.toml");
+    std::fs::write(
+        &bad,
+        "version = 1\n[[rule]]\nid = \"r\"\nmatch = { tool = \"x\" }\nargs = [{ pointer = \"/p\", path_within = [\"/tmp\"] }]\ndecision = \"allow\"\n",
+    )
+    .unwrap();
+    let output = keepgate(&["policy", "check", "--config", bad.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        stderr(&output).contains("`path_within`"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("not implemented in this version"),
+        "{}",
+        stderr(&output)
+    );
+
+    let output = keepgate(&["policy", "check", "--config", "/no/such/keepgate.toml"]);
+    assert_eq!(output.status.code(), Some(3));
+}
+
+#[test]
+fn policy_explain_prints_the_decision() {
+    let example = example_policy();
+    let output = keepgate(&[
+        "policy",
+        "explain",
+        "--config",
+        example.to_str().unwrap(),
+        "--call",
+        r#"{"server":"notes","tool":"read_note","arguments":{"path":"notes/.env"}}"#,
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "decision: deny\n\
+         \x20 matched  notes-reads     allow\n\
+         \x20 matched  never-dotfiles  deny   <- wins (deny > allow)\n\
+         reason: credential paths are never readable or writable through the gateway\n"
+    );
+
+    let output = keepgate(&[
+        "policy",
+        "explain",
+        "--config",
+        example.to_str().unwrap(),
+        "--call",
+        "not json",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn audit_verify_reports_a_missing_file() {
+    let output = keepgate(&["audit", "verify", "/no/such/audit.jsonl"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("cannot read"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// Asking keepgate to stop shuts the server down cleanly: its standard input
+/// is closed and it is given the chance to exit by itself.
+#[cfg(unix)]
+#[test]
+fn a_termination_signal_shuts_the_server_down_cleanly() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let finished = dir.path().join("finished");
+    // A stand-in server that runs until its standard input closes.
+    let script = format!(
+        "touch '{}'; cat > /dev/null; touch '{}'",
+        started.display(),
+        finished.display()
+    );
+    let mut keepgate = Command::new(KEEPGATE)
+        .args(["run", "--", "sh", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let wait_for = |path: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for(&started);
+
+    let killed = Command::new("kill")
+        .args(["-TERM", &keepgate.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+
+    let status = keepgate.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wait_for(&finished);
+}
+
+/// Asked to stop, keepgate shuts the server down cleanly (closing its
+/// standard input and waiting for it to exit) instead of leaving it running.
+#[cfg(unix)]
+#[test]
+fn sigterm_shuts_the_server_down() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let stopped = dir.path().join("stopped");
+    // A stand-in server: runs until its standard input closes.
+    let script = format!(
+        "touch '{}'; cat > /dev/null; touch '{}'",
+        started.display(),
+        stopped.display()
+    );
+    let mut keepgate = Command::new(KEEPGATE)
+        .args(["run", "--", "sh", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let wait_for = |path: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{} never appeared",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for(&started);
+    assert!(!stopped.exists());
+
+    let killed = Command::new("kill")
+        .args(["-TERM", &keepgate.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+
+    wait_for(&stopped);
+    assert_eq!(keepgate.wait().unwrap().code(), Some(0));
+}

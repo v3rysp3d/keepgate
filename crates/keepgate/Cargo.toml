@@ -1,0 +1,44 @@
+[package]
+name = "keepgate"
+description = "A measured security gateway for the Model Context Protocol: policy, audit and (soon) scanning between an MCP client and its servers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["mcp", "security", "proxy", "gateway", "llm"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "keepgate"
+path = "src/main.rs"
+
+[dependencies]
+keepgate-core = { workspace = true }
+keepgate-policy = { workspace = true }
+keepgate-audit = { workspace = true }
+keepgate-proxy = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+rmcp = { workspace = true, features = [
+    "client",
+    "server",
+    "macros",
+    "transport-io",
+    "transport-child-process",
+] }
+schemars = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

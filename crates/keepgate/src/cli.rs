@@ -1,0 +1,75 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+/// A security gateway for the Model Context Protocol.
+#[derive(Debug, Parser)]
+#[command(name = "keepgate", version, about, long_about = None)]
+pub(crate) struct Cli {
+    #[command(subcommand)]
+    pub(crate) command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {
+    /// Run one stdio MCP server behind the gateway.
+    ///
+    /// keepgate starts the server, relays every message between it and the
+    /// client that started keepgate, applies the policy to tool calls and
+    /// tool listings, and writes the audit log.
+    Run(RunArgs),
+    /// Check and explain policy files.
+    #[command(subcommand)]
+    Policy(PolicyCommand),
+    /// Work with the audit log.
+    #[command(subcommand)]
+    Audit(AuditCommand),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RunArgs {
+    /// Policy file. Without one, everything is forwarded.
+    #[arg(long, short, env = "KEEPGATE_CONFIG", value_name = "FILE")]
+    pub(crate) config: Option<PathBuf>,
+
+    /// The name policy rules know this server by (`match = { server = "…" }`).
+    #[arg(long, default_value = "default", value_name = "NAME")]
+    pub(crate) server: String,
+
+    /// Write the audit log here, overriding `[audit] path` in the policy file.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) audit_log: Option<PathBuf>,
+
+    /// The server command and its arguments, after `--`.
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    pub(crate) command: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PolicyCommand {
+    /// Parse and compile a policy file, and report whether it is valid.
+    Check {
+        /// Policy file.
+        #[arg(long, short, env = "KEEPGATE_CONFIG", value_name = "FILE")]
+        config: PathBuf,
+    },
+    /// Show what the policy decides for one call, and which rules matched.
+    Explain {
+        /// Policy file.
+        #[arg(long, short, env = "KEEPGATE_CONFIG", value_name = "FILE")]
+        config: PathBuf,
+        /// The call, as JSON: {"server": "…", "tool": "…", "arguments": {…}}.
+        #[arg(long, value_name = "JSON")]
+        call: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AuditCommand {
+    /// Recompute the hash chain of an audit log and report its head.
+    Verify {
+        /// The audit log file.
+        #[arg(value_name = "FILE")]
+        path: PathBuf,
+    },
+}

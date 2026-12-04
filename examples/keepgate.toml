@@ -1,0 +1,46 @@
+# An example keepgate policy for the demo notes server
+# (crates/keepgate/examples/demo-server.rs).
+#
+# Try it:
+#   keepgate policy check --config examples/keepgate.toml
+#   keepgate policy explain --config examples/keepgate.toml \
+#       --call '{"server":"notes","tool":"read_note","arguments":{"path":"notes/.env"}}'
+
+version = 1
+
+[defaults]
+# What happens to a call no rule matches: allow | ask | deny.
+decision = "ask"
+# There is no approval channel yet, so an `ask` becomes this.
+on_ask_unavailable = "deny"
+
+[audit]
+path = "~/.local/state/keepgate/audit.jsonl"
+
+# Every rule that matches a call contributes its decision, and the most
+# severe wins: deny > ask > allow. Order does not matter.
+
+[[rule]]
+id = "notes-reads"
+match = { server = "notes", tool = ["list_*", "read_*"] }
+decision = "allow"
+
+[[rule]]
+id = "notes-writes-stay-small"
+match = { server = "notes", tool = "write_note" }
+args = [{ pointer = "/path", glob = "notes/**" }, { pointer = "/content", max_len = 10000 }]
+decision = "allow"
+
+[[rule]]
+id = "never-dotfiles"
+match = { server = "*", tool = "*" }
+args = [{ pointer = "/path", glob = ["**/.env*", "**/.ssh/**", "**/.aws/**", "**/.git/config"] }]
+decision = "deny"
+reason = "credential paths are never readable or writable through the gateway"
+
+# An unconditional deny also hides the tool from tools/list.
+[[rule]]
+id = "no-mass-deletion"
+match = { server = "notes", tool = "delete_all_*" }
+decision = "deny"
+reason = "destructive tools are disabled"
