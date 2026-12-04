@@ -1,0 +1,239 @@
+# keepgate
+
+A security gateway for the [Model Context Protocol](https://modelcontextprotocol.io), written in Rust on the official SDK ([`rmcp`](https://github.com/modelcontextprotocol/rust-sdk)).
+
+keepgate sits between an MCP client (Claude Code, Claude Desktop, Codex, Cursor) and an MCP server. Every tool call passes through a policy that can allow it, deny it, or (soon) stop and ask a human, and every decision is written to a hash-chained audit log.
+
+```
+client ──stdio──▶ keepgate run ──stdio──▶ server process
+```
+
+> **Status: pre-alpha.** This is the first vertical slice of v0.1: a transparent stdio proxy, a first cut of the policy engine and the audit log. It has not been reviewed by anyone outside the project. Do not rely on it to protect anything yet. The [roadmap](#roadmap) says what is missing.
+
+## What it does not do
+
+Read this before the feature list.
+
+- **It is not a sandbox.** keepgate mediates MCP messages. A server process can still read files and open sockets on its own.
+- **It does not see an agent's built-in tools.** A coding agent's own shell, file-edit and web-fetch tools do not travel over MCP and never reach keepgate. It mediates MCP servers only.
+- **It is not egress control.** Pair it with a container, a network policy or an egress proxy for that.
+- **In this version it does not scan content.** There is no prompt-injection scanning, no secret redaction, no tool pinning and no rate limiting yet. Tool results, resources and prompts are forwarded as the server sent them.
+- **In this version it cannot ask a human.** A rule that decides `ask` is treated as a denial (configurable), because the approval flow is not built yet.
+
+## What works today
+
+| | |
+|---|---|
+| Transparent proxy | `keepgate run -- <server command>` starts the server and relays every message in both directions: requests, responses, notifications and the requests a server makes of its client. It works with both protocol eras (the `initialize` handshake up to `2025-11-25`, and stateless `2026-07-28`) because it relays the negotiation instead of taking part in it. |
+| Policy | A TOML file of `allow` / `ask` / `deny` rules matched on server, tool name and argument values. Denied calls are answered by keepgate and never reach the server. Tools that are denied whatever their arguments are removed from `tools/list`. |
+| Audit log | JSON Lines, one record per decision and per outcome, hash-chained. `keepgate audit verify` detects any edit, deletion from the middle, reordering or duplication. |
+| CLI | `run`, `policy check`, `policy explain`, `audit verify`. |
+
+## Quickstart with Claude Code
+
+Build and install the binary (keepgate is not on crates.io yet):
+
+```bash
+git clone https://github.com/v3rysp3d/keepgate && cd keepgate
+cargo install --path crates/keepgate
+```
+
+Suppose your project's `.mcp.json` starts the filesystem server like this:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}
+```
+
+Put keepgate in front of it by making keepgate the command and moving the original command after `--`:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "keepgate",
+      "args": ["run", "--config", "keepgate.toml", "--server", "fs", "--",
+               "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}
+```
+
+Tool names and the client's per-server UI are unchanged, and removing keepgate is a one-line revert. `--server fs` is the name your policy rules will use for this server.
+
+Then write `keepgate.toml` next to it:
+
+```toml
+version = 1
+
+[defaults]
+decision = "ask"               # what happens when no rule matches: allow | ask | deny
+on_ask_unavailable = "deny"    # there is no approval flow yet, so `ask` becomes this
+
+[audit]
+path = "~/.local/state/keepgate/audit.jsonl"
+
+[[rule]]
+id = "fs-reads"
+match = { server = "fs", tool = ["read_*", "list_*", "search_files", "get_file_info"] }
+decision = "allow"
+
+[[rule]]
+id = "fs-never-dotfiles"
+match = { server = "fs", tool = "*" }
+args = [{ pointer = "/path", glob = ["**/.ssh/**", "**/.aws/**", "**/.env*", "**/.git/config"] }]
+decision = "deny"
+reason = "credential paths are never readable or writable through the gateway"
+```
+
+Check it before you use it:
+
+```console
+$ keepgate policy check --config keepgate.toml
+keepgate.toml: ok
+  rules:    2
+  default:  ask (when no human can be asked: deny)
+  policy:   sha256:…
+
+$ keepgate policy explain --config keepgate.toml \
+    --call '{"server":"fs","tool":"read_file","arguments":{"path":"/home/me/.ssh/id_ed25519"}}'
+decision: deny
+  matched  fs-reads           allow
+  matched  fs-never-dotfiles  deny   <- wins (deny > allow)
+reason: credential paths are never readable or writable through the gateway
+```
+
+When the model tries that call, it gets an ordinary tool result marked as an error, which it can read and relay:
+
+> keepgate denied this call to fs.read_file (rule fs-never-dotfiles): credential paths are never readable or writable through the gateway. The call was not made.
+
+The same result carries a machine-readable verdict in `_meta` under `io.github.v3rysp3d.keepgate/decision`.
+
+To try keepgate without a real server, the repository includes a small demo server and a policy for it:
+
+```bash
+cargo build --example demo-server
+keepgate run --config examples/keepgate.toml --server notes -- target/debug/examples/demo-server
+```
+
+With no `--config`, `keepgate run` forwards everything and says so on standard error.
+
+## Policy
+
+**Evaluation.** Every rule that fits a call contributes its decision, and the most severe wins: `deny` beats `ask` beats `allow`. If no rule fits, `defaults.decision` applies. There is no rule ordering to reason about. Two properties follow, and both are property-tested:
+
+- the result does not depend on the order rules are written in, and
+- once a rule has matched a call, adding rules can only keep the decision or make it more severe. No rule can weaken another rule's denial.
+
+A rule fits a call when its `match` names the server and tool (glob patterns; either may be a list), every matcher in `args` holds, and no matcher in `unless` does.
+
+**Argument matchers.** Each has a `pointer` (a JSON Pointer into the call's arguments; `""` is the whole object) and one operator:
+
+| Operator | Matches when the value at the pointer… |
+|---|---|
+| `equals = v` | equals `v` (numbers compare by value) |
+| `in = [v, …]` | equals one of the values |
+| `glob = "p"` or `["p", …]` | is a string matching a glob. `*` stops at `/`, `**` does not |
+| `regex = "re"` | is a string the regular expression finds a match in. Linear-time, so a policy cannot hang the gateway |
+| `max_len = n` | is a string of at most `n` characters |
+| `range = { min, max }` | is a number in the inclusive range |
+
+A pointer that does not resolve never matches.
+
+**Strict by design.** An unknown key, an unknown operator, or a section of the planned format that this version does not enforce (`[scan]`, `[[limit]]`, `path_within`, …) is an error, and `keepgate run` refuses to start the server. A gateway that silently ignored `[scan.secrets]` would be claiming protection it does not give.
+
+**Limits to know about.** Matching is on the argument values as sent. Paths are not normalised yet, so `glob = "**/.ssh/**"` matches `/home/me/.ssh/id`, but a policy is not yet a defence against a server that resolves symlinks or accepts the same path spelled another way. Path and URL validators are the next milestone.
+
+## Audit log
+
+One JSON object per line. Arguments are recorded as a digest, never as content.
+
+```json
+{"action":"blocked","args_digest":"sha256:9f2c…","decision":"deny","hash":"8e60…","kind":"tool_call","policy":"sha256:77aa…","prev":"0000…","principal":"local:nathan/claude-code","rules":["fs-never-dotfiles"],"seq":0,"server":"fs","tool":"read_file","ts":"2027-02-03T02:14:07.193Z","v":1}
+```
+
+Each record's `hash` is SHA-256 over the previous record's hash followed by the canonical JSON of the record. `keepgate audit verify <file>` recomputes the chain and exits with status 4 if it does not hold.
+
+**Tamper-evident, not tamper-proof.** Editing a record, deleting one from the start or middle, reordering, duplicating, or changing any single byte breaks the chain; the tests check each of these. Two things a bare hash chain cannot show:
+
+- **Truncating the tail** leaves a shorter log that still verifies. `audit verify` prints the head hash; keep it somewhere the gateway's user cannot write, and compare.
+- **Someone who can rewrite the whole file** can recompute every hash. Signed checkpoints are planned; they raise the bar to stealing a key, and the anchor above is still the real defence.
+
+If the audit log cannot be written, tool calls are refused: a call that cannot be recorded is not forwarded.
+
+## Threat model, in brief
+
+keepgate assumes the MCP server, the content it returns and the model's choice of tool calls may all be hostile, and that the human and the gateway's own files are not.
+
+| Threat | Today | Planned |
+|---|---|---|
+| A steered model calls a destructive tool, or reads a credential path | Policy rules on tool and arguments; denied tools hidden | Path and URL validators, human approval |
+| A server slips tools past the filter with a malformed or unsolicited `tools/list` result | A listing that cannot be parsed as one is replaced with an error; responses that answer no pending request are dropped | |
+| No record of what was called and decided | Hash-chained audit log | Signed checkpoints |
+| Hidden instructions in tool descriptions (tool poisoning) | Not addressed | Scan definitions on `tools/list` |
+| A server changes a tool after approval (rug pull) | Not addressed | Pin tool definitions by hash |
+| Injection through tool results | Not addressed | Normalise and scan results; wrap untrusted content |
+| Secrets leaving in arguments or arriving in results | Not addressed | Secret detection and redaction |
+| Runaway loops and cost | Not addressed | Rate, concurrency and size limits |
+| A malicious server binary | Out of scope | Use a sandbox |
+
+Detection of injected text is heuristic and will miss things. When the scanners land, each release will publish measured detection and false-positive rates on an open corpus, including the cases that are missed.
+
+## Design notes
+
+- **A typed relay.** In wrap mode keepgate does not terminate the protocol. It relays messages between two `rmcp` transports, parsing each one into the SDK's model types and serialising it again. What is forwarded is exactly what was inspected, so the gateway and the client cannot disagree about what a message says. The cost is that fields the SDK's types do not model are dropped; the wire tests pin exactly what that means, and [UPSTREAM.md](UPSTREAM.md) records it.
+- **One loop sees everything.** There is no path for a message around the relay, and it applies backpressure instead of buffering, so a peer that stops reading cannot make it grow.
+- **Fail closed.** An invalid policy, an unwritable audit log or an unparseable tool list all stop the thing they would have let through.
+- **Pure core.** Policy and audit take and return plain data and know nothing about the SDK, which keeps them property-testable and limits an SDK upgrade to one crate.
+- **`unsafe` is forbidden** in every crate.
+
+```
+crates/
+  keepgate/          the binary: CLI, config loading, wiring
+  keepgate-core/     decisions, canonical JSON, digests; no I/O
+  keepgate-policy/   policy parsing, compilation, evaluation; pure
+  keepgate-audit/    hash chain, log file, verification
+  keepgate-proxy/    all rmcp use: the relay, mediation, stdio wrapping
+```
+
+## Roadmap
+
+In order. Each item lands with its tests.
+
+1. **Finish the foundations.** Run the official MCP conformance suite through the proxy; fidelity tests against real servers; an explicit environment allowlist for the server process.
+2. **Policy and audit, complete.** Path and URL validators, JSON Schema validation of arguments, `policy test` files, signed audit checkpoints.
+3. **Detection and measurement.** Text normaliser, secret detectors in both directions, injection rules, tool pinning. An evaluation harness and a scorecard in CI that reports recall, false positives and asks per 100 benign calls.
+4. **Human approval.** `ask` through the protocol's own elicitation (an `input_required` round on `2026-07-28`), with a local fallback. Rate and size limits.
+5. **Gateway mode.** Several upstream servers behind one endpoint, Streamable HTTP, cross-server checks.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Failure (the server could not be started, a file could not be read) |
+| 2 | Usage error |
+| 3 | The policy is invalid |
+| 4 | Audit verification failed |
+
+In `run` mode standard output carries protocol messages and nothing else. Diagnostics go to standard error; set `KEEPGATE_LOG=debug` for more.
+
+## Development
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+Minimum supported Rust version: 1.89.
+
+## Licence
+
+Apache-2.0. See [LICENSE](LICENSE).
