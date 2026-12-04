@@ -331,57 +331,6 @@ fn audit_verify_reports_a_missing_file() {
     );
 }
 
-/// Asking keepgate to stop shuts the server down cleanly: its standard input
-/// is closed and it is given the chance to exit by itself.
-#[cfg(unix)]
-#[test]
-fn a_termination_signal_shuts_the_server_down_cleanly() {
-    use std::{
-        process::Stdio,
-        time::{Duration, Instant},
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let started = dir.path().join("started");
-    let finished = dir.path().join("finished");
-    // A stand-in server that runs until its standard input closes.
-    let script = format!(
-        "touch '{}'; cat > /dev/null; touch '{}'",
-        started.display(),
-        finished.display()
-    );
-    let mut keepgate = Command::new(KEEPGATE)
-        .args(["run", "--", "sh", "-c", &script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    let wait_for = |path: &Path| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !path.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {}",
-                path.display()
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    wait_for(&started);
-
-    let killed = Command::new("kill")
-        .args(["-TERM", &keepgate.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
-
-    let status = keepgate.wait().unwrap();
-    assert_eq!(status.code(), Some(0));
-    wait_for(&finished);
-}
-
 /// Asked to stop, keepgate shuts the server down cleanly (closing its
 /// standard input and waiting for it to exit) instead of leaving it running.
 #[cfg(unix)]
