@@ -1,0 +1,35 @@
+[package]
+name = "keepgate-proxy"
+description = "The rmcp glue for keepgate: message relay, tool-call mediation and stdio wrapping"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+keepgate-core = { workspace = true }
+keepgate-policy = { workspace = true }
+keepgate-audit = { workspace = true }
+rmcp = { workspace = true, features = [
+    "client",
+    "server",
+    "transport-async-rw",
+    "transport-io",
+    "transport-child-process",
+] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "process", "rt", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+rmcp = { workspace = true, features = ["client", "server", "macros"] }
+schemars = { workspace = true }
+serde = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

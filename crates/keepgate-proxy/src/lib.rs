@@ -1,0 +1,37 @@
+//! The part of keepgate that speaks MCP.
+//!
+//! All use of [`rmcp`], the official Rust SDK, is in this crate, so an SDK
+//! change touches one place.
+//!
+//! # Design: a typed relay, not a second client and server
+//!
+//! In wrap mode keepgate sits between one client and one server. It does not
+//! terminate the protocol: the client and the server still negotiate with
+//! each other, and keepgate relays their messages. That is what [`Relay`]
+//! does, on top of two `rmcp` transports.
+//!
+//! * **Typed, not byte-for-byte.** Every message is parsed into `rmcp`'s
+//!   model types and serialised again. What is forwarded is exactly what was
+//!   inspected, so the gateway and the client cannot disagree about what a
+//!   message says. The price is that fields the model types do not carry are
+//!   dropped.
+//! * **Complete.** Every message in both directions goes through one loop:
+//!   requests, responses, notifications, and requests the server makes of the
+//!   client. Nothing bypasses it, in either protocol era, because the relay
+//!   does not need to know which era is in use.
+//! * **Mediated at two points today.** `tools/call` requests are put to the
+//!   policy before they are forwarded, and `tools/list` results have denied
+//!   tools removed. Everything else is forwarded as it is. [`Mediator`] holds
+//!   that logic and writes the audit log.
+//!
+//! Gateway mode, with several upstream servers behind one endpoint, will need
+//! keepgate to terminate the protocol and merge catalogues; that is a later
+//! milestone and a different type.
+
+mod mediator;
+mod relay;
+mod wrap;
+
+pub use mediator::{DECISION_META_KEY, Mediator};
+pub use relay::{ClosedBy, Relay, RelayError};
+pub use wrap::{WrapError, run_wrapped};
