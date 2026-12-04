@@ -1,0 +1,589 @@
+//! Compilation of a parsed policy file into matchers, and evaluation.
+
+use std::collections::HashSet;
+
+use keepgate_core::{Decision, ToolCall, digest_json};
+
+use crate::{
+    PolicyError,
+    config::{Defaults, RawConfig, RawRule, SUPPORTED_VERSION},
+    matcher::{ArgMatcher, NameSet},
+};
+
+/// A compiled policy: defaults plus rules, ready to evaluate calls.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    defaults: Defaults,
+    rules: Vec<Rule>,
+    hash: String,
+}
+
+#[derive(Debug, Clone)]
+struct Rule {
+    id: String,
+    servers: NameSet,
+    tools: NameSet,
+    args: Vec<ArgMatcher>,
+    unless: Vec<ArgMatcher>,
+    decision: Decision,
+    reason: Option<String>,
+}
+
+impl Rule {
+    fn compile(raw: &RawRule) -> Result<Self, PolicyError> {
+        let id = raw.id.as_str();
+        if id.trim().is_empty() {
+            return Err(PolicyError::rule(id, "a rule needs a non-empty `id`"));
+        }
+        let compile_all = |matchers: &[_]| {
+            matchers
+                .iter()
+                .map(|matcher| ArgMatcher::compile(id, matcher))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(Rule {
+            id: raw.id.clone(),
+            servers: NameSet::compile(id, "server", &raw.target.server)?,
+            tools: NameSet::compile(id, "tool", &raw.target.tool)?,
+            args: compile_all(&raw.args)?,
+            unless: compile_all(&raw.unless)?,
+            decision: raw.decision,
+            reason: raw.reason.clone(),
+        })
+    }
+
+    /// Whether the rule is addressed to this server and tool, whatever the
+    /// arguments are.
+    fn names(&self, server: &str, tool: &str) -> bool {
+        self.servers.matches(server) && self.tools.matches(tool)
+    }
+
+    /// Whether the rule applies to every call it is addressed to.
+    fn is_unconditional(&self) -> bool {
+        self.args.is_empty() && self.unless.is_empty()
+    }
+
+    /// Whether the rule applies to this call: it names the server and tool,
+    /// every `args` matcher holds, and no `unless` matcher does.
+    fn applies(&self, call: &ToolCall<'_>) -> bool {
+        self.names(call.server, call.tool)
+            && self.args.iter().all(|m| m.matches(call.arguments))
+            && !self.unless.iter().any(|m| m.matches(call.arguments))
+    }
+}
+
+/// A rule that applied to a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedRule {
+    /// The rule's id.
+    pub id: String,
+    /// The decision the rule contributed.
+    pub decision: Decision,
+    /// The rule's `reason`, if it has one.
+    pub reason: Option<String>,
+}
+
+/// The outcome of evaluating one call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    /// The final decision.
+    pub decision: Decision,
+    /// Every rule that applied, in the order the policy file lists them.
+    /// Empty when the default decided.
+    pub matched: Vec<MatchedRule>,
+}
+
+impl Verdict {
+    /// True when no rule applied and the default decided.
+    pub fn is_default(&self) -> bool {
+        self.matched.is_empty()
+    }
+
+    /// The rules whose decision is the final one: the ones that "won".
+    pub fn deciding_rules(&self) -> impl Iterator<Item = &MatchedRule> {
+        self.matched
+            .iter()
+            .filter(|rule| rule.decision == self.decision)
+    }
+
+    /// The ids of the deciding rules.
+    pub fn deciding_rule_ids(&self) -> Vec<String> {
+        self.deciding_rules().map(|rule| rule.id.clone()).collect()
+    }
+
+    /// The first reason given by a deciding rule.
+    pub fn reason(&self) -> Option<&str> {
+        self.deciding_rules()
+            .find_map(|rule| rule.reason.as_deref())
+    }
+}
+
+impl Policy {
+    pub(crate) fn compile(raw: RawConfig) -> Result<Self, PolicyError> {
+        if raw.version != SUPPORTED_VERSION {
+            return Err(PolicyError::UnsupportedVersion {
+                found: raw.version,
+                supported: SUPPORTED_VERSION,
+            });
+        }
+        let mut seen = HashSet::new();
+        let mut rules = Vec::with_capacity(raw.rules.len());
+        for raw_rule in &raw.rules {
+            let rule = Rule::compile(raw_rule)?;
+            if !seen.insert(rule.id.clone()) {
+                return Err(PolicyError::DuplicateRuleId(rule.id));
+            }
+            rules.push(rule);
+        }
+        // Matchers have been validated, so the raw form holds only finite
+        // numbers and serialises cleanly.
+        let hash = digest_json(&raw)
+            .map_err(|e| PolicyError::rule("<policy>", format!("cannot hash policy: {e}")))?;
+        Ok(Policy {
+            defaults: raw.defaults,
+            rules,
+            hash,
+        })
+    }
+
+    /// A policy with no rules that allows everything: what keepgate runs
+    /// with when it is given no policy file.
+    pub fn allow_all() -> Self {
+        let raw = RawConfig {
+            version: SUPPORTED_VERSION,
+            defaults: Defaults {
+                decision: Decision::Allow,
+                ..Defaults::default()
+            },
+            rules: Vec::new(),
+            audit: Default::default(),
+        };
+        // An empty rule list cannot fail to compile.
+        Self::compile(raw).unwrap_or_else(|e| unreachable!("allow-all policy is valid: {e}"))
+    }
+
+    /// The `[defaults]` in force.
+    pub fn defaults(&self) -> Defaults {
+        self.defaults
+    }
+
+    /// Number of rules.
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// A digest (`sha256:<hex>`) of the policy's meaning: version, defaults
+    /// and rules. Comments, key order and unrelated sections do not affect
+    /// it. Audit records carry it so a record can be tied to the policy that
+    /// produced it.
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    /// Decide one call.
+    pub fn evaluate(&self, call: &ToolCall<'_>) -> Verdict {
+        let matched: Vec<MatchedRule> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.applies(call))
+            .map(|rule| MatchedRule {
+                id: rule.id.clone(),
+                decision: rule.decision,
+                reason: rule.reason.clone(),
+            })
+            .collect();
+        let decision = matched
+            .iter()
+            .map(|rule| rule.decision)
+            .max()
+            .unwrap_or(self.defaults.decision);
+        Verdict { decision, matched }
+    }
+
+    /// Whether a tool is denied whatever arguments it is called with, in
+    /// which case there is no point showing it to the model.
+    ///
+    /// This is true when an unconditional `deny` rule names the tool, or when
+    /// the default is `deny` and no `allow` or `ask` rule names it. A tool
+    /// that is only denied for some arguments stays visible.
+    pub fn is_denied_outright(&self, server: &str, tool: &str) -> bool {
+        let mut named = self.rules.iter().filter(|rule| rule.names(server, tool));
+        let mut any_non_deny = false;
+        let unconditional_deny = named.any(|rule| {
+            any_non_deny |= rule.decision != Decision::Deny;
+            rule.decision == Decision::Deny && rule.is_unconditional()
+        });
+        unconditional_deny || (self.defaults.decision == Decision::Deny && !any_non_deny)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{AskFallback, Config};
+
+    /// The policy from section 6.1 of the specification, reduced to the
+    /// operators this version implements.
+    const SPEC_POLICY: &str = r#"
+        version = 1
+
+        [defaults]
+        decision = "ask"
+        on_ask_unavailable = "deny"
+
+        [[rule]]
+        id = "fs-reads"
+        match = { server = "fs", tool = ["read_*", "list_*", "search_files", "get_file_info"] }
+        decision = "allow"
+
+        [[rule]]
+        id = "fs-never-dotfiles"
+        match = { server = "fs", tool = "*" }
+        args = [{ pointer = "/path", glob = ["**/.ssh/**", "**/.aws/**", "**/.env*", "**/.git/config"] }]
+        decision = "deny"
+        reason = "credential paths are never readable or writable through the gateway"
+
+        [[rule]]
+        id = "gh-reads"
+        match = { server = "github", tool = ["get_*", "list_*", "search_*"] }
+        decision = "allow"
+
+        [[rule]]
+        id = "gh-writes-ask"
+        match = { server = "github", tool = ["create_*", "update_*", "merge_*", "delete_*", "push_*"] }
+        decision = "ask"
+        unless = [{ pointer = "/repo", equals = "scratch-sandbox" }]
+
+        [[rule]]
+        id = "no-shell"
+        match = { tool = "run_shell" }
+        decision = "deny"
+    "#;
+
+    fn policy(text: &str) -> Policy {
+        Config::from_toml(text)
+            .expect("test policy compiles")
+            .policy
+    }
+
+    fn evaluate(policy: &Policy, server: &str, tool: &str, arguments: Value) -> Verdict {
+        policy.evaluate(&ToolCall {
+            server,
+            tool,
+            arguments: &arguments,
+        })
+    }
+
+    #[test]
+    fn spec_policy_decisions() {
+        let policy = policy(SPEC_POLICY);
+        // (server, tool, arguments, decision, deciding rules)
+        let cases: &[(&str, &str, Value, Decision, &[&str])] = &[
+            (
+                "fs",
+                "read_file",
+                json!({"path": "/home/me/notes.txt"}),
+                Decision::Allow,
+                &["fs-reads"],
+            ),
+            // A read is allowed, but not of a credential path: deny beats allow.
+            (
+                "fs",
+                "read_file",
+                json!({"path": "/home/me/.ssh/id_ed25519"}),
+                Decision::Deny,
+                &["fs-never-dotfiles"],
+            ),
+            (
+                "fs",
+                "write_file",
+                json!({"path": "/app/.env"}),
+                Decision::Deny,
+                &["fs-never-dotfiles"],
+            ),
+            // No rule names fs writes, so the default asks.
+            (
+                "fs",
+                "write_file",
+                json!({"path": "/home/me/notes.txt"}),
+                Decision::Ask,
+                &[],
+            ),
+            (
+                "github",
+                "list_issues",
+                json!({"repo": "acme/widget"}),
+                Decision::Allow,
+                &["gh-reads"],
+            ),
+            (
+                "github",
+                "create_issue",
+                json!({"repo": "acme/widget"}),
+                Decision::Ask,
+                &["gh-writes-ask"],
+            ),
+            // `unless` lifts the rule, leaving the default.
+            (
+                "github",
+                "create_issue",
+                json!({"repo": "scratch-sandbox"}),
+                Decision::Ask,
+                &[],
+            ),
+            // A rule with no server applies to every server.
+            ("fs", "run_shell", json!({}), Decision::Deny, &["no-shell"]),
+            (
+                "anything",
+                "run_shell",
+                json!({"cmd": "ls"}),
+                Decision::Deny,
+                &["no-shell"],
+            ),
+            // An unknown server falls to the default.
+            ("slack", "post_message", json!({}), Decision::Ask, &[]),
+        ];
+        for (server, tool, arguments, decision, rules) in cases {
+            let verdict = evaluate(&policy, server, tool, arguments.clone());
+            assert_eq!(verdict.decision, *decision, "{server}.{tool} {arguments}");
+            assert_eq!(
+                verdict.deciding_rule_ids(),
+                *rules,
+                "{server}.{tool} {arguments}"
+            );
+            assert_eq!(verdict.is_default(), verdict.matched.is_empty());
+        }
+    }
+
+    #[test]
+    fn verdict_lists_every_matching_rule_and_the_winning_reason() {
+        let policy = policy(SPEC_POLICY);
+        let verdict = evaluate(
+            &policy,
+            "fs",
+            "read_file",
+            json!({"path": "/home/me/.aws/credentials"}),
+        );
+        let matched: Vec<_> = verdict
+            .matched
+            .iter()
+            .map(|r| (r.id.as_str(), r.decision))
+            .collect();
+        assert_eq!(
+            matched,
+            [
+                ("fs-reads", Decision::Allow),
+                ("fs-never-dotfiles", Decision::Deny)
+            ]
+        );
+        assert_eq!(
+            verdict.reason(),
+            Some("credential paths are never readable or writable through the gateway")
+        );
+    }
+
+    #[test]
+    fn all_args_matchers_must_hold() {
+        let policy = policy(
+            r#"
+            version = 1
+            [defaults]
+            decision = "deny"
+            [[rule]]
+            id = "small-tmp-writes"
+            match = { tool = "write_file" }
+            args = [{ pointer = "/path", glob = "/tmp/**" }, { pointer = "/content", max_len = 10 }]
+            decision = "allow"
+            "#,
+        );
+        let allowed = evaluate(
+            &policy,
+            "fs",
+            "write_file",
+            json!({"path": "/tmp/a", "content": "short"}),
+        );
+        assert_eq!(allowed.decision, Decision::Allow);
+        let too_long = evaluate(
+            &policy,
+            "fs",
+            "write_file",
+            json!({"path": "/tmp/a", "content": "far too long"}),
+        );
+        assert_eq!(too_long.decision, Decision::Deny);
+        let elsewhere = evaluate(
+            &policy,
+            "fs",
+            "write_file",
+            json!({"path": "/etc/a", "content": "short"}),
+        );
+        assert_eq!(elsewhere.decision, Decision::Deny);
+    }
+
+    #[test]
+    fn defaults_are_ask_then_deny() {
+        let policy = policy("version = 1");
+        assert_eq!(policy.defaults().decision, Decision::Ask);
+        assert_eq!(policy.defaults().on_ask_unavailable, AskFallback::Deny);
+        assert_eq!(
+            evaluate(&policy, "s", "t", json!({})).decision,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn allow_all_allows_and_hides_nothing() {
+        let policy = Policy::allow_all();
+        assert_eq!(
+            evaluate(&policy, "s", "t", json!({"x": 1})).decision,
+            Decision::Allow
+        );
+        assert!(!policy.is_denied_outright("s", "t"));
+        assert_eq!(policy.rule_count(), 0);
+    }
+
+    #[test]
+    fn tools_denied_outright() {
+        let policy = policy(SPEC_POLICY);
+        // An unconditional deny hides the tool.
+        assert!(policy.is_denied_outright("fs", "run_shell"));
+        // A deny that depends on arguments does not.
+        assert!(!policy.is_denied_outright("fs", "read_file"));
+        assert!(!policy.is_denied_outright("fs", "write_file"));
+
+        let default_deny = super::tests::policy(
+            r#"
+            version = 1
+            [defaults]
+            decision = "deny"
+            [[rule]]
+            id = "reads"
+            match = { tool = "read_*" }
+            decision = "allow"
+            [[rule]]
+            id = "writes-in-tmp"
+            match = { tool = "write_file" }
+            args = [{ pointer = "/path", glob = "/tmp/**" }]
+            decision = "ask"
+            [[rule]]
+            id = "no-secrets"
+            match = { tool = "delete_file" }
+            args = [{ pointer = "/path", glob = "**/.ssh/**" }]
+            decision = "deny"
+            "#,
+        );
+        assert!(!default_deny.is_denied_outright("fs", "read_file"));
+        // Reachable for some arguments, so it stays visible.
+        assert!(!default_deny.is_denied_outright("fs", "write_file"));
+        // Named only by a deny rule, and the default is deny: never callable.
+        assert!(default_deny.is_denied_outright("fs", "delete_file"));
+        // Not named at all under a deny default: never callable.
+        assert!(default_deny.is_denied_outright("fs", "move_file"));
+    }
+
+    #[test]
+    fn hash_ignores_layout_but_not_meaning() {
+        let a = policy(
+            r#"
+            version = 1
+            [[rule]]
+            id = "r"
+            match = { server = "fs", tool = "read_*" }
+            decision = "allow"
+            "#,
+        );
+        let reformatted = policy(
+            r#"
+            # the same policy, written differently
+            version = 1
+
+            [audit]
+            path = "/tmp/audit.jsonl"
+
+            [[rule]]
+            decision = "allow"
+            id = "r"
+            [rule.match]
+            tool = "read_*"
+            server = "fs"
+            "#,
+        );
+        let changed = policy(
+            r#"
+            version = 1
+            [[rule]]
+            id = "r"
+            match = { server = "fs", tool = "read_*" }
+            decision = "deny"
+            "#,
+        );
+        assert!(a.hash().starts_with("sha256:"));
+        assert_eq!(a.hash(), reformatted.hash());
+        assert_ne!(a.hash(), changed.hash());
+    }
+
+    #[test]
+    fn invalid_policies_are_rejected() {
+        // (policy text, text the error must contain)
+        let cases = [
+            ("", "missing field `version`"),
+            ("version = 2", "unsupported policy version 2"),
+            (
+                "version = 1\nfrobnicate = true",
+                "unknown field `frobnicate`",
+            ),
+            // Sections the format defines but this version does not enforce.
+            (
+                "version = 1\n[scan.secrets]\narguments = \"deny\"",
+                "unknown field `scan`",
+            ),
+            (
+                "version = 1\n[defaults]\napproval_ttl = \"120s\"",
+                "unknown field `approval_ttl`",
+            ),
+            (
+                "version = 1\n[defaults]\ndecision = \"maybe\"",
+                "unknown variant `maybe`",
+            ),
+            (
+                "version = 1\n[[rule]]\nid = \"r\"\nmatch = { tool = \"x\" }",
+                "missing field `decision`",
+            ),
+            (
+                "version = 1\n[[rule]]\nid = \"r\"\ndecision = \"allow\"",
+                "missing field `match`",
+            ),
+            (
+                "version = 1\n[[rule]]\nid = \"r\"\nmatch = { tool = \"x\", method = \"y\" }\ndecision = \"allow\"",
+                "unknown field `method`",
+            ),
+            (
+                "version = 1\n[[rule]]\nid = \" \"\nmatch = {}\ndecision = \"allow\"",
+                "non-empty `id`",
+            ),
+            (
+                "version = 1\n[[rule]]\nid = \"r\"\nmatch = {}\ndecision = \"allow\"\n[[rule]]\nid = \"r\"\nmatch = {}\ndecision = \"deny\"",
+                "duplicate rule id `r`",
+            ),
+            (
+                "version = 1\n[[rule]]\nid = \"r\"\nmatch = { tool = \"[\" }\ndecision = \"allow\"",
+                "rule `r`: `match.tool`",
+            ),
+        ];
+        for (text, expected) in cases {
+            let err = Config::from_toml(text).expect_err(text).to_string();
+            assert!(err.contains(expected), "{text:?}: unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn audit_section_is_read() {
+        let config = Config::from_toml("version = 1\n[audit]\npath = \"~/audit.jsonl\"").unwrap();
+        assert_eq!(
+            config.audit.path.as_deref(),
+            Some(std::path::Path::new("~/audit.jsonl"))
+        );
+        assert_eq!(Config::from_toml("version = 1").unwrap().audit.path, None);
+    }
+}
