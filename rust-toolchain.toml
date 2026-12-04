@@ -1,0 +1,5 @@
+# Development uses current stable. The minimum supported Rust version is
+# `rust-version` in Cargo.toml and is checked by the MSRV job in CI.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

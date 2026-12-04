@@ -1,0 +1,4 @@
+/target
+*.jsonl
+!/crates/**/tests/data/*.jsonl
+.DS_Store

@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+authors = ["Nathan Burr"]
+repository = "https://github.com/v3rysp3d/keepgate"
+
+[workspace.dependencies]
+keepgate-core = { path = "crates/keepgate-core", version = "0.0.1" }
+keepgate-policy = { path = "crates/keepgate-policy", version = "0.0.1" }
+keepgate-audit = { path = "crates/keepgate-audit", version = "0.0.1" }
+keepgate-proxy = { path = "crates/keepgate-proxy", version = "0.0.1" }
+
+# All rmcp use is confined to keepgate-proxy (and test fixtures). The minor
+# version is pinned on purpose: rmcp releases roughly weekly.
+rmcp = { version = "~3.12.1", default-features = false }
+
+anyhow = "1"
+clap = { version = "4.6", features = ["derive", "env"] }
+globset = { version = "0.4", default-features = false }
+proptest = "1"
+regex = "1"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_json_canonicalizer = "0.4"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
