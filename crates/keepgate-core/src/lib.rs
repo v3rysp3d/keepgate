@@ -6,9 +6,11 @@
 
 mod canonical;
 mod decision;
+mod judgement;
 
 pub use canonical::{canonical_json, digest_json, sha256_hex};
 pub use decision::Decision;
+pub use judgement::Judgement;
 
 /// One `tools/call` as the pipeline sees it.
 ///
