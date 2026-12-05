@@ -193,6 +193,139 @@ async fn wrap_mode_without_a_policy_forwards_everything() {
     client.cancel().await.unwrap();
 }
 
+/// The variables the demo server reports it was started with.
+fn server_env(output: &Output) -> Vec<String> {
+    let stderr = stderr(output);
+    let line = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("demo-server env: "))
+        .unwrap_or_else(|| panic!("the server did not report its environment:\n{stderr}"));
+    line.split(' ').map(str::to_owned).collect()
+}
+
+/// Run the demo server behind keepgate with a known environment and return
+/// what keepgate printed. Standard input is closed, so the session ends at
+/// once.
+fn run_with_env(args: &[&str], config: Option<&Path>) -> Output {
+    let mut command = Command::new(KEEPGATE);
+    command.arg("run");
+    if let Some(config) = config {
+        command.arg("--config").arg(config);
+    }
+    command
+        .args(args)
+        .arg("--")
+        .arg(demo_server())
+        .arg("--print-env")
+        .env("KEEPGATE_TEST_TOKEN", "secret-value")
+        .env("KEEPGATE_TEST_REGION", "nz")
+        .env("KEEPGATE_TEST_OTHER", "x")
+        .env_remove("KEEPGATE_CONFIG")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("keepgate runs")
+}
+
+#[test]
+fn the_server_does_not_inherit_the_environment_by_default() {
+    let output = run_with_env(&[], None);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let env = server_env(&output);
+    assert!(
+        env.iter().any(|name| name.eq_ignore_ascii_case("PATH")),
+        "{env:?}"
+    );
+    assert!(
+        !env.iter().any(|name| name.starts_with("KEEPGATE_TEST_")),
+        "{env:?}"
+    );
+
+    // keepgate says what it held back, by name and never by value.
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("the server's environment is limited to"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--inherit-env NAME"), "{stderr}");
+    assert!(!stderr.contains("secret-value"), "{stderr}");
+    assert!(
+        output.stdout.is_empty(),
+        "nothing but protocol goes to stdout"
+    );
+}
+
+#[test]
+fn inherit_env_passes_named_variables_and_patterns() {
+    let output = run_with_env(&["--inherit-env", "KEEPGATE_TEST_TOKEN"], None);
+    let env = server_env(&output);
+    assert!(env.contains(&"KEEPGATE_TEST_TOKEN".to_owned()), "{env:?}");
+    assert!(!env.contains(&"KEEPGATE_TEST_REGION".to_owned()), "{env:?}");
+
+    let output = run_with_env(
+        &["--inherit-env", "KEEPGATE_TEST_T*,KEEPGATE_TEST_REGION"],
+        None,
+    );
+    let env = server_env(&output);
+    assert!(env.contains(&"KEEPGATE_TEST_TOKEN".to_owned()), "{env:?}");
+    assert!(env.contains(&"KEEPGATE_TEST_REGION".to_owned()), "{env:?}");
+    assert!(!env.contains(&"KEEPGATE_TEST_OTHER".to_owned()), "{env:?}");
+
+    let output = run_with_env(&["--inherit-env", "A=B"], None);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("--inherit-env"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn an_upstream_block_sets_the_whole_allowlist_for_its_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("keepgate.toml");
+    std::fs::write(
+        &policy,
+        "version = 1\n[defaults]\ndecision = \"allow\"\n\
+         [[upstream]]\nname = \"notes\"\ninherit_env = [\"KEEPGATE_TEST_REGION\"]\n",
+    )
+    .unwrap();
+
+    // The block applies to the server it names...
+    let output = run_with_env(&["--server", "notes"], Some(&policy));
+    assert!(output.status.success(), "{}", stderr(&output));
+    let env = server_env(&output);
+    assert!(env.contains(&"KEEPGATE_TEST_REGION".to_owned()), "{env:?}");
+    assert!(!env.contains(&"KEEPGATE_TEST_TOKEN".to_owned()), "{env:?}");
+    // ...and is the complete list: not even PATH unless it is named.
+    #[cfg(not(windows))]
+    assert_eq!(env, ["KEEPGATE_TEST_REGION"]);
+
+    // ...and --inherit-env adds to it.
+    let output = run_with_env(
+        &["--server", "notes", "--inherit-env", "KEEPGATE_TEST_TOKEN"],
+        Some(&policy),
+    );
+    let env = server_env(&output);
+    assert!(env.contains(&"KEEPGATE_TEST_TOKEN".to_owned()), "{env:?}");
+    assert!(env.contains(&"KEEPGATE_TEST_REGION".to_owned()), "{env:?}");
+
+    // A server the file does not name gets the default list.
+    let output = run_with_env(&["--server", "other"], Some(&policy));
+    let env = server_env(&output);
+    assert!(
+        env.iter().any(|name| name.eq_ignore_ascii_case("PATH")),
+        "{env:?}"
+    );
+    assert!(!env.contains(&"KEEPGATE_TEST_REGION".to_owned()), "{env:?}");
+
+    let output = keepgate(&["policy", "check", "--config", policy.to_str().unwrap()]);
+    assert!(
+        stdout(&output).contains("server notes: environment limited to KEEPGATE_TEST_REGION"),
+        "{}",
+        stdout(&output)
+    );
+}
+
 #[test]
 fn run_refuses_to_start_the_server_when_the_policy_is_invalid() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,6 @@
 //! Wrap mode: run one stdio server as a child process and relay to it.
 
-use std::future::Future;
+use std::{ffi::OsString, future::Future};
 
 use rmcp::transport::{TokioChildProcess, async_rw::AsyncRwTransport, io::stdio_pipes};
 use tokio::process::Command;
@@ -36,18 +36,18 @@ pub enum WrapError {
 /// MCP clients collect server logs. Nothing but protocol messages is written
 /// to standard output.
 ///
-/// The server inherits this process's environment. That keeps wrapping
-/// transparent (a client's `env` block still reaches the server), and it
-/// means keepgate does not yet limit what the server can read from the
-/// environment.
+/// The server process is started with exactly `environment` and inherits
+/// nothing else from this process, so a secret in the client's environment
+/// reaches a server only if the caller put it in the list.
 pub async fn run_wrapped(
     command: &[String],
+    environment: Vec<(OsString, OsString)>,
     mediator: Mediator,
     shutdown: impl Future<Output = ()>,
 ) -> Result<ClosedBy, WrapError> {
     let (program, args) = command.split_first().ok_or(WrapError::EmptyCommand)?;
     let mut server = Command::new(program);
-    server.args(args);
+    server.args(args).env_clear().envs(environment);
     let upstream = TokioChildProcess::new(server).map_err(|source| WrapError::Spawn {
         program: program.clone(),
         source,

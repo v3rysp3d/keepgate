@@ -6,7 +6,7 @@ use std::{
 use anyhow::Context as _;
 use keepgate_audit::AuditLog;
 use keepgate_core::{Decision, ToolCall};
-use keepgate_policy::{Config, Policy, PolicyError};
+use keepgate_policy::{Config, EnvAllowlist, Policy, PolicyError};
 use keepgate_proxy::Mediator;
 use serde::Deserialize;
 use serde_json::Value;
@@ -41,9 +41,14 @@ fn policy_failure(path: &Path, error: &PolicyError) -> u8 {
 fn run(args: RunArgs) -> anyhow::Result<u8> {
     // Fail closed: everything that can be wrong with the configuration is
     // found before the server is started.
-    let (policy, audit_path) = match &args.config {
+    let (policy, audit_path, configured_env) = match &args.config {
         Some(path) => match Config::load(path) {
-            Ok(config) => (config.policy, config.audit.path),
+            Ok(config) => {
+                let env = config
+                    .upstream(&args.server)
+                    .and_then(|upstream| upstream.inherit_env.clone());
+                (config.policy, config.audit.path, env)
+            }
             Err(error) => {
                 eprintln!("keepgate: not starting the server: the policy is invalid");
                 return Ok(policy_failure(path, &error));
@@ -51,9 +56,16 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
         },
         None => {
             eprintln!("keepgate: no policy file given (--config); forwarding everything");
-            (Policy::allow_all(), None)
+            (Policy::allow_all(), None, None)
         }
     };
+    let allowlist = configured_env
+        .unwrap_or_default()
+        .with(args.inherit_env)
+        .map_err(|message| anyhow::anyhow!("--inherit-env: {message}"))
+        .context("not starting the server")?;
+    let environment = allowlist.select(std::env::vars_os());
+    report_environment(&allowlist, &environment.withheld);
     let audit = match args.audit_log.or(audit_path) {
         Some(path) => {
             let path = expand_home(&path);
@@ -72,10 +84,35 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
         .context("cannot start the async runtime")?;
     runtime.block_on(keepgate_proxy::run_wrapped(
         &args.command,
+        environment.passed,
         mediator,
         shutdown_signal(),
     ))?;
     Ok(exit::SUCCESS)
+}
+
+/// Say on standard error which variables the server is not getting. Names
+/// only; a long list is cut short, since a shell's environment is mostly
+/// noise.
+fn report_environment(allowlist: &EnvAllowlist, withheld: &[String]) {
+    const SHOWN: usize = 8;
+    if withheld.is_empty() {
+        return;
+    }
+    let mut names = withheld
+        .iter()
+        .take(SHOWN)
+        .map(|name| name.escape_debug().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if withheld.len() > SHOWN {
+        let _ = write!(names, " and {} more", withheld.len() - SHOWN);
+    }
+    eprintln!(
+        "keepgate: the server's environment is limited to {}; withheld: {names}. \
+         Pass one with --inherit-env NAME",
+        allowlist.patterns().join(", "),
+    );
 }
 
 /// Completes when the process is asked to stop.
@@ -127,6 +164,17 @@ fn policy_check(path: &Path) -> anyhow::Result<u8> {
                 }
             );
             println!("  policy:   {}", policy.hash());
+            for upstream in &config.upstreams {
+                let env = match &upstream.inherit_env {
+                    Some(allowlist) if allowlist.patterns().is_empty() => "nothing".to_owned(),
+                    Some(allowlist) => allowlist.patterns().join(", "),
+                    None => format!(
+                        "{} (the default)",
+                        keepgate_policy::DEFAULT_INHERITED.join(", ")
+                    ),
+                };
+                println!("  server {}: environment limited to {env}", upstream.name);
+            }
             Ok(exit::SUCCESS)
         }
         Err(error) => Ok(policy_failure(path, &error)),

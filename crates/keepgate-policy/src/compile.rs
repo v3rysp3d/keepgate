@@ -135,6 +135,12 @@ impl Policy {
             }
             rules.push(rule);
         }
+        let mut upstreams = HashSet::new();
+        for upstream in &raw.upstreams {
+            if !upstreams.insert(upstream.name.as_str()) {
+                return Err(PolicyError::DuplicateUpstream(upstream.name.clone()));
+            }
+        }
         // Matchers have been validated, so the raw form holds only finite
         // numbers and serialises cleanly.
         let hash = digest_json(&raw)
@@ -157,6 +163,7 @@ impl Policy {
             },
             rules: Vec::new(),
             audit: Default::default(),
+            upstreams: Vec::new(),
         };
         // An empty rule list cannot fail to compile.
         Self::compile(raw).unwrap_or_else(|e| unreachable!("allow-all policy is valid: {e}"))
@@ -172,9 +179,9 @@ impl Policy {
         self.rules.len()
     }
 
-    /// A digest (`sha256:<hex>`) of the policy's meaning: version, defaults
-    /// and rules. Comments, key order and unrelated sections do not affect
-    /// it. Audit records carry it so a record can be tied to the policy that
+    /// A digest (`sha256:<hex>`) of the policy's meaning: version, defaults,
+    /// rules and upstream settings. Comments, key order and the `[audit]`
+    /// section do not affect it. Audit records carry it so a record can be tied to the policy that
     /// produced it.
     pub fn hash(&self) -> &str {
         &self.hash
@@ -569,6 +576,59 @@ mod tests {
             (
                 "version = 1\n[[rule]]\nid = \"r\"\nmatch = { tool = \"[\" }\ndecision = \"allow\"",
                 "rule `r`: `match.tool`",
+            ),
+        ];
+        for (text, expected) in cases {
+            let err = Config::from_toml(text).expect_err(text).to_string();
+            assert!(err.contains(expected), "{text:?}: unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn upstream_blocks_set_the_server_environment() {
+        let config = Config::from_toml(
+            r#"
+            version = 1
+            [[upstream]]
+            name = "fs"
+            inherit_env = ["PATH", "HOME"]
+            [[upstream]]
+            name = "github"
+            inherit_env = ["PATH", "GITHUB_*"]
+            [[upstream]]
+            name = "plain"
+            "#,
+        )
+        .unwrap();
+        let env = |name: &str| config.upstream(name).unwrap().inherit_env.clone();
+        assert_eq!(env("fs").unwrap().patterns(), ["PATH", "HOME"]);
+        assert!(env("github").unwrap().allows("GITHUB_TOKEN"));
+        assert!(!env("fs").unwrap().allows("GITHUB_TOKEN"));
+        assert!(env("plain").is_none());
+        assert!(config.upstream("absent").is_none());
+
+        // What a server may see is part of the policy's meaning.
+        let without = Config::from_toml("version = 1").unwrap();
+        assert_ne!(config.policy.hash(), without.policy.hash());
+
+        let cases = [
+            (
+                "version = 1\n[[upstream]]\nname = \"a\"\n[[upstream]]\nname = \"a\"",
+                "duplicate upstream name `a`",
+            ),
+            ("version = 1\n[[upstream]]\nname = \"\"", "non-empty `name`"),
+            (
+                "version = 1\n[[upstream]]\nname = \"a\"\ninherit_env = [\"A=B\"]",
+                "upstream `a`: `inherit_env`",
+            ),
+            // Gateway-mode keys are refused, not ignored.
+            (
+                "version = 1\n[[upstream]]\nname = \"a\"\ncommand = [\"npx\"]",
+                "`command` is part of the policy format but is not implemented",
+            ),
+            (
+                "version = 1\n[[upstream]]\nname = \"a\"\ntimeout = 3",
+                "unknown field `timeout`",
             ),
         ];
         for (text, expected) in cases {

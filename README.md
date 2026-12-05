@@ -27,6 +27,7 @@ Read this before the feature list.
 | Transparent proxy | `keepgate run -- <server command>` starts the server and relays every message in both directions: requests, responses, notifications and the requests a server makes of its client. It works with both protocol eras (the `initialize` handshake up to `2025-11-25`, and stateless `2026-07-28`) because it relays the negotiation instead of taking part in it. |
 | Policy | A TOML file of `allow` / `ask` / `deny` rules matched on server, tool name and argument values. Denied calls are answered by keepgate and never reach the server. Tools that are denied whatever their arguments are removed from `tools/list`. |
 | Audit log | JSON Lines, one record per decision and per outcome, hash-chained. `keepgate audit verify` detects any edit, deletion from the middle, reordering or duplication. |
+| Server environment | The server process gets an explicit list of environment variables (`PATH`, `HOME` and a few others by default) and nothing else from the client's environment. |
 | CLI | `run`, `policy check`, `policy explain`, `audit verify`. |
 
 **Transparency is tested, not asserted.** The official MCP conformance suite is run directly and through `keepgate run` on every pull request, for both protocol eras. Of the 96 scenarios in scope, 95 give identical results check by check; the one that differs is an unscored extension scenario where keepgate drops a request parameter the SDK's types do not model. [conformance/README.md](conformance/README.md) has the method, the tables and the limits.
@@ -125,6 +126,30 @@ keepgate run --config examples/keepgate.toml --server notes -- target/debug/exam
 ```
 
 With no `--config`, `keepgate run` forwards everything and says so on standard error.
+
+### The server's environment
+
+A server started by keepgate does not inherit keepgate's environment. It gets the variables on an allowlist and nothing else, so a token that happens to be in the client's environment is not handed to every server. By default the list is `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` (on Windows: `APPDATA`, `HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `PATH`, `PROCESSOR_ARCHITECTURE`, `PROGRAMFILES`, `TEMP`, `TMP`, `USERNAME`, `USERPROFILE`, plus the five variables Windows programs cannot start without).
+
+**This is the one place wrapping is not a drop-in change.** If your client config gives the server a variable through an `env` block, that variable now stops at keepgate until you name it:
+
+```json
+"command": "keepgate",
+"args": ["run", "--inherit-env", "GITHUB_TOKEN", "--", "npx", "-y", "some-server"],
+"env": { "GITHUB_TOKEN": "…" }
+```
+
+or, in the policy file, for the server `--server` names:
+
+```toml
+[[upstream]]
+name = "github"
+inherit_env = ["PATH", "HOME", "GITHUB_*"]   # the whole list; nothing else is inherited
+```
+
+`--inherit-env` adds to whichever list applies. A `*` in a name matches any run of characters. At start, keepgate prints the names (never the values) of the variables it withheld, so a server that fails for want of one is easy to diagnose.
+
+This limits what a server is handed. It does not stop a server reading files, and it is not a sandbox.
 
 ## Policy
 

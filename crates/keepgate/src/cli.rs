@@ -40,6 +40,12 @@ pub(crate) struct RunArgs {
     #[arg(long, value_name = "FILE")]
     pub(crate) audit_log: Option<PathBuf>,
 
+    /// Pass this environment variable to the server, in addition to the
+    /// allowlist (`inherit_env` in the policy file, or PATH, HOME and a few
+    /// others by default). A `*` matches any run of characters. Repeatable.
+    #[arg(long, value_name = "NAME", value_delimiter = ',')]
+    pub(crate) inherit_env: Vec<String>,
+
     /// The server command and its arguments, after `--`.
     #[arg(last = true, required = true, value_name = "COMMAND")]
     pub(crate) command: Vec<String>,

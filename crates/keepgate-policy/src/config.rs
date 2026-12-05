@@ -10,7 +10,7 @@ use keepgate_core::Decision;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Policy, PolicyError};
+use crate::{EnvAllowlist, Policy, PolicyError};
 
 /// The policy file version this build reads.
 pub(crate) const SUPPORTED_VERSION: u32 = 1;
@@ -22,6 +22,19 @@ pub struct Config {
     pub policy: Policy,
     /// The `[audit]` section.
     pub audit: AuditSettings,
+    /// The `[[upstream]]` blocks: settings for the servers behind the
+    /// gateway.
+    pub upstreams: Vec<Upstream>,
+}
+
+/// One `[[upstream]]` block: the settings of a server behind the gateway.
+#[derive(Debug, Clone)]
+pub struct Upstream {
+    /// The name rules know the server by, and `keepgate run --server` selects.
+    pub name: String,
+    /// The environment variables the server process receives. `None` when
+    /// the block does not say, in which case the default list applies.
+    pub inherit_env: Option<EnvAllowlist>,
 }
 
 impl Config {
@@ -38,10 +51,21 @@ impl Config {
     pub fn from_toml(text: &str) -> Result<Self, PolicyError> {
         let raw: RawConfig = toml::from_str(text)?;
         let audit = raw.audit.clone();
+        let upstreams = raw
+            .upstreams
+            .iter()
+            .map(RawUpstream::compile)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Config {
             policy: Policy::compile(raw)?,
             audit,
+            upstreams,
         })
+    }
+
+    /// The `[[upstream]]` block called `name`, if there is one.
+    pub fn upstream(&self, name: &str) -> Option<&Upstream> {
+        self.upstreams.iter().find(|upstream| upstream.name == name)
     }
 }
 
@@ -100,6 +124,70 @@ pub(crate) struct RawConfig {
     pub(crate) rules: Vec<RawRule>,
     #[serde(default, skip_serializing)]
     pub(crate) audit: AuditSettings,
+    #[serde(default, rename = "upstream", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) upstreams: Vec<RawUpstream>,
+}
+
+/// An `[[upstream]]` block as written.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawUpstream {
+    pub(crate) name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inherit_env: Option<Vec<String>>,
+
+    // Keys the format defines for gateway mode, which this version does not
+    // have. They are parsed so the error can say so.
+    #[serde(default, skip_serializing)]
+    pub(crate) transport: Option<Value>,
+    #[serde(default, skip_serializing)]
+    pub(crate) command: Option<Value>,
+    #[serde(default, skip_serializing)]
+    pub(crate) url: Option<Value>,
+    #[serde(default, skip_serializing)]
+    pub(crate) auth: Option<Value>,
+    #[serde(default, skip_serializing)]
+    pub(crate) trust: Option<Value>,
+    #[serde(default, skip_serializing)]
+    pub(crate) labels: Option<Value>,
+}
+
+impl RawUpstream {
+    fn compile(&self) -> Result<Upstream, PolicyError> {
+        let err = |message: String| PolicyError::Upstream {
+            name: self.name.clone(),
+            message,
+        };
+        if self.name.trim().is_empty() {
+            return Err(err("an upstream needs a non-empty `name`".to_owned()));
+        }
+        for (key, present) in [
+            ("transport", self.transport.is_some()),
+            ("command", self.command.is_some()),
+            ("url", self.url.is_some()),
+            ("auth", self.auth.is_some()),
+            ("trust", self.trust.is_some()),
+            ("labels", self.labels.is_some()),
+        ] {
+            if present {
+                return Err(err(format!(
+                    "`{key}` is part of the policy format but is not implemented in this version \
+                     of keepgate. In wrap mode the server command is given to `keepgate run` \
+                     after `--`, and an upstream block may set `inherit_env` only"
+                )));
+            }
+        }
+        let inherit_env = self
+            .inherit_env
+            .as_ref()
+            .map(|names| EnvAllowlist::new(names.iter().cloned()))
+            .transpose()
+            .map_err(|message| err(format!("`inherit_env`: {message}")))?;
+        Ok(Upstream {
+            name: self.name.clone(),
+            inherit_env,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

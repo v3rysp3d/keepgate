@@ -96,6 +96,15 @@ impl ServerHandler for Notes {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // For the tests of the environment allowlist: say which variables this
+    // process was started with. Names only, on standard error.
+    if std::env::args().any(|arg| arg == "--print-env") {
+        let mut names: Vec<String> = std::env::vars_os()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        eprintln!("demo-server env: {}", names.join(" "));
+    }
     let server = Notes::new().serve(rmcp::transport::stdio()).await?;
     server.waiting().await?;
     Ok(())

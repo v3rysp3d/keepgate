@@ -32,6 +32,17 @@ pub enum PolicyError {
         /// What is wrong with it.
         message: String,
     },
+    /// An `[[upstream]]` block does not make sense.
+    #[error("upstream `{name}`: {message}")]
+    Upstream {
+        /// The offending block's name.
+        name: String,
+        /// What is wrong with it.
+        message: String,
+    },
+    /// Two `[[upstream]]` blocks share a name.
+    #[error("duplicate upstream name `{0}`")]
+    DuplicateUpstream(String),
     /// Two rules share an id.
     #[error("duplicate rule id `{0}`")]
     DuplicateRuleId(String),
