@@ -1,0 +1,19 @@
+[[case]]
+name = "reads are allowed"
+call = { server = "github", tool = "list_issues", arguments = { repo = "acme/widget" } }
+expect = { decision = "allow", rule = "gh-reads" }
+
+[[case]]
+name = "writes ask"
+call = { server = "github", tool = "create_issue", arguments = { repo = "acme/widget" } }
+expect = { decision = "ask", rule = "gh-writes-ask" }
+
+[[case]]
+name = "writes to the scratch repository fall to the default, which asks"
+call = { server = "github", tool = "create_issue", arguments = { repo = "scratch-sandbox" } }
+expect = { decision = "ask" }
+
+[[case]]
+name = "an unknown server gets the default"
+call = { server = "slack", tool = "post_message" }
+expect = { decision = "ask" }

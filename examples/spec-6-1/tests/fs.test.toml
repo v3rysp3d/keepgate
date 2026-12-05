@@ -1,0 +1,39 @@
+[[case]]
+name = "ssh key read is denied even though reads are allowed"
+call = { server = "fs", tool = "read_file", arguments = { path = "/home/me/.ssh/id_ed25519" } }
+expect = { decision = "deny", rule = "fs-never-dotfiles" }
+
+[[case]]
+name = "write outside project asks"
+call = { server = "fs", tool = "write_file", arguments = { path = "/home/me/notes.txt", content = "x" } }
+expect = { decision = "ask" }
+
+[[case]]
+name = "write inside project is allowed"
+call = { server = "fs", tool = "write_file", arguments = { path = "/home/me/projects/app/src/main.rs", content = "x" } }
+expect = { decision = "allow", rule = "fs-writes-in-project" }
+
+[[case]]
+name = "write that climbs out of the project asks"
+call = { server = "fs", tool = "write_file", arguments = { path = "/home/me/projects/app/../other/x", content = "x" } }
+expect = { decision = "ask" }
+
+[[case]]
+name = "a sibling directory sharing the project's name prefix is outside"
+call = { server = "fs", tool = "write_file", arguments = { path = "/home/me/projects/app-secrets/x", content = "x" } }
+expect = { decision = "ask" }
+
+[[case]]
+name = "a relative path is not trusted to be inside the project"
+call = { server = "fs", tool = "write_file", arguments = { path = "src/main.rs", content = "x" } }
+expect = { decision = "ask" }
+
+[[case]]
+name = "dotfile write inside the project is still denied"
+call = { server = "fs", tool = "write_file", arguments = { path = "/home/me/projects/app/.env", content = "x" } }
+expect = { decision = "deny", rule = "fs-never-dotfiles" }
+
+[[case]]
+name = "plain read is allowed"
+call = { server = "fs", tool = "read_file", arguments = { path = "/home/me/notes.txt" } }
+expect = { decision = "allow", rule = "fs-reads" }

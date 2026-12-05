@@ -68,6 +68,19 @@ pub(crate) enum PolicyCommand {
         #[arg(long, value_name = "JSON")]
         call: String,
     },
+    /// Run test files against a policy: each `[[case]]` states the decision
+    /// a call must get. Exits 3 if any case fails.
+    ///
+    /// Without FILE arguments, runs every `*.test.toml` in `tests/` beside
+    /// the policy file.
+    Test {
+        /// Policy file.
+        #[arg(long, short, env = "KEEPGATE_CONFIG", value_name = "FILE")]
+        config: PathBuf,
+        /// Test files.
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

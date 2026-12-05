@@ -1,0 +1,46 @@
+# The example policy from section 6.1 of the specification, cut down to what
+# this version enforces. Left out, because keepgate refuses to load a policy
+# it cannot enforce: the gateway-mode [[upstream]] keys, the secret rule
+# (`contains_secret`), [[validate.url]], [scan], [[limit]], [[flow]], [pins]
+# and [approvals]; they arrive in later milestones.
+#
+#   keepgate policy test --config examples/spec-6-1/keepgate.toml
+#   (runs examples/spec-6-1/tests/*.test.toml)
+
+version = 1
+
+[defaults]
+decision = "ask"
+on_ask_unavailable = "deny"
+
+[validate]
+json_schema = "enforce"
+
+[[rule]]
+id = "fs-reads"
+match = { server = "fs", tool = ["read_*", "list_*", "search_files", "get_file_info"] }
+decision = "allow"
+
+[[rule]]
+id = "fs-writes-in-project"
+match = { server = "fs", tool = ["write_file", "edit_file", "create_directory"] }
+args = [{ pointer = "/path", path_within = ["/home/me/projects/app"] }]
+decision = "allow"
+
+[[rule]]
+id = "fs-never-dotfiles"
+match = { server = "fs", tool = "*" }
+args = [{ pointer = "/path", glob = ["**/.ssh/**", "**/.aws/**", "**/.env*", "**/.git/config"] }]
+decision = "deny"
+reason = "credential paths are never readable or writable through the gateway"
+
+[[rule]]
+id = "gh-reads"
+match = { server = "github", tool = ["get_*", "list_*", "search_*"] }
+decision = "allow"
+
+[[rule]]
+id = "gh-writes-ask"
+match = { server = "github", tool = ["create_*", "update_*", "merge_*", "delete_*", "push_*"] }
+decision = "ask"
+unless = [{ pointer = "/repo", equals = "scratch-sandbox" }]

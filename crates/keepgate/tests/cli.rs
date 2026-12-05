@@ -514,3 +514,34 @@ fn sigterm_shuts_the_server_down() {
     wait_for(&stopped);
     assert_eq!(keepgate.wait().unwrap().code(), Some(0));
 }
+
+/// The milestone 1 exit test: the policy of specification section 6.1
+/// behaves as its test files say.
+#[test]
+fn policy_test_runs_the_spec_example_and_reports_failures() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/spec-6-1");
+    let config = dir.join("keepgate.toml");
+    let output = keepgate(&["policy", "test", "--config", config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert!(stdout(&output).contains("0 failed"), "{}", stdout(&output));
+    assert!(stdout(&output).contains("ok    ssh key read is denied"));
+
+    // A test file that disagrees with the policy fails with exit code 3.
+    let temp = tempfile::tempdir().unwrap();
+    let bad = temp.path().join("bad.test.toml");
+    std::fs::write(
+        &bad,
+        "[[case]]\nname = \"wrongly expects allow\"\ncall = { server = \"fs\", tool = \"read_file\", arguments = { path = \"/home/me/.ssh/id\" } }\nexpect = { decision = \"allow\" }\n",
+    )
+    .unwrap();
+    let output = keepgate(&[
+        "policy",
+        "test",
+        "--config",
+        config.to_str().unwrap(),
+        bad.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    assert!(stdout(&output).contains("FAIL  wrongly expects allow"));
+    assert!(stdout(&output).contains("expected decision allow, got deny"));
+}

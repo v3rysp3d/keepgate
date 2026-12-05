@@ -21,6 +21,7 @@ pub(crate) fn dispatch(cli: Cli) -> u8 {
         Command::Run(args) => run(args),
         Command::Policy(PolicyCommand::Check { config }) => policy_check(&config),
         Command::Policy(PolicyCommand::Explain { config, call }) => policy_explain(&config, &call),
+        Command::Policy(PolicyCommand::Test { config, files }) => policy_test(&config, &files),
         Command::Audit(AuditCommand::Verify { path }) => audit_verify(&path),
     };
     match result {
@@ -179,6 +180,71 @@ fn policy_check(path: &Path) -> anyhow::Result<u8> {
         }
         Err(error) => Ok(policy_failure(path, &error)),
     }
+}
+
+fn policy_test(config_path: &Path, files: &[PathBuf]) -> anyhow::Result<u8> {
+    let config = match Config::load(config_path) {
+        Ok(config) => config,
+        Err(error) => return Ok(policy_failure(config_path, &error)),
+    };
+    let files = if files.is_empty() {
+        let dir = config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("tests");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .with_context(|| format!("no test files given, and cannot read {}", dir.display()))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".test.toml"))
+            })
+            .collect();
+        found.sort();
+        if found.is_empty() {
+            anyhow::bail!("no *.test.toml files in {}", dir.display());
+        }
+        found
+    } else {
+        files.to_vec()
+    };
+
+    let (mut passed, mut failed) = (0usize, 0usize);
+    for file in &files {
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("cannot read {}", file.display()))?;
+        let tests = match keepgate_policy::TestFile::from_toml(&text) {
+            Ok(tests) => tests,
+            Err(error) => {
+                eprintln!("keepgate: {}: {error}", file.display());
+                return Ok(exit::POLICY);
+            }
+        };
+        if tests.is_empty() {
+            eprintln!("keepgate: {}: no [[case]] tables", file.display());
+            return Ok(exit::POLICY);
+        }
+        for result in tests.run(&config.policy) {
+            if result.passed() {
+                passed += 1;
+                println!("ok    {}", result.name);
+            } else {
+                failed += 1;
+                println!("FAIL  {}", result.name);
+                for failure in &result.failures {
+                    println!("        {failure}");
+                }
+            }
+        }
+    }
+    println!("{passed} passed, {failed} failed");
+    Ok(if failed == 0 {
+        exit::SUCCESS
+    } else {
+        exit::POLICY
+    })
 }
 
 /// The `--call` argument of `policy explain`.
