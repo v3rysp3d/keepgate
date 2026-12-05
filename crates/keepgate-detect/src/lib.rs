@@ -22,3 +22,6 @@ pub mod schema;
 pub mod url;
 
 pub use keepgate_core::Judgement;
+
+#[cfg(test)]
+mod proptests;

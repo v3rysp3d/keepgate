@@ -83,6 +83,21 @@ fn arb_arg_matcher() -> impl Strategy<Value = RawArgMatcher> {
             equals: Some(json!({})),
             ..blank("")
         }),
+        Just(RawArgMatcher {
+            path_within: Some(OneOrMany::One("/tmp".to_owned())),
+            ..blank("/path")
+        }),
+        Just(RawArgMatcher {
+            url_host_in: Some(OneOrMany::Many(vec![
+                "docs.rs".to_owned(),
+                "*.github.com".to_owned()
+            ])),
+            ..blank("/url")
+        }),
+        Just(RawArgMatcher {
+            url_scheme_in: Some(OneOrMany::One("https".to_owned())),
+            ..blank("/url")
+        }),
     ]
 }
 
@@ -116,17 +131,39 @@ fn arb_rules(max: usize) -> impl Strategy<Value = Vec<RawRule>> {
 fn arb_arguments() -> impl Strategy<Value = Value> {
     (
         prop::option::of(prop::sample::select(
-            &["/tmp/a", "/tmp/a/b", "/home/me/.ssh/id", "notes", ""][..],
+            &[
+                "/tmp/a",
+                "/tmp/a/b",
+                "/tmp/../etc/passwd",
+                "/tmp/a\0b",
+                "/home/me/.ssh/id",
+                "notes",
+                "",
+            ][..],
         )),
         prop::option::of(0i8..5),
+        prop::option::of(prop::sample::select(
+            &[
+                "https://docs.rs/x",
+                "http://docs.rs/x",
+                "https://api.github.com/",
+                "https://docs.rs\\@evil.example/",
+                "https://u@docs.rs/",
+                "https://evil.example/",
+                "not a url",
+            ][..],
+        )),
     )
-        .prop_map(|(path, n)| {
+        .prop_map(|(path, n, url)| {
             let mut arguments = serde_json::Map::new();
             if let Some(path) = path {
                 arguments.insert("path".to_owned(), json!(path));
             }
             if let Some(n) = n {
                 arguments.insert("n".to_owned(), json!(n));
+            }
+            if let Some(url) = url {
+                arguments.insert("url".to_owned(), json!(url));
             }
             Value::Object(arguments)
         })
@@ -220,5 +257,32 @@ proptest! {
             let call = ToolCall { server, tool, arguments: &arguments };
             prop_assert_eq!(policy.evaluate(&call).decision, Decision::Deny);
         }
+    }
+
+    /// A value the validators cannot judge never earns an allow: if the only
+    /// thing that could allow a call is a validator rule, an unclear value
+    /// falls through to the default.
+    #[test]
+    fn an_unclear_value_never_earns_an_allow(
+        path in prop::sample::select(&["src/a", "~/x", "/tmp/a\0b", "/tmp/../../x", "C:file"][..]),
+    ) {
+        let allow = RawRule {
+            id: "allow".to_owned(),
+            target: RawTarget { server: OneOrMany::One("*".to_owned()), tool: OneOrMany::One("*".to_owned()) },
+            args: vec![RawArgMatcher {
+                path_within: Some(OneOrMany::One("/tmp".to_owned())),
+                pointer: "/path".to_owned(),
+                equals: None, one_of: None, glob: None, regex: None, max_len: None, range: None,
+                url_host_in: None, url_scheme_in: None, contains_secret: None, matches: None,
+            }],
+            unless: Vec::new(),
+            decision: Decision::Allow,
+            reason: None,
+        };
+        let policy = compile(Decision::Deny, vec![allow]);
+        let arguments = json!({ "path": path });
+        let verdict = policy.evaluate(&ToolCall { server: "s", tool: "t", arguments: &arguments });
+        prop_assert_eq!(verdict.decision, Decision::Deny);
+        prop_assert!(verdict.is_default());
     }
 }
