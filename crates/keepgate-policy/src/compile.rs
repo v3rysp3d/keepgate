@@ -6,7 +6,7 @@ use keepgate_core::{Decision, ToolCall, digest_json};
 
 use crate::{
     PolicyError,
-    config::{Defaults, RawConfig, RawRule, SUPPORTED_VERSION},
+    config::{Defaults, RawConfig, RawRule, SUPPORTED_VERSION, SchemaMode},
     matcher::{ArgMatcher, NameSet},
 };
 
@@ -14,6 +14,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Policy {
     defaults: Defaults,
+    schema_mode: SchemaMode,
     rules: Vec<Rule>,
     hash: String,
 }
@@ -141,6 +142,13 @@ impl Policy {
                 supported: SUPPORTED_VERSION,
             });
         }
+        if raw.validate.url.is_some() {
+            return Err(PolicyError::rule(
+                "<validate>",
+                "`[[validate.url]]` is part of the policy format but is not implemented in this \
+                 version of keepgate; use `url_scheme_in` and `url_host_in` in a rule's `args`",
+            ));
+        }
         let mut seen = HashSet::new();
         let mut rules = Vec::with_capacity(raw.rules.len());
         for raw_rule in &raw.rules {
@@ -162,6 +170,7 @@ impl Policy {
             .map_err(|e| PolicyError::rule("<policy>", format!("cannot hash policy: {e}")))?;
         Ok(Policy {
             defaults: raw.defaults,
+            schema_mode: raw.validate.json_schema,
             rules,
             hash,
         })
@@ -178,6 +187,7 @@ impl Policy {
             },
             rules: Vec::new(),
             audit: Default::default(),
+            validate: Default::default(),
             upstreams: Vec::new(),
         };
         // An empty rule list cannot fail to compile.
@@ -187,6 +197,11 @@ impl Policy {
     /// The `[defaults]` in force.
     pub fn defaults(&self) -> Defaults {
         self.defaults
+    }
+
+    /// How arguments are checked against tools' input schemas.
+    pub fn schema_mode(&self) -> SchemaMode {
+        self.schema_mode
     }
 
     /// Number of rules.

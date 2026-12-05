@@ -10,6 +10,8 @@ repository.workspace = true
 
 [dependencies]
 keepgate-core = { workspace = true }
+jsonschema = { workspace = true }
+serde_json = { workspace = true }
 unicode-normalization = { workspace = true }
 url = { workspace = true }
 

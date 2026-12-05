@@ -35,7 +35,7 @@ mod error;
 mod matcher;
 
 pub use compile::{MatchedRule, Policy, Verdict};
-pub use config::{AskFallback, AuditSettings, Config, Defaults, Upstream};
+pub use config::{AskFallback, AuditSettings, Config, Defaults, SchemaMode, Upstream};
 pub use env::{DEFAULT_INHERITED, EnvAllowlist, SelectedEnv};
 pub use error::PolicyError;
 

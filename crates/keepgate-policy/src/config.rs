@@ -103,6 +103,42 @@ impl Default for Defaults {
     }
 }
 
+/// How strictly arguments are checked against a tool's `inputSchema`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SchemaMode {
+    /// A call whose arguments do not fit the schema is blocked. The default.
+    Enforce,
+    /// A mismatch is logged on stderr and the call goes on.
+    Warn,
+    /// Arguments are not checked.
+    Off,
+}
+
+/// The `[validate]` section as written.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawValidate {
+    #[serde(default = "default_schema_mode")]
+    pub(crate) json_schema: SchemaMode,
+    // `[[validate.url]]` is defined by the format but not enforced yet.
+    #[serde(default, skip_serializing)]
+    pub(crate) url: Option<Value>,
+}
+
+fn default_schema_mode() -> SchemaMode {
+    SchemaMode::Enforce
+}
+
+impl Default for RawValidate {
+    fn default() -> Self {
+        RawValidate {
+            json_schema: default_schema_mode(),
+            url: None,
+        }
+    }
+}
+
 /// What an `ask` decision becomes when there is nobody to ask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -124,6 +160,8 @@ pub(crate) struct RawConfig {
     pub(crate) rules: Vec<RawRule>,
     #[serde(default, skip_serializing)]
     pub(crate) audit: AuditSettings,
+    #[serde(default)]
+    pub(crate) validate: RawValidate,
     #[serde(default, rename = "upstream", skip_serializing_if = "Vec::is_empty")]
     pub(crate) upstreams: Vec<RawUpstream>,
 }

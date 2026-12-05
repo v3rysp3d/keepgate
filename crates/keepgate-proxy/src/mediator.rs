@@ -1,11 +1,12 @@
 //! Policy and audit for the two things the relay mediates: tool calls and
 //! tool listings.
 
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 use keepgate_audit::{Action, AuditLog, Event, Outcome};
 use keepgate_core::{Decision, ToolCall, digest_json};
-use keepgate_policy::{AskFallback, Policy, Verdict};
+use keepgate_detect::schema::ArgSchema;
+use keepgate_policy::{AskFallback, Policy, SchemaMode, Verdict};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, ListToolsResult, MetaObject};
 use serde_json::{Value, json};
 
@@ -25,6 +26,9 @@ pub struct Mediator {
     client: Option<String>,
     policy: Policy,
     audit: Option<AuditLog>,
+    /// The compiled `inputSchema` of each tool the upstream has listed. A
+    /// tool whose schema could not be compiled is `None`.
+    schemas: HashMap<String, Option<ArgSchema>>,
 }
 
 /// A forwarded call that has not been answered yet.
@@ -59,6 +63,7 @@ impl Mediator {
             client: None,
             policy,
             audit,
+            schemas: HashMap::new(),
         }
     }
 
@@ -99,7 +104,7 @@ impl Mediator {
             tool,
             arguments: &arguments,
         });
-        let forward = match verdict.decision {
+        let mut forward = match verdict.decision {
             Decision::Allow => true,
             Decision::Deny => false,
             // There is no approval channel yet, so nobody can be asked.
@@ -107,9 +112,26 @@ impl Mediator {
         };
 
         let display_tool = printable(tool);
+        // A call the policy lets through must also fit the tool's schema.
+        let mut schema_problems = None;
+        if forward {
+            schema_problems = self.schema_problems(tool, &arguments);
+            if schema_problems.is_some() && self.policy.schema_mode() == SchemaMode::Enforce {
+                forward = false;
+            } else if let Some(problems) = &schema_problems {
+                tracing::warn!(tool = %display_tool, ?problems, "arguments do not match the tool's input schema");
+            }
+        }
+        let rejected_by_schema = schema_problems.is_some() && !forward;
         let mut call_seq = None;
         if self.audit.is_some() {
-            match self.record_call(&display_tool, &arguments, &verdict, forward) {
+            match self.record_call(
+                &display_tool,
+                &arguments,
+                &verdict,
+                forward,
+                rejected_by_schema,
+            ) {
                 Ok(seq) => call_seq = Some(seq),
                 Err(error) => {
                     tracing::error!(%error, "audit log unavailable; refusing the call");
@@ -132,6 +154,23 @@ impl Mediator {
                 forwarded_at: Instant::now(),
             });
         }
+        if let (true, Some(problems)) = (rejected_by_schema, schema_problems) {
+            return CallDecision::Block(blocked_result(
+                format!(
+                    "keepgate blocked this call to {}.{display_tool}: its arguments do not match \
+                     the tool's input schema ({}). The call was not made.",
+                    self.server,
+                    problems.join("; ")
+                ),
+                json!({
+                    "decision": "deny",
+                    "action": "blocked",
+                    "cause": "schema",
+                    "problems": problems,
+                    "policy": self.policy.hash(),
+                }),
+            ));
+        }
         CallDecision::Block(blocked_result(
             self.explain_block(&display_tool, &verdict),
             json!({
@@ -150,14 +189,25 @@ impl Mediator {
         arguments: &Value,
         verdict: &Verdict,
         forward: bool,
+        rejected_by_schema: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let event = Event::ToolCall {
             principal: self.principal(),
             server: self.server.clone(),
             tool: tool.to_owned(),
             args_digest: digest_json(arguments)?,
-            decision: verdict.decision,
-            rules: verdict.deciding_rule_ids(),
+            // A call stopped by its schema is recorded as denied by the
+            // pseudo-rule `json_schema`, whatever the policy said.
+            decision: if rejected_by_schema {
+                Decision::Deny
+            } else {
+                verdict.decision
+            },
+            rules: if rejected_by_schema {
+                vec!["json_schema".to_owned()]
+            } else {
+                verdict.deciding_rule_ids()
+            },
             action: if forward {
                 Action::Forwarded
             } else {
@@ -203,6 +253,19 @@ impl Mediator {
         }
     }
 
+    /// What is wrong with the arguments, if the tool's schema is known and
+    /// they do not fit it (or the schema itself could not be used).
+    fn schema_problems(&self, tool: &str, arguments: &Value) -> Option<Vec<String>> {
+        if self.policy.schema_mode() == SchemaMode::Off {
+            return None;
+        }
+        // A tool the upstream never listed has no schema to check against.
+        match self.schemas.get(tool)? {
+            Some(schema) => schema.validate(arguments).err(),
+            None => Some(vec!["the tool's input schema could not be used".to_owned()]),
+        }
+    }
+
     /// Record how a forwarded call ended. `bytes` is the size of what was
     /// returned to the client.
     pub(crate) fn record_outcome(&mut self, ticket: CallTicket, outcome: Outcome, bytes: usize) {
@@ -228,6 +291,13 @@ impl Mediator {
     /// result, and record what was hidden.
     pub(crate) fn filter_tools(&mut self, result: &mut ListToolsResult) {
         let offered = result.tools.len();
+        for tool in &result.tools {
+            let compiled = ArgSchema::compile(&Value::Object((*tool.input_schema).clone()));
+            if let Err(error) = &compiled {
+                tracing::warn!(tool = %printable(&tool.name), %error, "unusable input schema");
+            }
+            self.schemas.insert(tool.name.to_string(), compiled.ok());
+        }
         let mut hidden = Vec::new();
         result.tools.retain(|tool| {
             let denied = self.policy.is_denied_outright(&self.server, &tool.name);
@@ -352,6 +422,84 @@ mod tests {
         assert_eq!(verdict["rules"], json!(["no-dotfiles"]));
         assert_eq!(verdict["default"], false);
         assert_eq!(verdict["policy"], mediator.policy().hash());
+    }
+
+    fn listed(mediator: &mut Mediator, tools: Vec<(&str, Value)>) {
+        let tools = tools
+            .into_iter()
+            .map(|(name, schema)| {
+                rmcp::model::Tool::new(name.to_owned(), "t", schema.as_object().cloned().unwrap())
+            })
+            .collect();
+        mediator.filter_tools(&mut ListToolsResult::with_all_items(tools));
+    }
+
+    #[test]
+    fn arguments_are_checked_against_the_listed_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        });
+        let mut gate = mediator("version = 1\n[defaults]\ndecision = \"allow\"");
+        // Not listed yet: nothing to check against, so the call goes.
+        assert!(matches!(
+            gate.decide_call("read_file", None),
+            CallDecision::Forward(_)
+        ));
+        listed(&mut gate, vec![("read_file", schema.clone())]);
+        assert!(matches!(
+            gate.decide_call("read_file", Some(&arguments(json!({"path": "/a"})))),
+            CallDecision::Forward(_)
+        ));
+        let (text, verdict) =
+            blocked_text(gate.decide_call("read_file", Some(&arguments(json!({"path": 5})))));
+        assert!(
+            text.contains("do not match the tool's input schema"),
+            "{text}"
+        );
+        assert_eq!(verdict["cause"], "schema");
+        assert_eq!(verdict["decision"], "deny");
+        assert!(verdict["problems"][0].as_str().unwrap().contains("/path"));
+        assert!(matches!(
+            gate.decide_call("read_file", None),
+            CallDecision::Block(_)
+        ));
+
+        // `warn` lets the call through, `off` does not look.
+        for mode in ["warn", "off"] {
+            let mut gate = mediator(&format!(
+                "version = 1\n[defaults]\ndecision = \"allow\"\n[validate]\njson_schema = \"{mode}\""
+            ));
+            listed(&mut gate, vec![("read_file", schema.clone())]);
+            assert!(matches!(
+                gate.decide_call("read_file", None),
+                CallDecision::Forward(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_schema_failure_is_recorded_as_a_denial() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut mediator = Mediator::new(
+            "fs",
+            Policy::allow_all(),
+            Some(AuditLog::open(&path).unwrap()),
+        );
+        listed(
+            &mut mediator,
+            vec![("t", json!({"type": "object", "required": ["a"]}))],
+        );
+        assert!(matches!(
+            mediator.decide_call("t", None),
+            CallDecision::Block(_)
+        ));
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            log.contains(r#""action":"blocked""#) && log.contains(r#""rules":["json_schema"]"#)
+        );
     }
 
     #[test]

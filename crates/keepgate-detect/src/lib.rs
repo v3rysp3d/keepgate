@@ -18,6 +18,7 @@
 //! and always satisfies a rule that restricts.
 
 pub mod path;
+pub mod schema;
 pub mod url;
 
 pub use keepgate_core::Judgement;

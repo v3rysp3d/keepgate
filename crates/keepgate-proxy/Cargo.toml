@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 keepgate-core = { workspace = true }
+keepgate-detect = { workspace = true }
 keepgate-policy = { workspace = true }
 keepgate-audit = { workspace = true }
 rmcp = { workspace = true, features = [
