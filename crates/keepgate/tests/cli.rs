@@ -149,7 +149,7 @@ async fn wrap_mode_end_to_end() {
     let output = keepgate(&["audit", "verify", audit.to_str().unwrap()]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        stdout(&output).contains("records:  8"),
+        stdout(&output).contains("records:  9"),
         "{}",
         stdout(&output)
     );
@@ -544,4 +544,86 @@ fn policy_test_runs_the_spec_example_and_reports_failures() {
     assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
     assert!(stdout(&output).contains("FAIL  wrongly expects allow"));
     assert!(stdout(&output).contains("expected decision allow, got deny"));
+}
+
+/// The milestone 1 exit test for the audit log: one flipped byte anywhere in
+/// a log, and `audit verify` exits with status 4. Signed checkpoints are
+/// checked against the key when it is given.
+#[test]
+fn a_flipped_byte_in_the_log_is_detected_and_a_key_pins_the_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("keepgate.toml");
+    let audit = dir.path().join("audit.jsonl");
+    std::fs::write(
+        &policy,
+        format!(
+            "version = 1\n[defaults]\ndecision = \"deny\"\n[audit]\npath = \"{}\"\nsign = true\ncheckpoint_every = \"2 records\"\n",
+            audit.display()
+        ),
+    )
+    .unwrap();
+
+    // `keepgate run` with a server that exits at once still writes nothing
+    // until a call arrives, so write records through the library instead.
+    let signer = keepgate_audit::Signer::load_or_create(&dir.path().join("audit.key")).unwrap();
+    {
+        let mut log = keepgate_audit::AuditLog::open(&audit)
+            .unwrap()
+            .with_checkpoints(
+                keepgate_audit::Checkpoints {
+                    every_records: 2,
+                    every: std::time::Duration::ZERO,
+                },
+                Some(signer),
+            );
+        for call_seq in 0..5 {
+            log.append(&keepgate_audit::Event::ToolResult {
+                server: "fs".into(),
+                tool: "read_file".into(),
+                call_seq,
+                outcome: keepgate_audit::Outcome::Result,
+                bytes: 3,
+                upstream_ms: 1,
+            })
+            .unwrap();
+        }
+    }
+    let key_file = dir.path().join("audit.key");
+    let path = audit.to_str().unwrap();
+
+    let output = keepgate(&[
+        "audit",
+        "verify",
+        path,
+        "--key-file",
+        key_file.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("(3 signatures checked)"),
+        "{}",
+        stdout(&output)
+    );
+    let output = keepgate(&["audit", "verify", path]);
+    assert!(
+        stdout(&output).contains("NOT checked"),
+        "{}",
+        stdout(&output)
+    );
+
+    // Flip one byte in the middle.
+    let mut bytes = std::fs::read(&audit).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x01;
+    std::fs::write(&audit, &bytes).unwrap();
+    let output = keepgate(&["audit", "verify", path]);
+    assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
+    assert!(stderr(&output).contains("verification FAILED"));
+
+    // A different key does not vouch for the log.
+    bytes[middle] ^= 0x01;
+    std::fs::write(&audit, &bytes).unwrap();
+    let other = keepgate_audit::Signer::generate().unwrap().public_key();
+    let output = keepgate(&["audit", "verify", path, "--public-key", &other]);
+    assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
 }

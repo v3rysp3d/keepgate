@@ -1,12 +1,13 @@
 use std::{
     fmt::Write as _,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::Context as _;
-use keepgate_audit::AuditLog;
+use keepgate_audit::{AuditLog, Checkpoints, Signer, TrustedKey};
 use keepgate_core::{Decision, ToolCall};
-use keepgate_policy::{Config, EnvAllowlist, Policy, PolicyError};
+use keepgate_policy::{AuditSettings, Config, EnvAllowlist, Policy, PolicyError};
 use keepgate_proxy::Mediator;
 use serde::Deserialize;
 use serde_json::Value;
@@ -22,7 +23,11 @@ pub(crate) fn dispatch(cli: Cli) -> u8 {
         Command::Policy(PolicyCommand::Check { config }) => policy_check(&config),
         Command::Policy(PolicyCommand::Explain { config, call }) => policy_explain(&config, &call),
         Command::Policy(PolicyCommand::Test { config, files }) => policy_test(&config, &files),
-        Command::Audit(AuditCommand::Verify { path }) => audit_verify(&path),
+        Command::Audit(AuditCommand::Verify {
+            path,
+            public_key,
+            key_file,
+        }) => audit_verify(&path, public_key.as_deref(), key_file.as_deref()),
     };
     match result {
         Ok(code) => code,
@@ -42,13 +47,13 @@ fn policy_failure(path: &Path, error: &PolicyError) -> u8 {
 fn run(args: RunArgs) -> anyhow::Result<u8> {
     // Fail closed: everything that can be wrong with the configuration is
     // found before the server is started.
-    let (policy, audit_path, configured_env) = match &args.config {
+    let (policy, audit_settings, configured_env) = match &args.config {
         Some(path) => match Config::load(path) {
             Ok(config) => {
                 let env = config
                     .upstream(&args.server)
                     .and_then(|upstream| upstream.inherit_env.clone());
-                (config.policy, config.audit.path, env)
+                (config.policy, config.audit, env)
             }
             Err(error) => {
                 eprintln!("keepgate: not starting the server: the policy is invalid");
@@ -57,7 +62,7 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
         },
         None => {
             eprintln!("keepgate: no policy file given (--config); forwarding everything");
-            (Policy::allow_all(), None, None)
+            (Policy::allow_all(), AuditSettings::default(), None)
         }
     };
     let allowlist = configured_env
@@ -67,10 +72,37 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
         .context("not starting the server")?;
     let environment = allowlist.select(std::env::vars_os());
     report_environment(&allowlist, &environment.withheld);
-    let audit = match args.audit_log.or(audit_path) {
+    let audit = match args.audit_log.or_else(|| audit_settings.path.clone()) {
         Some(path) => {
             let path = expand_home(&path);
-            Some(AuditLog::open(&path).context("not starting the server")?)
+            let (records, seconds) = audit_settings
+                .checkpoint_schedule()
+                .map_err(anyhow::Error::msg)?;
+            let signer = if audit_settings.sign {
+                let key = audit_settings
+                    .key
+                    .as_deref()
+                    .map_or_else(|| path.with_file_name("audit.key"), expand_home);
+                let signer = Signer::load_or_create(&key).context("not starting the server")?;
+                eprintln!(
+                    "keepgate: audit checkpoints are signed; public key {} (check logs with \
+                     `keepgate audit verify --public-key`)",
+                    signer.public_key()
+                );
+                Some(signer)
+            } else {
+                None
+            };
+            let log = AuditLog::open(&path)
+                .context("not starting the server")?
+                .with_checkpoints(
+                    Checkpoints {
+                        every_records: records,
+                        every: Duration::from_secs(seconds),
+                    },
+                    signer,
+                );
+            Some(log)
         }
         None => {
             eprintln!("keepgate: no audit log configured; decisions are enforced but not recorded");
@@ -327,12 +359,34 @@ fn explain(policy: &Policy, call: &CallSpec) -> String {
     out
 }
 
-fn audit_verify(path: &Path) -> anyhow::Result<u8> {
-    match keepgate_audit::verify_file(path) {
+fn audit_verify(
+    path: &Path,
+    public_key: Option<&str>,
+    key_file: Option<&Path>,
+) -> anyhow::Result<u8> {
+    let trusted = match (public_key, key_file) {
+        (Some(hex), _) => Some(TrustedKey::from_hex(hex)?),
+        (None, Some(file)) => Some(TrustedKey::from_key_file(file)?),
+        (None, None) => None,
+    };
+    match keepgate_audit::verify_file_with_key(path, trusted.as_ref()) {
         Ok(verified) => {
             println!("{}: ok", path.display());
             println!("  records:  {}", verified.records);
             println!("  head:     {}", verified.head);
+            println!(
+                "  checkpoints: {} ({} signatures checked), {} record(s) after the last",
+                verified.checkpoints, verified.signatures_checked, verified.after_last_checkpoint
+            );
+            for key in &verified.keys_seen {
+                println!("  checkpoint key: {key}");
+            }
+            if trusted.is_none() && !verified.keys_seen.is_empty() {
+                println!(
+                    "Signatures were NOT checked: pass --public-key (or --key-file) with a key \
+                     you know. A forger would sign with their own."
+                );
+            }
             println!(
                 "The chain is intact. A truncated log also verifies: to detect truncation, keep \
                  the head hash somewhere this user cannot write and compare it later."

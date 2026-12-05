@@ -57,6 +57,20 @@ pub enum Event {
         /// Digest of the policy in force.
         policy: String,
     },
+    /// A checkpoint: a statement that the log held `records` records, ending
+    /// in a record with hash `head`, when it was written. Optionally signed.
+    Checkpoint {
+        /// Number of records before this one.
+        records: u64,
+        /// Hash of the record before this one.
+        head: String,
+        /// Public key (hex) the signature was made with.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        /// Ed25519 signature (hex) over the records count and head.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
 }
 
 /// What the gateway did with a call after the policy decided.

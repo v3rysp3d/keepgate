@@ -170,12 +170,21 @@ A rule fits a call when its `match` names the server and tool (glob patterns; ei
 | `regex = "re"` | is a string the regular expression finds a match in. Linear-time, so a policy cannot hang the gateway |
 | `max_len = n` | is a string of at most `n` characters |
 | `range = { min, max }` | is a number in the inclusive range |
+| `path_within = ["/dir", …]` | is a string naming a path inside one of the directories |
+| `url_scheme_in = ["https", …]` | is a string that is a URL with one of the schemes |
+| `url_host_in = ["docs.rs", "*.github.com", …]` | is a string that is a URL whose host is listed (`*.x` matches subdomains, not `x`) |
 
 A pointer that does not resolve never matches.
 
-**Strict by design.** An unknown key, an unknown operator, or a section of the planned format that this version does not enforce (`[scan]`, `[[limit]]`, `path_within`, …) is an error, and `keepgate run` refuses to start the server. A gateway that silently ignored `[scan.secrets]` would be claiming protection it does not give.
+**Path and URL checks say "unclear".** They are lexical: they read the string and touch neither the filesystem nor the network. Paths are cleaned (`.`, `..`, empty parts, Unicode NFC) and compared with each root by component, so `/srv/app-secrets` is not inside `/srv/app`. When a value is one nobody can be sure about (a NUL byte, a relative path, `~`, `..` above the root, a UNC path or Windows device name, a URL with credentials or a backslash, a host written as `0x7f.1`), the answer is neither yes nor no. The rule's decision settles it in the safe direction: an unclear value never satisfies a rule that allows, and always satisfies a rule that asks or denies (and an unclear `unless` exception never lifts a restriction). They cannot see symbolic links, redirects, or where a hostname resolves to. See [SECURITY.md](SECURITY.md).
 
-**Limits to know about.** Matching is on the argument values as sent. Paths are not normalised yet, so `glob = "**/.ssh/**"` matches `/home/me/.ssh/id`, but a policy is not yet a defence against a server that resolves symlinks or accepts the same path spelled another way. Path and URL validators are the next milestone.
+**Argument schemas.** `keepgate` remembers each tool's `inputSchema` from `tools/list` and checks the arguments of a call the policy allows against it. `[validate] json_schema = "enforce"` (the default) blocks a mismatch with an `isError` result and records it as denied by `json_schema`; `"warn"` logs it and forwards; `"off"` skips it. A tool the server never listed is not checked. Schemas over 256 KiB or 64 levels deep are not used, and `$ref` outside the schema is refused. The schema is the server's own description, so this catches malformed calls, not hostile servers.
+
+**Testing a policy.** `keepgate policy test --config policy.toml [tests.test.toml …]` runs `[[case]]` tables (`call = {server, tool, arguments}`, `expect = {decision, rule?, hidden?}`); without files it reads `*.test.toml` in `tests/` beside the policy. Exit status 3 if a case fails. [examples/spec-6-1](examples/spec-6-1) is the specification's example policy with its tests.
+
+**Strict by design.** An unknown key, an unknown operator, or a section of the planned format that this version does not enforce (`[scan]`, `[[limit]]`, `contains_secret`, `[[validate.url]]`, …) is an error, and `keepgate run` refuses to start the server. A gateway that silently ignored `[scan.secrets]` would be claiming protection it does not give.
+
+**Limits to know about.** `glob`, `regex` and `equals` match the argument value as sent: `glob = "**/.ssh/**"` matches `/home/me/.ssh/id` but not `/home/me/x/../.ssh/id`. Use `path_within` where a path matters, and remember that none of this is a defence against a server that follows symbolic links or reads the same path spelled in a way keepgate does not know.
 
 ## Audit log
 
@@ -190,7 +199,9 @@ Each record's `hash` is SHA-256 over the previous record's hash followed by the 
 **Tamper-evident, not tamper-proof.** Editing a record, deleting one from the start or middle, reordering, duplicating, or changing any single byte breaks the chain; the tests check each of these. Two things a bare hash chain cannot show:
 
 - **Truncating the tail** leaves a shorter log that still verifies. `audit verify` prints the head hash; keep it somewhere the gateway's user cannot write, and compare.
-- **Someone who can rewrite the whole file** can recompute every hash. Signed checkpoints are planned; they raise the bar to stealing a key, and the anchor above is still the real defence.
+- **Someone who can rewrite the whole file** can recompute every hash. Checkpoints (below) raise the bar to stealing a key, and the anchor above is still the real defence.
+
+**Checkpoints.** Every 1000 records or 60 seconds (the time is only looked at when a record is appended), and when keepgate exits, a `checkpoint` record states how many records came before it and the hash of the last, and with `[audit] sign = true` carries an Ed25519 signature over both. The key is created on first use at `[audit] key` (default `audit.key` beside the log, mode 0600) and keepgate prints its public half at start. `keepgate audit verify FILE --public-key HEX` (or `--key-file`) then requires every checkpoint to be signed by that key, so someone who rewrites the log without the key cannot pass. The key lives on the same machine as the log: this defeats an attacker who can write the log but not read the key, and nobody else. Without `--public-key`, signatures are not checked and verify says so. Records after the last checkpoint are not vouched for by it.
 
 If the audit log cannot be written, tool calls are refused: a call that cannot be recorded is not forwarded.
 

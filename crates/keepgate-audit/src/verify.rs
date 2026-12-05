@@ -7,7 +7,10 @@ use std::{
 use keepgate_core::canonical_json;
 use serde_json::Value;
 
-use crate::chain::{GENESIS, RECORD_VERSION, record_hash};
+use crate::{
+    chain::{GENESIS, RECORD_VERSION, record_hash},
+    sign::{TrustedKey, checkpoint_message},
+};
 
 /// A log that verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +20,17 @@ pub struct Verified {
     /// Hash of the last record, or [`GENESIS`] for an empty log. Store this
     /// somewhere the gateway's user cannot rewrite to detect truncation.
     pub head: String,
+    /// Number of checkpoint records.
+    pub checkpoints: u64,
+    /// How many of them carry a signature that was checked against the
+    /// trusted key. Zero when no key was given.
+    pub signatures_checked: u64,
+    /// Public keys (hex) that signed checkpoints, in order of first
+    /// appearance. These are the log's own claims: compare them with a key
+    /// you know, or pass that key to verification.
+    pub keys_seen: Vec<String>,
+    /// Records after the last checkpoint, which no checkpoint vouches for.
+    pub after_last_checkpoint: u64,
 }
 
 /// Why a log failed verification.
@@ -42,6 +56,15 @@ pub(crate) struct CheckedRecord {
     pub(crate) seq: u64,
     pub(crate) prev: String,
     pub(crate) hash: String,
+    checkpoint: Option<Checkpoint>,
+}
+
+/// The claims of a checkpoint record.
+struct Checkpoint {
+    records: u64,
+    head: String,
+    key: Option<String>,
+    signature: Option<String>,
 }
 
 /// Check one line on its own, without reference to its neighbours.
@@ -80,14 +103,50 @@ pub(crate) fn check_line(line: &[u8]) -> Result<CheckedRecord, String> {
     if expected != hash {
         return Err("hash does not match the record's content".to_owned());
     }
-    Ok(CheckedRecord { seq, prev, hash })
+    let checkpoint = if record.get("kind").and_then(Value::as_str) == Some("checkpoint") {
+        let text = |name: &str| record.get(name).and_then(Value::as_str).map(str::to_owned);
+        Some(Checkpoint {
+            records: record
+                .get("records")
+                .and_then(Value::as_u64)
+                .ok_or("checkpoint without `records`")?,
+            head: text("head").ok_or("checkpoint without `head`")?,
+            key: text("key"),
+            signature: text("signature"),
+        })
+    } else {
+        None
+    };
+    Ok(CheckedRecord {
+        seq,
+        prev,
+        hash,
+        checkpoint,
+    })
 }
 
 /// Verify a whole log: every record is intact, and the records form one
-/// unbroken chain from sequence number 0.
-pub fn verify(mut reader: impl BufRead) -> Result<Verified, VerifyError> {
+/// unbroken chain from sequence number 0. Checkpoints are checked for
+/// consistency with the chain; their signatures are not checked (see
+/// [`verify_with_key`]).
+pub fn verify(reader: impl BufRead) -> Result<Verified, VerifyError> {
+    verify_with_key(reader, None)
+}
+
+/// [`verify`], and with a trusted public key also require every checkpoint
+/// to carry a valid signature made with that key. A checkpoint that is
+/// unsigned, or signed by another key, fails verification: an attacker who
+/// rewrites the log without the key cannot produce checkpoints that pass.
+pub fn verify_with_key(
+    mut reader: impl BufRead,
+    trusted: Option<&TrustedKey>,
+) -> Result<Verified, VerifyError> {
     let mut head = GENESIS.to_owned();
     let mut records = 0u64;
+    let mut checkpoints = 0u64;
+    let mut signatures_checked = 0u64;
+    let mut keys_seen: Vec<String> = Vec::new();
+    let mut after_last_checkpoint = 0u64;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -117,13 +176,59 @@ pub fn verify(mut reader: impl BufRead) -> Result<Verified, VerifyError> {
                 "`prev` does not match the previous record's hash: the chain is broken".to_owned(),
             ));
         }
+        if let Some(checkpoint) = &record.checkpoint {
+            if checkpoint.records != record.seq || checkpoint.head != record.prev {
+                return Err(fail(
+                    "checkpoint does not describe the log it sits in".to_owned(),
+                ));
+            }
+            checkpoints += 1;
+            after_last_checkpoint = 0;
+            if let Some(key) = &checkpoint.key
+                && !keys_seen.contains(key)
+            {
+                keys_seen.push(key.clone());
+            }
+            if let Some(trusted) = trusted {
+                let message = checkpoint_message(checkpoint.records, &checkpoint.head);
+                let signed_by_trusted = checkpoint.key.as_deref()
+                    == Some(trusted.to_hex().as_str())
+                    && checkpoint
+                        .signature
+                        .as_deref()
+                        .is_some_and(|signature| trusted.verify(&message, signature));
+                if !signed_by_trusted {
+                    return Err(fail(
+                        "checkpoint is not signed by the trusted key".to_owned(),
+                    ));
+                }
+                signatures_checked += 1;
+            }
+        } else {
+            after_last_checkpoint += 1;
+        }
         head = record.hash;
         records += 1;
     }
-    Ok(Verified { records, head })
+    Ok(Verified {
+        records,
+        head,
+        checkpoints,
+        signatures_checked,
+        keys_seen,
+        after_last_checkpoint,
+    })
 }
 
 /// Verify the log at `path`.
 pub fn verify_file(path: &Path) -> Result<Verified, VerifyError> {
     verify(BufReader::new(File::open(path)?))
+}
+
+/// Verify the log at `path`, checking checkpoint signatures against `trusted`.
+pub fn verify_file_with_key(
+    path: &Path,
+    trusted: Option<&TrustedKey>,
+) -> Result<Verified, VerifyError> {
+    verify_with_key(BufReader::new(File::open(path)?), trusted)
 }

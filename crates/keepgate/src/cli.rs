@@ -90,5 +90,11 @@ pub(crate) enum AuditCommand {
         /// The audit log file.
         #[arg(value_name = "FILE")]
         path: PathBuf,
+        /// Require every checkpoint to be signed by this public key (hex).
+        #[arg(long, value_name = "HEX", conflicts_with = "key_file")]
+        public_key: Option<String>,
+        /// Like --public-key, reading the public half from a signing key file.
+        #[arg(long, value_name = "FILE")]
+        key_file: Option<PathBuf>,
     },
 }

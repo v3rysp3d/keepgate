@@ -27,19 +27,34 @@
 //!   defence is an anchor: store the head hash that [`verify`] reports
 //!   somewhere the gateway's user cannot rewrite, and compare later.
 //! * **Rewriting the whole file** from some point on, recomputing every hash,
-//!   also verifies. Signed checkpoints (planned) and the same anchor cover
-//!   this.
+//!   also verifies. Signed checkpoints and the same anchor cover this.
+//!
+//! # Checkpoints
+//!
+//! A checkpoint record states how many records came before it and the hash
+//! of the last of them, and may carry an Ed25519 signature over both.
+//! Verifying with the public key ([`verify_with_key`]) requires every
+//! checkpoint to be signed by it, so whoever rewrites history needs the
+//! signing key too. The key sits on the same machine as the log (a file with
+//! mode 0600), so this defeats an attacker who can write the log but not
+//! read the key, and nobody else. Records after the last checkpoint are not
+//! vouched for by it, and a log truncated back to a checkpoint still
+//! verifies.
 
 mod chain;
 mod event;
 mod log;
+mod sign;
 mod time;
 mod verify;
 
 pub use chain::{Chain, GENESIS, RECORD_VERSION, Receipt};
 pub use event::{Action, Event, Outcome};
-pub use log::{AuditError, AuditLog};
-pub use verify::{Verified, VerifyError, verify, verify_file};
+pub use log::{AuditError, AuditLog, Checkpoints};
+pub use sign::{KeyError, Signer, TrustedKey};
+pub use verify::{
+    Verified, VerifyError, verify, verify_file, verify_file_with_key, verify_with_key,
+};
 
 #[cfg(test)]
 mod proptests;

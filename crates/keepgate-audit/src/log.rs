@@ -2,10 +2,10 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
-use crate::{Chain, Event, Receipt, verify::check_line};
+use crate::{Chain, Event, Receipt, Signer, sign::checkpoint_message, verify::check_line};
 
 /// An audit log file open for appending.
 ///
@@ -20,6 +20,35 @@ pub struct AuditLog {
     chain: Chain,
     /// File length after this process's last look at it.
     known_len: u64,
+    checkpoints: Option<Checkpoints>,
+    signer: Option<Signer>,
+    /// Records this process has written since its last checkpoint.
+    since_checkpoint: u64,
+    last_checkpoint: Instant,
+}
+
+/// When checkpoints are written.
+///
+/// A checkpoint is written after an append once this many records, or this
+/// much time, has passed since the last one, and when the log is closed.
+/// Time is only looked at when something is appended: a quiet log gets its
+/// checkpoint at the next record or at shutdown, not from a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoints {
+    /// Write one after this many records. Zero means never by count.
+    pub every_records: u64,
+    /// Write one when this long has passed. Zero means never by time.
+    pub every: Duration,
+}
+
+impl Default for Checkpoints {
+    /// 1000 records or 60 seconds, as in the specification.
+    fn default() -> Self {
+        Checkpoints {
+            every_records: 1000,
+            every: Duration::from_secs(60),
+        }
+    }
 }
 
 /// Why the audit log could not be opened or written.
@@ -77,9 +106,27 @@ impl AuditLog {
             file,
             chain: Chain::new(),
             known_len: 0,
+            checkpoints: None,
+            signer: None,
+            since_checkpoint: 0,
+            last_checkpoint: Instant::now(),
         };
         log.with_lock(|log| log.sync_with_file())?;
         Ok(log)
+    }
+
+    /// Write checkpoints on this schedule, signed with `signer` if given.
+    /// Without this, a log has no checkpoints.
+    #[must_use]
+    pub fn with_checkpoints(mut self, checkpoints: Checkpoints, signer: Option<Signer>) -> Self {
+        self.checkpoints = Some(checkpoints);
+        self.signer = signer;
+        self
+    }
+
+    /// Write a checkpoint now.
+    pub fn checkpoint(&mut self) -> Result<Receipt, AuditError> {
+        self.with_lock(|log| log.write_checkpoint(SystemTime::now()))
     }
 
     /// The file this log writes to.
@@ -95,22 +142,68 @@ impl AuditLog {
     /// Append one record with an explicit timestamp.
     pub fn append_at(&mut self, event: &Event, at: SystemTime) -> Result<Receipt, AuditError> {
         self.with_lock(|log| {
-            log.sync_with_file()?;
-            // Seal on a copy so that a failed write leaves the chain where
-            // the file is.
-            let mut chain = log.chain.clone();
-            let (mut line, receipt) = chain.seal(event, at)?;
-            line.push('\n');
-            // One write call per record: the file is in append mode, so the
-            // record lands whole at the end.
-            log.file
-                .write_all(line.as_bytes())
-                .and_then(|()| log.file.flush())
-                .map_err(|e| log.io(e))?;
-            log.chain = chain;
-            log.known_len += line.len() as u64;
+            let receipt = log.write(event, at)?;
+            if log.checkpoint_due() {
+                log.write_checkpoint(at)?;
+            }
             Ok(receipt)
         })
+    }
+
+    /// Write one record. Call with the lock held.
+    fn write(&mut self, event: &Event, at: SystemTime) -> Result<Receipt, AuditError> {
+        self.sync_with_file()?;
+        // Seal on a copy so that a failed write leaves the chain where the
+        // file is.
+        let mut chain = self.chain.clone();
+        let (mut line, receipt) = chain.seal(event, at)?;
+        line.push('\n');
+        // One write call per record: the file is in append mode, so the
+        // record lands whole at the end.
+        self.file
+            .write_all(line.as_bytes())
+            .and_then(|()| self.file.flush())
+            .map_err(|e| self.io(e))?;
+        self.chain = chain;
+        self.known_len += line.len() as u64;
+        self.since_checkpoint += 1;
+        Ok(receipt)
+    }
+
+    fn checkpoint_due(&self) -> bool {
+        let Some(schedule) = self.checkpoints else {
+            return false;
+        };
+        (schedule.every_records > 0 && self.since_checkpoint >= schedule.every_records)
+            || (!schedule.every.is_zero()
+                && self.since_checkpoint > 0
+                && self.last_checkpoint.elapsed() >= schedule.every)
+    }
+
+    /// Write a checkpoint record. Call with the lock held.
+    fn write_checkpoint(&mut self, at: SystemTime) -> Result<Receipt, AuditError> {
+        self.sync_with_file()?;
+        let records = self.chain.next_seq();
+        let head = self.chain.head().to_owned();
+        let (key, signature) = match &self.signer {
+            Some(signer) => (
+                Some(signer.public_key()),
+                Some(signer.sign(&checkpoint_message(records, &head))),
+            ),
+            None => (None, None),
+        };
+        let receipt = self.write(
+            &Event::Checkpoint {
+                records,
+                head,
+                key,
+                signature,
+            },
+            at,
+        )?;
+        self.since_checkpoint = 0;
+        self.last_checkpoint = Instant::now();
+        Ok(receipt)
     }
 
     fn io(&self, source: std::io::Error) -> AuditError {
@@ -190,6 +283,16 @@ impl AuditLog {
             if start == 0 {
                 return Ok(Some(body.to_vec()));
             }
+        }
+    }
+}
+
+impl Drop for AuditLog {
+    /// Checkpoint what this process wrote, if checkpoints are on. Best
+    /// effort: a failure here has nobody to be reported to.
+    fn drop(&mut self) {
+        if self.checkpoints.is_some() && self.since_checkpoint > 0 {
+            let _ = self.checkpoint();
         }
     }
 }
@@ -405,5 +508,87 @@ mod tests {
         let verified = verify(BufReader::new(truncated.as_bytes())).unwrap();
         assert_eq!(verified.records, 2);
         assert_ne!(verified.head, anchor);
+    }
+
+    #[test]
+    fn checkpoints_are_written_on_schedule_and_at_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let signer = Signer::load_or_create(&dir.path().join("key")).unwrap();
+        let trusted = crate::TrustedKey::from_hex(&signer.public_key()).unwrap();
+        let schedule = Checkpoints {
+            every_records: 3,
+            every: Duration::ZERO,
+        };
+        let mut log = AuditLog::open(&path)
+            .unwrap()
+            .with_checkpoints(schedule, Some(signer));
+        for seq in 0..7 {
+            log.append(&result(seq)).unwrap();
+        }
+        // 3 records, checkpoint, 3 records, checkpoint, 1 record.
+        let verified = crate::verify_file_with_key(&path, Some(&trusted)).unwrap();
+        assert_eq!(
+            (
+                verified.records,
+                verified.checkpoints,
+                verified.after_last_checkpoint
+            ),
+            (9, 2, 1)
+        );
+        assert_eq!(verified.signatures_checked, 2);
+        drop(log);
+        // Closing the log checkpoints the record that was left over.
+        let verified = crate::verify_file_with_key(&path, Some(&trusted)).unwrap();
+        assert_eq!(
+            (
+                verified.records,
+                verified.checkpoints,
+                verified.after_last_checkpoint
+            ),
+            (10, 3, 0)
+        );
+        assert_eq!(verified.keys_seen, [trusted.to_hex()]);
+
+        // Without the key the checkpoints are consistent but unchecked.
+        let verified = verify_file(&path).unwrap();
+        assert_eq!((verified.checkpoints, verified.signatures_checked), (3, 0));
+
+        // A different key rejects them.
+        let other = crate::TrustedKey::from_hex(&Signer::generate().unwrap().public_key()).unwrap();
+        assert!(crate::verify_file_with_key(&path, Some(&other)).is_err());
+    }
+
+    #[test]
+    fn an_unsigned_checkpoint_fails_when_a_key_is_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open(&path)
+            .unwrap()
+            .with_checkpoints(Checkpoints::default(), None);
+        log.append(&result(0)).unwrap();
+        log.checkpoint().unwrap();
+        let trusted =
+            crate::TrustedKey::from_hex(&Signer::generate().unwrap().public_key()).unwrap();
+        assert!(verify_file(&path).is_ok());
+        assert!(crate::verify_file_with_key(&path, Some(&trusted)).is_err());
+    }
+
+    #[test]
+    fn a_checkpoint_that_lies_about_the_log_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(&result(0)).unwrap();
+        // Properly chained, but claims a head the log never had.
+        log.append(&Event::Checkpoint {
+            records: 1,
+            head: "ab".repeat(32),
+            key: None,
+            signature: None,
+        })
+        .unwrap();
+        let error = verify_file(&path).unwrap_err().to_string();
+        assert!(error.contains("checkpoint does not describe"), "{error}");
     }
 }

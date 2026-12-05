@@ -51,6 +51,17 @@ impl Config {
     pub fn from_toml(text: &str) -> Result<Self, PolicyError> {
         let raw: RawConfig = toml::from_str(text)?;
         let audit = raw.audit.clone();
+        audit.checkpoint_schedule().map_err(|message| {
+            PolicyError::rule("<audit>", format!("`checkpoint_every`: {message}"))
+        })?;
+        if audit.path.is_none()
+            && (audit.sign || audit.key.is_some() || audit.checkpoint_every.is_some())
+        {
+            return Err(PolicyError::rule(
+                "<audit>",
+                "`sign`, `key` and `checkpoint_every` need `path`: there is no log to checkpoint",
+            ));
+        }
         let upstreams = raw
             .upstreams
             .iter()
@@ -76,6 +87,44 @@ pub struct AuditSettings {
     /// Where the audit log is written. A leading `~/` is the home directory.
     /// No log is written when this is absent.
     pub path: Option<PathBuf>,
+    /// When to write checkpoint records: `"1000 records or 60s"`, `"500
+    /// records"` or `"30s"`. Absent means the first of those. A checkpoint is
+    /// also written when the log is closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_every: Option<String>,
+    /// Sign checkpoints with an Ed25519 key (created on first use).
+    #[serde(default)]
+    pub sign: bool,
+    /// Where the signing key is kept, mode 0600. Absent means `audit.key`
+    /// next to the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PathBuf>,
+}
+
+impl AuditSettings {
+    /// The checkpoint schedule as `(every N records, every N seconds)`; zero
+    /// switches that trigger off.
+    pub fn checkpoint_schedule(&self) -> Result<(u64, u64), String> {
+        let Some(text) = &self.checkpoint_every else {
+            return Ok((1000, 60));
+        };
+        let (mut records, mut seconds) = (0, 0);
+        for part in text.split(" or ") {
+            let part = part.trim();
+            let bad = || format!("`{part}` is not `<n> records` or `<n>s`");
+            if let Some(n) = part.strip_suffix(" records") {
+                records = n.trim().parse().map_err(|_| bad())?;
+            } else if let Some(n) = part.strip_suffix('s') {
+                seconds = n.trim().parse().map_err(|_| bad())?;
+            } else {
+                return Err(bad());
+            }
+        }
+        if records == 0 && seconds == 0 {
+            return Err("`checkpoint_every` must be above zero".to_owned());
+        }
+        Ok((records, seconds))
+    }
 }
 
 /// The `[defaults]` section.
