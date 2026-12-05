@@ -14,6 +14,7 @@ repository = "https://github.com/v3rysp3d/keepgate"
 keepgate-core = { path = "crates/keepgate-core", version = "0.0.1" }
 keepgate-policy = { path = "crates/keepgate-policy", version = "0.0.1" }
 keepgate-audit = { path = "crates/keepgate-audit", version = "0.0.1" }
+keepgate-detect = { path = "crates/keepgate-detect", version = "0.0.1" }
 keepgate-proxy = { path = "crates/keepgate-proxy", version = "0.0.1" }
 
 # All rmcp use is confined to keepgate-proxy (and test fixtures). The minor
@@ -38,6 +39,8 @@ thiserror = "2"
 tokio = "1"
 toml = "1"
 tracing = "0.1"
+unicode-normalization = "0.1"
+url = "2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 
 [workspace.lints.rust]
