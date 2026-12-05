@@ -2,3 +2,6 @@
 *.jsonl
 !/crates/**/tests/data/*.jsonl
 .DS_Store
+/conformance/out
+/conformance-out
+/.conformance-suite

@@ -1,9 +1,16 @@
 name: CI
 
+# Linux jobs run on every pull request. macOS and Windows run on pushes to
+# main, weekly, and on manual dispatch: they find platform bugs, which are
+# rare, and they cost ten and two times a Linux minute on a private
+# repository.
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 15 * * 6" # Sunday morning, New Zealand time
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -37,17 +44,72 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    name: test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+
+  test-other-platforms:
+    name: test (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+
+  # The official MCP conformance suite, run directly and through
+  # `keepgate run`, for both protocol eras. See conformance/README.md.
+  conformance:
+    name: conformance through keepgate
+    runs-on: ubuntu-latest
+    env:
+      # Pinned: a new suite release is a deliberate update, with its results.
+      CONFORMANCE_REF: 96a6f9478b7f2e125cf0360a213383cf57533893 # 0.2.0-alpha.12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: modelcontextprotocol/conformance
+          ref: ${{ env.CONFORMANCE_REF }}
+          path: .conformance-suite
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: .conformance-suite/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: .conformance-suite
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p keepgate --locked
+      - name: Run the suite directly, through the tunnel, and through keepgate
+        run: >
+          node conformance/run.mjs
+          --suite .conformance-suite
+          --keepgate target/debug/keepgate
+          --out conformance-out
+      - name: Summary
+        if: always()
+        run: cat conformance-out/results.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-results
+          path: |
+            conformance-out/results.md
+            conformance-out/results.json
+            conformance-out/**/run.log
+          retention-days: 14
 
   msrv:
     name: MSRV (1.89)

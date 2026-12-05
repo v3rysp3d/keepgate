@@ -1,0 +1,11 @@
+{
+  "differences": [
+    {
+      "revision": "2026-07-28",
+      "leg": "server",
+      "scenario": "tasks-dispatch-and-envelope",
+      "checks": ["sep-2663-legacy-task-param-ignored: FAILURE -> SUCCESS"],
+      "reason": "Not scored (tasks extension). The check sends tools/call with the removed `task` parameter and expects the server to ignore it. The reference server does not ignore it. keepgate's typed relay drops members of `params` that rmcp's CallToolRequestParams does not model, so the server never sees `task` and the check passes. This is the documented cost of typed forwarding showing up as a verdict; see UPSTREAM.md section 2."
+    }
+  ]
+}

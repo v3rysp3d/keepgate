@@ -29,6 +29,8 @@ Read this before the feature list.
 | Audit log | JSON Lines, one record per decision and per outcome, hash-chained. `keepgate audit verify` detects any edit, deletion from the middle, reordering or duplication. |
 | CLI | `run`, `policy check`, `policy explain`, `audit verify`. |
 
+**Transparency is tested, not asserted.** The official MCP conformance suite is run directly and through `keepgate run` on every pull request, for both protocol eras. Of the 96 scenarios in scope, 95 give identical results check by check; the one that differs is an unscored extension scenario where keepgate drops a request parameter the SDK's types do not model. [conformance/README.md](conformance/README.md) has the method, the tables and the limits.
+
 ## Quickstart with Claude Code
 
 Build and install the binary (keepgate is not on crates.io yet):
