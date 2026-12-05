@@ -402,13 +402,13 @@ fn policy_check_accepts_the_example_and_rejects_a_bad_file() {
     let bad = dir.path().join("bad.toml");
     std::fs::write(
         &bad,
-        "version = 1\n[[rule]]\nid = \"r\"\nmatch = { tool = \"x\" }\nargs = [{ pointer = \"/p\", path_within = [\"/tmp\"] }]\ndecision = \"allow\"\n",
+        "version = 1\n[[rule]]\nid = \"r\"\nmatch = { tool = \"x\" }\nargs = [{ pointer = \"/p\", contains_secret = true }]\ndecision = \"allow\"\n",
     )
     .unwrap();
     let output = keepgate(&["policy", "check", "--config", bad.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(3));
     assert!(
-        stderr(&output).contains("`path_within`"),
+        stderr(&output).contains("`contains_secret`"),
         "{}",
         stderr(&output)
     );

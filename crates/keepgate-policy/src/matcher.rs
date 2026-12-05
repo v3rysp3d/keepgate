@@ -1,6 +1,8 @@
 //! Compiled matchers: name patterns and argument operators.
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use keepgate_core::Judgement;
+use keepgate_detect::{path::PathRoots, url::HostSet, url::SchemeSet};
 use regex::Regex;
 use serde_json::Value;
 
@@ -67,6 +69,9 @@ enum Op {
     Regex(Regex),
     MaxLen(u64),
     Range { min: f64, max: f64 },
+    PathWithin(PathRoots),
+    UrlHostIn(HostSet),
+    UrlSchemeIn(SchemeSet),
 }
 
 impl ArgMatcher {
@@ -80,9 +85,6 @@ impl ArgMatcher {
         }
 
         for (name, present) in [
-            ("path_within", raw.path_within.is_some()),
-            ("url_host_in", raw.url_host_in.is_some()),
-            ("url_scheme_in", raw.url_scheme_in.is_some()),
             ("contains_secret", raw.contains_secret.is_some()),
             ("matches", raw.matches.is_some()),
         ] {
@@ -125,6 +127,22 @@ impl ArgMatcher {
             ops.push(Op::Range { min, max });
         }
 
+        if let Some(roots) = &raw.path_within {
+            let roots = PathRoots::new(roots.as_slice())
+                .map_err(|e| err(format!("path_within at `{pointer}`: {e}")))?;
+            ops.push(Op::PathWithin(roots));
+        }
+        if let Some(hosts) = &raw.url_host_in {
+            let hosts = HostSet::new(hosts.as_slice())
+                .map_err(|e| err(format!("url_host_in at `{pointer}`: {e}")))?;
+            ops.push(Op::UrlHostIn(hosts));
+        }
+        if let Some(schemes) = &raw.url_scheme_in {
+            let schemes = SchemeSet::new(schemes.as_slice())
+                .map_err(|e| err(format!("url_scheme_in at `{pointer}`: {e}")))?;
+            ops.push(Op::UrlSchemeIn(schemes));
+        }
+
         let op = match (ops.pop(), ops.is_empty()) {
             (Some(op), true) => op,
             (Some(_), false) => {
@@ -136,7 +154,7 @@ impl ArgMatcher {
             (None, _) => {
                 return Err(err(format!(
                     "matcher at `{pointer}` has no operator; expected one of `equals`, `in`, \
-                     `glob`, `regex`, `max_len`, `range`"
+                     `glob`, `regex`, `max_len`, `range`, `path_within`, `url_host_in`, `url_scheme_in`"
                 )));
             }
         };
@@ -147,20 +165,44 @@ impl ArgMatcher {
     }
 
     /// Whether the value at this matcher's pointer satisfies its operator.
-    /// A pointer that does not resolve never matches.
-    pub(crate) fn matches(&self, arguments: &Value) -> bool {
+    ///
+    /// A pointer that does not resolve is `No`. The validator operators
+    /// (`path_within`, `url_*`) can also answer `Unclear`, including for a
+    /// value that is not a string; the caller resolves that against the
+    /// rule's decision (see `Rule::applies`).
+    pub(crate) fn judge(&self, arguments: &Value) -> Judgement {
         let Some(value) = arguments.pointer(&self.pointer) else {
-            return false;
+            return Judgement::No;
+        };
+        let text = |check: &dyn Fn(&str) -> Judgement| match value.as_str() {
+            Some(s) => check(s),
+            None => Judgement::unclear("is not a string"),
         };
         match &self.op {
-            Op::Equals(expected) => json_eq(value, expected),
-            Op::In(allowed) => allowed.iter().any(|candidate| json_eq(value, candidate)),
-            Op::Glob(set) => value.as_str().is_some_and(|s| set.is_match(s)),
-            Op::Regex(regex) => value.as_str().is_some_and(|s| regex.is_match(s)),
-            Op::MaxLen(max) => value
-                .as_str()
-                .is_some_and(|s| u64::try_from(s.chars().count()).is_ok_and(|len| len <= *max)),
-            Op::Range { min, max } => value.as_f64().is_some_and(|n| n >= *min && n <= *max),
+            Op::Equals(expected) => Judgement::of(json_eq(value, expected)),
+            Op::In(allowed) => Judgement::of(allowed.iter().any(|c| json_eq(value, c))),
+            Op::Glob(set) => Judgement::of(value.as_str().is_some_and(|s| set.is_match(s))),
+            Op::Regex(regex) => Judgement::of(value.as_str().is_some_and(|s| regex.is_match(s))),
+            Op::MaxLen(max) => Judgement::of(
+                value
+                    .as_str()
+                    .is_some_and(|s| u64::try_from(s.chars().count()).is_ok_and(|len| len <= *max)),
+            ),
+            Op::Range { min, max } => {
+                Judgement::of(value.as_f64().is_some_and(|n| n >= *min && n <= *max))
+            }
+            Op::PathWithin(roots) => text(&|s| roots.contains(s)),
+            Op::UrlHostIn(hosts) => text(&|s| hosts.contains_host_of(s)),
+            Op::UrlSchemeIn(schemes) => text(&|s| schemes.contains_scheme_of(s)),
+        }
+    }
+
+    /// Whether the matcher holds, counting an unclear answer as `unclear`.
+    pub(crate) fn matches_or(&self, arguments: &Value, unclear: bool) -> bool {
+        match self.judge(arguments) {
+            Judgement::Yes => true,
+            Judgement::No => false,
+            Judgement::Unclear(_) => unclear,
         }
     }
 }
@@ -432,7 +474,7 @@ mod tests {
         for (text, arguments, expected) in cases {
             let matcher = matcher(text).unwrap_or_else(|e| panic!("{text}: {e}"));
             assert_eq!(
-                matcher.matches(&arguments),
+                matcher.matches_or(&arguments, false),
                 expected,
                 "{text} against {arguments}"
             );
@@ -477,8 +519,18 @@ mod tests {
             ),
             (
                 r#"pointer = "/path"
-                path_within = ["/home/me"]"#,
-                "not implemented in this version",
+                path_within = ["relative/dir"]"#,
+                "path_within at `/path`",
+            ),
+            (
+                r#"pointer = "/url"
+                url_host_in = ["Not A Host"]"#,
+                "url_host_in at `/url`",
+            ),
+            (
+                r#"pointer = "/url"
+                url_scheme_in = []"#,
+                "url_scheme_in at `/url`",
             ),
             (
                 r#"pointer = ""

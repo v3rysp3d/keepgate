@@ -255,14 +255,15 @@ pub(crate) struct RawArgMatcher {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) range: Option<RawRange>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) path_within: Option<OneOrMany>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) url_host_in: Option<OneOrMany>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) url_scheme_in: Option<OneOrMany>,
+
     // Operators the policy format defines but this version cannot evaluate.
     // They are parsed so the error can say so, instead of "unknown field".
-    #[serde(default, skip_serializing)]
-    pub(crate) path_within: Option<Value>,
-    #[serde(default, skip_serializing)]
-    pub(crate) url_host_in: Option<Value>,
-    #[serde(default, skip_serializing)]
-    pub(crate) url_scheme_in: Option<Value>,
     #[serde(default, skip_serializing)]
     pub(crate) contains_secret: Option<Value>,
     #[serde(default, skip_serializing)]

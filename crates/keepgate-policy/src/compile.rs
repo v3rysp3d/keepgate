@@ -65,10 +65,25 @@ impl Rule {
 
     /// Whether the rule applies to this call: it names the server and tool,
     /// every `args` matcher holds, and no `unless` matcher does.
+    ///
+    /// A validator can answer "unclear" for an argument (a path with a NUL
+    /// byte, a URL two parsers read differently). That is resolved in the
+    /// safe direction for the rule's decision. A rule that restricts (`ask`,
+    /// `deny`) applies: an unclear `args` matcher counts as holding and an
+    /// unclear `unless` exception as not holding. A rule that allows does
+    /// not apply: the reverse. So an argument nobody can be sure about never
+    /// earns an allow and always meets a restriction.
     fn applies(&self, call: &ToolCall<'_>) -> bool {
+        let restricts = self.decision != Decision::Allow;
         self.names(call.server, call.tool)
-            && self.args.iter().all(|m| m.matches(call.arguments))
-            && !self.unless.iter().any(|m| m.matches(call.arguments))
+            && self
+                .args
+                .iter()
+                .all(|m| m.matches_or(call.arguments, restricts))
+            && !self
+                .unless
+                .iter()
+                .any(|m| m.matches_or(call.arguments, !restricts))
     }
 }
 
@@ -426,6 +441,68 @@ mod tests {
             json!({"path": "/etc/a", "content": "short"}),
         );
         assert_eq!(elsewhere.decision, Decision::Deny);
+    }
+
+    /// Validators answer "unclear" for values nobody can be sure about, and
+    /// the rule's decision settles which way that falls.
+    #[test]
+    fn unclear_arguments_fail_in_the_safe_direction() {
+        let policy = policy(
+            r#"
+            version = 1
+            [defaults]
+            decision = "ask"
+
+            [[rule]]
+            id = "writes-in-project"
+            match = { tool = "write_file" }
+            args = [{ pointer = "/path", path_within = ["/home/me/app"] }]
+            decision = "allow"
+
+            [[rule]]
+            id = "fetch-docs"
+            match = { tool = "fetch" }
+            args = [
+                { pointer = "/url", url_scheme_in = ["https"] },
+                { pointer = "/url", url_host_in = ["docs.rs", "*.github.com"] },
+            ]
+            decision = "allow"
+
+            [[rule]]
+            id = "no-fetch-elsewhere"
+            match = { tool = "fetch" }
+            unless = [{ pointer = "/url", url_host_in = ["docs.rs", "*.github.com"] }]
+            decision = "deny"
+            "#,
+        );
+        let call = |tool: &str, arguments: Value| evaluate(&policy, "s", tool, arguments);
+        let write = |path: &str| call("write_file", json!({ "path": path })).decision;
+        let fetch = |url: &str| call("fetch", json!({ "url": url })).decision;
+
+        assert_eq!(write("/home/me/app/src/main.rs"), Decision::Allow);
+        assert_eq!(write("/home/me/app/../.ssh/id"), Decision::Ask);
+        assert_eq!(write("/home/me/app-secrets/x"), Decision::Ask);
+        // Unclear: never allowed, so the default asks.
+        assert_eq!(write("src/main.rs"), Decision::Ask);
+        assert_eq!(write("/home/me/app/a\0b"), Decision::Ask);
+        assert_eq!(
+            call("write_file", json!({ "path": 7 })).decision,
+            Decision::Ask
+        );
+        // A pointer that does not resolve is a plain no.
+        assert_eq!(call("write_file", json!({})).decision, Decision::Ask);
+
+        assert_eq!(fetch("https://docs.rs/serde"), Decision::Allow);
+        assert_eq!(fetch("https://api.github.com/x"), Decision::Allow);
+        assert_eq!(fetch("http://docs.rs/serde"), Decision::Ask); // wrong scheme: not allowed, not denied
+        assert_eq!(fetch("https://evil.example/"), Decision::Deny);
+        // Parsers disagree about where this goes. The allow rule cannot
+        // claim it; the restricting rule's exception cannot lift it.
+        let ambiguous = "https://docs.rs\\@evil.example/";
+        assert_eq!(fetch(ambiguous), Decision::Deny);
+        let verdict = call("fetch", json!({ "url": ambiguous }));
+        assert_eq!(verdict.deciding_rule_ids(), ["no-fetch-elsewhere"]);
+        assert!(verdict.matched.iter().all(|rule| rule.id != "fetch-docs"));
     }
 
     #[test]

@@ -729,6 +729,7 @@ version = "0.0.1"
 dependencies = [
  "globset",
  "keepgate-core",
+ "keepgate-detect",
  "proptest",
  "regex",
  "serde",
