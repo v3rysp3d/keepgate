@@ -30,7 +30,7 @@ Read this before the feature list.
 | Server environment | The server process gets an explicit list of environment variables (`PATH`, `HOME` and a few others by default) and nothing else from the client's environment. |
 | CLI | `run`, `policy check`, `policy explain`, `audit verify`. |
 
-**Transparency is tested, not asserted.** The official MCP conformance suite is run directly and through `keepgate run` on every pull request, for both protocol eras. Of the 96 scenarios in scope, 95 give identical results check by check; the one that differs is an unscored extension scenario where keepgate drops a request parameter the SDK's types do not model. [conformance/README.md](conformance/README.md) has the method, the tables and the limits.
+**Transparency is tested, not asserted.** The official MCP conformance suite is run directly and through `keepgate run` on every pull request, for both protocol eras. Of the 96 scenarios in scope, 95 give identical results check by check; the one that differs is an unscored extension scenario where keepgate drops a request parameter the SDK's types do not model. [conformance/README.md](conformance/README.md) has the method, the tables and the limits. A second job plays scripted sessions to three published servers (the reference filesystem, everything and fetch servers) directly and through keepgate, and compares every message: of 69, all carry the same data, 61 with the protocol's own members in a different order and 8 with a whole number written back as a float (`1` as `1.0`). Tool schemas, arguments, structured content and `_meta` are forwarded byte for byte.
 
 ## Quickstart with Claude Code
 
@@ -214,7 +214,7 @@ Detection of injected text is heuristic and will miss things. When the scanners 
 
 ## Design notes
 
-- **A typed relay.** In wrap mode keepgate does not terminate the protocol. It relays messages between two `rmcp` transports, parsing each one into the SDK's model types and serialising it again. What is forwarded is exactly what was inspected, so the gateway and the client cannot disagree about what a message says. The cost is that fields the SDK's types do not model are dropped; the wire tests pin exactly what that means, and [UPSTREAM.md](UPSTREAM.md) records it.
+- **A typed relay.** In wrap mode keepgate does not terminate the protocol. It relays messages between two `rmcp` transports, parsing each one into the SDK's model types and serialising it again. What is forwarded is exactly what was inspected, so the gateway and the client cannot disagree about what a message says. The cost is that keepgate is not byte-for-byte transparent: fields the SDK's types do not model are dropped, the protocol's own members are written in the SDK's order, and a few numbers are re-spelled. The wire tests, the conformance run and the real-server fidelity tests pin exactly what that means, and [UPSTREAM.md](UPSTREAM.md) records it.
 - **One loop sees everything.** There is no path for a message around the relay, and it applies backpressure instead of buffering, so a peer that stops reading cannot make it grow.
 - **Fail closed.** An invalid policy, an unwritable audit log or an unparseable tool list all stop the thing they would have let through.
 - **Pure core.** Policy and audit take and return plain data and know nothing about the SDK, which keeps them property-testable and limits an SDK upgrade to one crate.
@@ -233,7 +233,7 @@ crates/
 
 In order. Each item lands with its tests.
 
-1. **Finish the foundations.** Run the official MCP conformance suite through the proxy; fidelity tests against real servers; an explicit environment allowlist for the server process.
+1. **Finish the foundations.** Done: the official MCP conformance suite through the proxy, fidelity tests against real servers, an explicit environment allowlist for the server process. Still to do: try the approval mechanisms in each client, and the first contribution upstream.
 2. **Policy and audit, complete.** Path and URL validators, JSON Schema validation of arguments, `policy test` files, signed audit checkpoints.
 3. **Detection and measurement.** Text normaliser, secret detectors in both directions, injection rules, tool pinning. An evaluation harness and a scorecard in CI that reports recall, false positives and asks per 100 benign calls.
 4. **Human approval.** `ask` through the protocol's own elicitation (an `input_required` round on `2026-07-28`), with a local fallback. Rate and size limits.

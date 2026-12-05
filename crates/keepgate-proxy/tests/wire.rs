@@ -134,6 +134,54 @@ async fn known_differences_from_byte_for_byte_forwarding() {
     assert_eq!(forwarded["params"]["total"].to_string(), "10.0");
 }
 
+/// Free-form JSON (arguments, tool schemas, structured content, `_meta`)
+/// belongs to the client or the server, down to the order of its members: a
+/// model reads a tool's schema in the order the server wrote it. The relay
+/// forwards those parts byte for byte.
+#[tokio::test]
+async fn free_form_json_keeps_its_member_order() {
+    let (mut client, mut server, _relay) = raw_relay(Policy::allow_all());
+
+    let arguments = r#"{"zeta":1,"alpha":{"y":[3,2,1],"b":null},"Mid":"x","10":true,"9":false}"#;
+    let meta = r#"{"vendor.example/z":1,"progressToken":"t","a":2}"#;
+    client
+        .send_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"_meta":{meta},"name":"echo","arguments":{arguments}}}}}"#
+        ))
+        .await;
+    let forwarded = server.recv().await.unwrap();
+    assert_eq!(forwarded["params"]["arguments"].to_string(), arguments);
+    assert_eq!(forwarded["params"]["_meta"].to_string(), meta);
+
+    let structured = r#"{"rows":[{"z":1,"a":2}],"count":1,"Aardvark":null}"#;
+    server
+        .send_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[],"structuredContent":{structured},"_meta":{meta}}}}}"#
+        ))
+        .await;
+    let forwarded = client.recv().await.unwrap();
+    assert_eq!(
+        forwarded["result"]["structuredContent"].to_string(),
+        structured
+    );
+    assert_eq!(forwarded["result"]["_meta"].to_string(), meta);
+
+    let schema = r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"first"},"encoding":{"enum":["utf8","base64"],"default":"utf8"},"Append":{"type":"boolean"}},"$schema":"https://json-schema.org/draft/2020-12/schema"}"#;
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .await;
+    server.recv().await.unwrap();
+    server
+        .send_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"write","inputSchema":{schema},"outputSchema":{schema}}}]}}}}"#
+        ))
+        .await;
+    let forwarded = client.recv().await.unwrap();
+    let tool = &forwarded["result"]["tools"][0];
+    assert_eq!(tool["inputSchema"].to_string(), schema);
+    assert_eq!(tool["outputSchema"].to_string(), schema);
+}
+
 #[tokio::test]
 async fn a_response_that_answers_no_pending_request_is_dropped() {
     let (mut client, mut server, _relay) = raw_relay(policy(HIDE_SECRET_TOOL));

@@ -111,6 +111,21 @@ jobs:
             conformance-out/**/run.log
           retention-days: 14
 
+  # Published reference servers, run directly and behind keepgate, with
+  # every message compared. See crates/keepgate/tests/fidelity.rs.
+  fidelity:
+    name: fidelity against real servers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: astral-sh/setup-uv@v6
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p keepgate --test fidelity --locked -- --ignored --nocapture --test-threads 1
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest

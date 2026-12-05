@@ -21,7 +21,7 @@ Suite `0.2.0-alpha.12` (commit `96a6f94`), reference fixtures from the same comm
 
 **What changes without changing a verdict.** The suite's checks record the messages they saw. Comparing those records shows four things keepgate does to messages in flight, none of which the suite objects to:
 
-- JSON object members come out in a different order.
+- The members the protocol defines (`jsonrpc`, `id`, `result`, `content`, …) come out in the SDK's order, not the sender's. Free-form JSON (arguments, tool schemas, structured content, `_meta`) keeps its order.
 - An error response with `"id": null` comes out with no `id`. (`2026-07-28` makes `id` optional on such errors; JSON-RPC 2.0 before it says `null`.)
 - An `elicitation/create` input request with no `mode` gains `"mode": "form"`, the default.
 - A `roots/list` input request with `"params": {}` loses the empty `params`.
@@ -56,7 +56,7 @@ The server leg tests the reference server behind keepgate. The client leg puts t
 
 **Limits of this method.**
 
-- It shows that keepgate does not change what this suite checks. The suite does not check everything; the fidelity tests in `crates/keepgate-proxy/tests/` compare whole messages.
+- It shows that keepgate does not change what this suite checks. The suite does not check everything; the fidelity tests compare whole messages, against hand-written traffic in `crates/keepgate-proxy/tests/wire.rs` and against real servers in `crates/keepgate/tests/fidelity.rs`.
 - It uses the suite's TypeScript reference fixtures, not `rmcp`'s conformance server and client, which would need a second Rust build. The fixtures are what the suite itself is validated against.
 - HTTP headers do not pass through keepgate, so scenarios about headers measure the tunnel. They are kept in the table because their JSON-RPC payloads do pass through.
 
@@ -107,7 +107,7 @@ A new difference is either a regression to fix or a fact to record: add it to `e
 | `server-sse-multiple-streams` | pass 2/2 | pass 2/2 | pass 2/2 | same |  |
 | `server-sse-polling` | pass 3/3 | pass 3/3 | pass 3/3 | differ |  |
 | `tools-call-audio` | pass 2/2 | pass 2/2 | pass 2/2 | same |  |
-| `tools-call-elicitation` | pass 2/2 | pass 2/2 | pass 2/2 | differ |  |
+| `tools-call-elicitation` | pass 2/2 | pass 2/2 | pass 2/2 | same |  |
 | `tools-call-embedded-resource` | pass 2/2 | pass 2/2 | pass 2/2 | same |  |
 | `tools-call-error` | pass 2/2 | pass 2/2 | pass 2/2 | same |  |
 | `tools-call-image` | pass 2/2 | pass 2/2 | pass 2/2 | same |  |
@@ -214,8 +214,6 @@ Differences in what the checks recorded, tunnel only against through keepgate, a
   - `localhost-host-rebinding-rejected /body/id: null -> absent`
 - `2025-11-25` server `server-sse-polling`
   - `incoming-sse-event /data: JSON members in a different order`
-- `2025-11-25` server `tools-call-elicitation`
-  - `tools-call-elicitation /result/content/0/text: JSON members in a different order`
 - `2026-07-28` server `dns-rebinding-protection`
   - `localhost-host-rebinding-rejected /body/id: null -> absent`
 - `2026-07-28` server `http-header-validation`

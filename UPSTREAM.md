@@ -4,7 +4,7 @@ Things keepgate ran into while building on [`rmcp`](https://github.com/modelcont
 
 Nothing here has been filed. Before filing any of it, search the tracker: several of these overlap with open issues, and reviewing an existing pull request is better than opening a duplicate.
 
-**Summary so far:** no crash or incorrect behaviour found. One gap (no proxy example) and a set of measured fidelity losses when a message is parsed into the model types and serialised again.
+**Summary so far:** no crash or incorrect behaviour found. One gap (no proxy example), a set of measured fidelity losses when a message is parsed into the model types and serialised again, and two transport behaviours a relay author should know about (sections 5 and 6). The losses were first measured with hand-written messages; they have since been checked against the official conformance suite and three published servers, and the numbers are in section 2.
 
 ## 1. There is no proxy or forwarding example
 
@@ -58,6 +58,27 @@ Preserved (worth knowing, because it is the opposite of the above): a result tha
 
 keepgate pins these behaviours in `crates/keepgate-proxy/tests/wire.rs` (`known_differences_from_byte_for_byte_forwarding`), so a change in `rmcp` shows up as a test failure.
 
+### Measured against the conformance suite and real servers
+
+**Conformance suite** (`@modelcontextprotocol/conformance` 0.2.0-alpha.12, both requirement sets, both legs, every JSON-RPC message relayed through keepgate; method and tables in `conformance/README.md`). 95 of 96 scenarios are unchanged check by check. What the typed relay did to the suite's traffic:
+
+| Message | Change | Effect on the suite |
+|---|---|---|
+| `tools/call` request with the removed `task` parameter (tasks extension) | `params.task` dropped | Changes one verdict: `sep-2663-legacy-task-param-ignored` goes from fail to pass, because the server under test never sees the parameter. The only verdict keepgate changes. |
+| `InputRequiredResult` whose `inputRequests` hold an `elicitation/create` with no `mode` | `"mode": "form"` added | None. `ElicitRequestParams` is an enum tagged by `mode`, so a missing `mode` is read as the form variant and written back with the tag. |
+| `InputRequiredResult` whose `inputRequests` hold a `roots/list` with `"params": {}` | `params` dropped | None |
+| An error with `"id": null` | `id` omitted | None. This follows the `2026-07-28` text, which makes `id` optional on such errors. JSON-RPC 2.0, which the `2025-11-25` revision defers to, says the member is required and `null`. A relay cannot tell which era an id-less error belongs to, so `rmcp` could not do otherwise without more context; worth a sentence in the docs. |
+
+The first row is the argument for an opt-in catch-all on request params: a proxy between a newer client and an older server silently changes which parameters the server sees.
+
+**Real servers** (`@modelcontextprotocol/server-filesystem` 2.4.1, `@modelcontextprotocol/server-everything` 2.4.0, `mcp-server-fetch` 2026.11.27; scripted sessions in both eras; `crates/keepgate/tests/fidelity.rs`). 69 messages compared:
+
+- 61 are the same JSON value, with the members the protocol defines in a different order;
+- 8 differ only in a number written back as a float: `progress` and `total` in `notifications/progress` (`1` becomes `1.0`), and `annotations.priority`;
+- none lost a field. In particular every tool definition these servers publish (`title`, `icons`, `annotations`, `inputSchema`, `outputSchema`) survives intact. None of them sends `Tool.execution`, so that case is still only covered by the hand-written test.
+
+**Member order needs `preserve_order`.** With `serde_json`'s default map, every free-form object a message carries (`inputSchema`, `outputSchema`, `arguments`, `structuredContent`, `_meta`) is forwarded with its members sorted by name. Nothing breaks, but a model reads a tool's schema in the order it is written, and a proxy that reorders `properties` has changed what the model sees. keepgate turns on `serde_json/preserve_order` for this reason, after which all 161 free-form objects in the real-server run are byte-identical. A proxy example upstream should say so.
+
 ## 3. A response cannot be typed without knowing its request
 
 **Kind:** design note for rust-sdk issue #1510 (middleware and extension points).
@@ -71,3 +92,18 @@ A helper that deserialises a response *given the method of its request* (the cli
 **Kind:** minor; overlaps rust-sdk issue #1567.
 
 `RoleClient` and `RoleServer` live behind the `client` and `server` features, and the `server` feature pulls in `schemars`. A relay that only uses transports and model types still has to enable both.
+
+## 5. The stdio transport answers an unreadable message itself, in both roles
+
+**Kind:** behaviour note; possibly a question for the maintainers.
+
+When `AsyncRwTransport::receive` reads a line it cannot parse, it writes `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request"}}` back to the peer and carries on (`transport/async_rw.rs`, `pending_error_response`). Two consequences for a relay built on transports:
+
+- The answer is written from inside `receive`, not through `Transport::send`. A relay that believes every outgoing message passes through its own loop is wrong about this one. It carries nothing from the other side, so keepgate accepts it, but it is a path around the relay and is listed here for that reason.
+- It happens in the client role too. A relay's upstream transport, reading a line from the *server* that is not a JSON-RPC message, sends that error to the server. JSON-RPC defines error responses for requests; a server that receives an unsolicited error object with no `id` has no request to match it to. Observed when the conformance tunnel fed keepgate an OAuth error document where a response was expected. Harmless with the reference servers, which ignore it. Dropping the unreadable line silently in the client role, or logging it, would be more conventional.
+
+## 6. A relay drops what the transport cannot parse
+
+**Kind:** note for the proxy example (section 1).
+
+Following from section 5: a message that does not parse into `ClientJsonRpcMessage` or `ServerJsonRpcMessage` never reaches the relay, so it is never forwarded. For a security gateway that is the right behaviour (nothing is forwarded that was not understood). For a general-purpose proxy it means a client that sends a malformed request gets the transport's generic `-32600` and not the server's own, possibly more specific, error. The conformance suite's negative tests did not show a difference, because the malformed requests it sends are either still parseable by the model types or are rejected by the reference server with the same code.
