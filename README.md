@@ -226,7 +226,7 @@ The prompt is itself a way to attack the person, since a steered model chose the
 
 **What an approval is bound to.** `requestState` comes back from the client, so it is attacker-controlled. keepgate seals it with an HMAC (the SDK's `RequestStateCodec`) under a key made at start that never leaves the process. The seal covers the principal (local user and client name), the server and tool, a digest of the exact arguments, the digest of the policy, an expiry and a nonce accepted once. Change any argument between the dialog and the retry and the approval is void; so is a replay, a late retry, or a retry after keepgate restarts. "Allow for 15 minutes" is remembered in memory only, for that exact call.
 
-**The server's own input rounds.** A server may answer an approved call with an `input_required` of its own. keepgate carries the server's `requestState` inside its sealed envelope and hands it back byte for byte on the retry, so the person is not asked to approve twice. `inputRequests` keys starting with `keepgate.` are reserved; a server's are renamed for the client and mapped back.
+**The server's own input rounds.** A server may answer an approved call with an `input_required` of its own. keepgate carries the server's `requestState` inside its sealed envelope and hands it back byte for byte on the retry, so the person is not asked to approve twice. `inputRequests` keys starting with `keepgate.` are reserved; a server's are renamed for the client and mapped back. A server's request to send the user to a URL (URL-mode elicitation) is passed on only if the URL is `https`, or `http` on the local machine.
 
 **Limits.**
 

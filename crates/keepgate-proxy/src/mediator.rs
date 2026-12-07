@@ -11,8 +11,8 @@ use keepgate_core::{Decision, ToolCall, digest_json};
 use keepgate_detect::schema::ArgSchema;
 use keepgate_policy::{ApprovalChannel, AskFallback, Policy, SchemaMode, Verdict};
 use rmcp::model::{
-    CallToolResult, ContentBlock, GetPromptResult, InputRequiredResult, JsonObject,
-    ListToolsResult, MetaObject, ReadResourceResult, ServerResult,
+    CallToolResult, ContentBlock, ElicitRequestParams, GetPromptResult, InputRequest,
+    InputRequiredResult, JsonObject, ListToolsResult, MetaObject, ReadResourceResult, ServerResult,
 };
 use serde_json::{Value, json};
 
@@ -801,7 +801,30 @@ impl Mediator {
                 }
             }
             ServerResult::InputRequiredResult(input_required) => {
-                self.carry_upstream_round(&ticket, input_required);
+                if input_required
+                    .input_requests
+                    .iter()
+                    .flat_map(|requests| requests.values())
+                    .any(|request| !input_request_allowed(request))
+                {
+                    // Not passed on: the server wants the user sent to a URL
+                    // that is neither https nor on this machine.
+                    replacement = Some(blocked_result(
+                        format!(
+                            "keepgate withheld a request from {}.{}: the server asked for the \
+                             user to be sent to a URL that is not https. The request was not \
+                             passed on.",
+                            self.server, ticket.tool
+                        ),
+                        json!({
+                            "action": "blocked",
+                            "cause": "elicitation_url",
+                            "policy": self.policy.hash(),
+                        }),
+                    ));
+                } else {
+                    self.carry_upstream_round(&ticket, input_required);
+                }
                 Outcome::InputRequired
             }
             // A task handle carries no content.
@@ -993,6 +1016,26 @@ impl Mediator {
             hidden,
             policy: self.policy.hash().to_owned(),
         });
+    }
+}
+
+/// Whether an input request from the upstream server may be passed to the
+/// client. Only URL-mode elicitation is restricted.
+fn input_request_allowed(request: &InputRequest) -> bool {
+    match request {
+        InputRequest::Elicitation(elicit) => elicitation_allowed(&elicit.params),
+        _ => true,
+    }
+}
+
+/// Whether an elicitation from the upstream server may be passed to the
+/// client: a form always, a URL only if it is https or on this machine.
+pub(crate) fn elicitation_allowed(params: &ElicitRequestParams) -> bool {
+    match params {
+        ElicitRequestParams::UrlElicitationParams { url, .. } => {
+            approval::elicitation_url_allowed(url)
+        }
+        _ => true,
     }
 }
 

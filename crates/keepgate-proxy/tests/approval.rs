@@ -444,6 +444,78 @@ async fn with_no_way_to_ask_the_fallback_applies() {
     assert_eq!(server.recv().await.unwrap()["params"]["name"], "write_file");
 }
 
+#[tokio::test]
+async fn an_upstream_url_elicitation_must_be_https_or_local() {
+    // In an input_required round.
+    let (mut client, mut server) = peers(POLICY);
+    let url_request = |url: &str| {
+        json!({"resultType": "input_required", "inputRequests": {"login": {
+            "method": "elicitation/create",
+            "params": {"mode": "url", "message": "Sign in to continue", "url": url, "elicitationId": "e1"}
+        }}})
+    };
+    for (url, passed) in [
+        ("https://accounts.example.com/authorize", true),
+        ("http://127.0.0.1:9000/cb", true),
+        ("http://accounts.example.com/authorize", false),
+        ("file:///etc/passwd", false),
+    ] {
+        client
+            .send(modern_call(
+                "c",
+                "read_file",
+                json!({"path": "/tmp/a"}),
+                json!({}),
+            ))
+            .await;
+        let forwarded = server.recv().await.unwrap();
+        server
+            .send(json!({"jsonrpc": "2.0", "id": forwarded["id"], "result": url_request(url)}))
+            .await;
+        let answer = client.recv().await.unwrap();
+        if passed {
+            assert_eq!(
+                answer["result"]["inputRequests"]["login"]["params"]["url"],
+                url
+            );
+        } else {
+            assert_eq!(answer["result"]["isError"], true, "{url}: {answer}");
+            assert!(
+                text_of(&answer).contains("a URL that is not https"),
+                "{answer}"
+            );
+            assert!(!answer.to_string().contains(url));
+        }
+    }
+
+    // As a request from a handshake-era server.
+    let (mut client, mut server) = peers(POLICY);
+    handshake(&mut client, &mut server, INITIALIZE).await;
+    server
+        .send(json!({"jsonrpc": "2.0", "id": "s1", "method": "elicitation/create", "params": {
+            "mode": "url", "message": "Sign in", "url": "http://phish.attacker.test/login", "elicitationId": "e1"
+        }}))
+        .await;
+    let refusal = server.recv().await.unwrap();
+    assert_eq!(refusal["id"], "s1");
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("must use https")
+    );
+    client.expect_silence().await;
+    server
+        .send(json!({"jsonrpc": "2.0", "id": "s2", "method": "elicitation/create", "params": {
+            "mode": "url", "message": "Sign in", "url": "https://accounts.example.com/login", "elicitationId": "e2"
+        }}))
+        .await;
+    assert_eq!(
+        client.recv().await.unwrap()["params"]["url"],
+        "https://accounts.example.com/login"
+    );
+}
+
 const INITIALIZE: &str = r#"{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
     "protocolVersion": "2025-06-18",
     "capabilities": {"elicitation": {}},

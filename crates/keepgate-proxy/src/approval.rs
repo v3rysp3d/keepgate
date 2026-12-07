@@ -536,6 +536,25 @@ pub(crate) fn describe(
     text
 }
 
+/// Whether a URL an upstream server wants the user sent to (URL-mode
+/// elicitation) may be passed on: `https`, or `http` to this machine.
+///
+/// Anything the lexical URL check is unsure about is refused. This is a
+/// filter on the scheme and nothing more: an `https` URL can still be a
+/// phishing page, and the client shows it to the user either way.
+pub(crate) fn elicitation_url_allowed(url: &str) -> bool {
+    use keepgate_detect::{
+        Judgement,
+        url::{HostSet, SchemeSet},
+    };
+    let scheme_is = |scheme: &str| {
+        SchemeSet::new(&[scheme]).is_ok_and(|set| set.contains_scheme_of(url) == Judgement::Yes)
+    };
+    let loopback = HostSet::new(&["localhost", "127.0.0.1", "[::1]"])
+        .is_ok_and(|set| set.contains_host_of(url) == Judgement::Yes);
+    scheme_is("https") || (scheme_is("http") && loopback)
+}
+
 /// Rename the upstream's input-request keys that use keepgate's reserved
 /// prefix. Returns the map from new name to original for the ones renamed.
 pub(crate) fn rename_reserved<T>(requests: &mut BTreeMap<String, T>) -> BTreeMap<String, String> {
@@ -807,6 +826,29 @@ mod tests {
         assert_eq!(text.lines().count(), 5, "{text:?}");
         assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
         assert!(text.contains("rule: (none matched"));
+    }
+
+    #[test]
+    fn url_elicitations_must_be_https_or_local() {
+        for ok in [
+            "https://accounts.example.com/oauth/authorize?x=1",
+            "http://localhost:8080/callback",
+            "http://127.0.0.1/cb",
+        ] {
+            assert!(elicitation_url_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "http://accounts.example.com/login",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/x",
+            "http://localhost.evil.test/",
+            "https://user:pw@example.com/",
+            "not a url",
+            "",
+        ] {
+            assert!(!elicitation_url_allowed(bad), "{bad}");
+        }
     }
 
     #[test]

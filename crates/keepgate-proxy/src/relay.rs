@@ -12,7 +12,7 @@ use rmcp::{
     RoleClient, RoleServer,
     model::{
         ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorData, JsonRpcMessage,
-        RequestId, RequestMetaObject, ServerJsonRpcMessage, ServerResult,
+        RequestId, RequestMetaObject, ServerJsonRpcMessage, ServerRequest, ServerResult,
     },
     transport::Transport,
 };
@@ -23,6 +23,7 @@ use crate::{
     local::LocalAnswer,
     mediator::{
         CallDecision, CallInput, CallTicket, HoldChannel, Mediator, MrtrRewrite, PendingAsk,
+        elicitation_allowed,
     },
 };
 
@@ -177,8 +178,13 @@ where
                     Some(message) => state.on_client_message(message, &mut downstream, &mut upstream),
                     None => break ClosedBy::Downstream,
                 },
+                // Reading the server does not wait for room in the queue
+                // towards it: a server blocked on writing to keepgate cannot
+                // read, and waiting for it to would stop both. The one
+                // message this can add to that queue is a refusal of a
+                // request of the server's own.
                 message = upstream.receive(), if room_down => match message {
-                    Some(message) => state.on_server_message(message, &mut downstream),
+                    Some(message) => state.on_server_message(message, &mut downstream, &mut upstream),
                     None => break ClosedBy::Upstream,
                 },
                 written = drive(&mut state.to_upstream) => if let Err(error) = written {
@@ -694,9 +700,14 @@ where
     }
 
     /// Handle one message from the server.
-    fn on_server_message<D>(&mut self, mut message: ServerJsonRpcMessage, downstream: &mut D)
-    where
+    fn on_server_message<D, U>(
+        &mut self,
+        mut message: ServerJsonRpcMessage,
+        downstream: &mut D,
+        upstream: &mut U,
+    ) where
         D: Transport<RoleServer, Error = DE>,
+        U: Transport<RoleClient, Error = UE>,
     {
         match &mut message {
             JsonRpcMessage::Response(response) => {
@@ -776,6 +787,23 @@ where
             JsonRpcMessage::Request(request) => {
                 if is_approval_id(&request.id) {
                     tracing::warn!(id = ?request.id, "dropping an upstream request whose id is reserved for approval requests");
+                    return;
+                }
+                // The server may ask for the user to be sent to a URL. Only
+                // https, or http on this machine, is passed on.
+                if let ServerRequest::ElicitRequest(elicit) = &request.request
+                    && !elicitation_allowed(&elicit.params)
+                {
+                    tracing::warn!("refusing an upstream elicitation whose URL is not https");
+                    let error = ErrorData::invalid_request(
+                        "keepgate: a URL elicitation must use https (or http on the local \
+                         machine); the request was not passed to the client",
+                        None,
+                    );
+                    self.send_up(
+                        upstream,
+                        ClientJsonRpcMessage::error(error, Some(request.id.clone())),
+                    );
                     return;
                 }
             }
