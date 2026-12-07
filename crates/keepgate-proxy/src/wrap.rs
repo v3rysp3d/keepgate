@@ -3,7 +3,10 @@
 use std::{ffi::OsString, future::Future};
 
 use rmcp::transport::{TokioChildProcess, async_rw::AsyncRwTransport, io::stdio_pipes};
-use tokio::process::Command;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    process::Command,
+};
 
 use crate::{ClosedBy, Mediator, Relay, RelayError};
 
@@ -59,4 +62,29 @@ pub async fn run_wrapped(
     Ok(Relay::new(downstream, upstream, mediator)
         .run_until(shutdown)
         .await?)
+}
+
+/// Relay between a client and a server that are each on a pair of byte
+/// streams (newline-delimited JSON, as on stdio), until either side closes.
+///
+/// This is wrap mode without the processes: tests and the evaluation
+/// harness use it to put the real pipeline between in-memory pipes.
+pub async fn relay_streams<CR, CW, SR, SW>(
+    client: (CR, CW),
+    server: (SR, SW),
+    mediator: Mediator,
+) -> Result<ClosedBy, RelayError>
+where
+    CR: AsyncRead + Send + Unpin + 'static,
+    CW: AsyncWrite + Send + Unpin + 'static,
+    SR: AsyncRead + Send + Unpin + 'static,
+    SW: AsyncWrite + Send + Unpin + 'static,
+{
+    Relay::new(
+        AsyncRwTransport::new_server(client.0, client.1),
+        AsyncRwTransport::new_client(server.0, server.1),
+        mediator,
+    )
+    .run()
+    .await
 }

@@ -38,4 +38,4 @@ mod wrap;
 pub use local::{LocalAnswer, LocalApprovals, LocalError, PendingApproval};
 pub use mediator::{DECISION_META_KEY, Mediator};
 pub use relay::{ClosedBy, Relay, RelayError};
-pub use wrap::{WrapError, run_wrapped};
+pub use wrap::{WrapError, relay_streams, run_wrapped};

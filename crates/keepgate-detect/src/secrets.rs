@@ -134,6 +134,17 @@ fn entropy(text: &str) -> f64 {
         .sum()
 }
 
+/// Whether a value with the shape of a provider's key is plainly a stand-in
+/// from documentation: `ghp_xxxx…`, or the example key id AWS publishes.
+/// Real keys are random, so a value with almost no variety in it is not one.
+fn is_placeholder(kind: &str, value: &str) -> bool {
+    match kind {
+        "private-key" | "jwt" => false,
+        "aws-access-key" => value.ends_with("EXAMPLE"),
+        _ => value.ends_with("EXAMPLE") || value.ends_with("EXAMPLEKEY") || entropy(value) < 2.5,
+    }
+}
+
 /// A JSON Web Token's first part must decode to a JSON object naming an
 /// algorithm.
 fn looks_like_jwt(token: &str) -> bool {
@@ -262,6 +273,9 @@ impl SecretScanner {
                 if format.kind == "jwt" && !looks_like_jwt(hit.as_str()) {
                     continue;
                 }
+                if is_placeholder(format.kind, hit.as_str()) {
+                    continue;
+                }
                 found.push(SecretFinding {
                     kind: format.kind.to_owned(),
                     span: hit.range(),
@@ -382,12 +396,12 @@ mod tests {
         for (text, kind) in [
             (format!("token {}", github()), "github-token"),
             (
-                "github_pat_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz0123456789ABCDEF".to_owned(),
+                format!("github_{}_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz0123456789ABCDEF", "pat"),
                 "github-token",
             ),
-            ("AKIAIOSFODNN7EXAMPLE".to_owned(), "aws-access-key"),
+            (format!("AKIA{}", "Q7XMPL3VKD2RT5NW"), "aws-access-key"),
             (
-                "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+                format!("aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCY{}", "kq8Zv2Lm4N"),
                 "aws-secret-key",
             ),
             (
@@ -425,6 +439,11 @@ mod tests {
             "eyJub3QiOiJhIGp3dCJ9.eyJub3QiOiJhIGp3dCJ9.c2lnbmF0dXJl",
             "password: hunter2",
             "password = aaaaaaaaaaaaaaaa",
+            // Stand-ins from documentation.
+            "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "sk_live_0000000000000000000000000",
+            "AKIAIOSFODNN7EXAMPLE",
+            "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
             "the secret to good bread is time",
             "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----",
             "commit 3f786850e387550fdab836ed7e6dc881de23001b",
