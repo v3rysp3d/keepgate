@@ -35,6 +35,12 @@ Only the latest release is supported until 1.0.
   documentation says is detected (a changed byte, a deleted or reordered
   record, a forged checkpoint without the key).
 - keepgate forwarding, changing or dropping protocol messages it should not.
+- An approval that is honoured for a call it was not given for: other
+  arguments, another tool or caller, after its expiry, a second time, or
+  without a person having answered.
+- A secret in a named `known_env` variable, or one in a documented provider
+  format, reaching the client in a result that was scanned with
+  `results = "redact"`.
 - Crashes, hangs or unbounded memory use on input from the client, the
   server or the policy file.
 - Secrets (signing keys, environment variables the allowlist withholds)
@@ -44,6 +50,17 @@ Only the latest release is supported until 1.0.
 
 Please read this before relying on it. These are known limits, not bugs, and
 the README repeats them where they matter.
+
+- **Injection detection is heuristic.** A prompt injection the rules have no
+  pattern for is not a vulnerability; it is a case for the corpus. Send it
+  as an issue or a case file. `SCORECARD.md` and `KNOWN_MISSES.md` say how
+  much gets through. A way to make text the rules *do* match stop matching
+  through an encoding or Unicode trick the normaliser claims to undo is a
+  bug worth reporting.
+- **An approval is only as good as whoever answers it.** A client that is
+  configured to answer elicitation dialogs automatically approves on your
+  behalf, and keepgate cannot tell. The `local` channel trusts anything that
+  can write to the state directory as you.
 
 - **It is not a sandbox.** A wrapped server runs as you, with the files and
   network you have. keepgate decides which tool calls reach it; it does not

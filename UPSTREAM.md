@@ -4,7 +4,7 @@ Things keepgate ran into while building on [`rmcp`](https://github.com/modelcont
 
 Nothing here has been filed. Before filing any of it, search the tracker: several of these overlap with open issues, and reviewing an existing pull request is better than opening a duplicate.
 
-**Summary so far:** no crash or incorrect behaviour found. One gap (no proxy example), a set of measured fidelity losses when a message is parsed into the model types and serialised again, and two transport behaviours a relay author should know about (sections 5 and 6). The losses were first measured with hand-written messages; they have since been checked against the official conformance suite and three published servers, and the numbers are in section 2.
+**Summary so far:** no crash or incorrect behaviour found. One gap (no proxy example), a set of measured fidelity losses when a message is parsed into the model types and serialised again, two transport behaviours a relay author should know about (sections 5 and 6), and notes from using `RequestStateCodec` and multi round-trip requests from inside a proxy (sections 7 to 9). The losses were first measured with hand-written messages; they have since been checked against the official conformance suite and three published servers, and the numbers are in section 2.
 
 ## 1. There is no proxy or forwarding example
 
@@ -107,3 +107,35 @@ When `AsyncRwTransport::receive` reads a line it cannot parse, it writes `{"json
 **Kind:** note for the proxy example (section 1).
 
 Following from section 5: a message that does not parse into `ClientJsonRpcMessage` or `ServerJsonRpcMessage` never reaches the relay, so it is never forwarded. For a security gateway that is the right behaviour (nothing is forwarded that was not understood). For a general-purpose proxy it means a client that sends a malformed request gets the transport's generic `-32600` and not the server's own, possibly more specific, error. The conformance suite's negative tests did not show a difference, because the malformed requests it sends are either still parseable by the model types or are rejected by the reference server with the same code.
+
+## 7. `RequestStateCodec` from a proxy: what worked and what was missing
+
+**Kind:** feedback on a new API; two small suggestions.
+
+keepgate asks a human to approve a call by answering `tools/call` with an `input_required` result, and seals what it needs into `requestState` with `RequestStateCodec` (feature `request-state`). The associated-data binding is exactly the right tool: the principal, tool, argument digest and policy digest go in as associated data, and a retry with any of them changed fails to open without any comparison code on keepgate's side. This worked first time, in both directions, and the property test that a sealed state opens only for the same call passes.
+
+Two things keepgate had to work around:
+
+- **The expiry cannot be tested without waiting.** `seal_with(...ttl)` and `open_with` read the system clock. There is no way to open "as of" a given time, so a test of expiry has to sleep for the TTL. keepgate stores its own expiry inside the payload and checks it against an injectable clock, and passes the codec a slightly longer TTL as a second line. An `open_with_at(sealed, associated_data, now)` (or a clock parameter on the codec) would remove the duplication.
+- **A proxy cannot tell its own sealed state from an upstream's.** If the server behind the proxy also uses the codec, both produce `rs1.…` strings. A proxy that receives a `requestState` on a retry needs to know whether it is its own (verify it, refuse if it fails) or the upstream's (pass it on untouched); failing to open does not distinguish "forged" from "not mine". keepgate prefixes its own with `kg1.`. A sentence in the codec's documentation for anyone nesting states would help; an optional caller-chosen label in the token would help more.
+
+Not a gap, but worth saying in the docs: single use is left to the server, as the module says, and for a stateless server that means a nonce store that is itself state. keepgate keeps used nonces in memory until their expiry.
+
+## 8. Relaying an upstream's `input_required` round through a proxy that has its own
+
+**Kind:** design note for rust-sdk issue #1510 and for the proxy example.
+
+A gateway that can itself answer `input_required` has to relay the upstream server's rounds without confusing the two. What keepgate does, for the record:
+
+- Its own request uses the key `keepgate.approval` in `inputRequests`. An upstream key under the `keepgate.` prefix is renamed for the client and mapped back on the retry.
+- When the upstream answers an approved call with `input_required`, its `requestState` is nested inside keepgate's sealed envelope and handed back byte for byte on the retry, so the approval is not asked for twice. A call nobody was asked about has its upstream round forwarded untouched.
+
+Verified against the SDK's own client: `RunningService::call_tool` fulfils a proxy-issued round through `ClientHandler::create_elicitation` and retries, in a `2026-07-28` session, and a handshake-era client answers a proxy-issued `elicitation/create` request the same way. No change was needed in `rmcp` for either.
+
+One observation for the handshake era: the relay's own `elicitation/create` goes out with `"mode": "form"`, because `ElicitRequestParams` always writes the tag (section 2). A client on `2025-06-18`, where `mode` does not exist, has to ignore an unknown member. The clients tried here do.
+
+## 9. More evidence for typing a response by its request (section 3)
+
+**Kind:** supporting detail.
+
+Scanning results sharpened the problem in section 3. A server's answer to `tools/call` can parse as some other `ServerResult` variant (the union is untagged, so a result shaped like a prompt or a resource read is one). keepgate can rewrite a `CallToolResult` in place and can scan a `CustomResult` as raw JSON, but a result that parsed as a third type can only be scanned as JSON and then, if anything in it would have been rewritten, refused: there is no way to write the change back into a value of the type it happened to parse as and be sure the client reads it the same way. A helper that parses a response as the result type of its request would turn that case into an ordinary parse error.
