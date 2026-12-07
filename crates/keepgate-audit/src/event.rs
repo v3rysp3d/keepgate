@@ -4,8 +4,8 @@ use serde::Serialize;
 /// What happened, as recorded in the log. Each variant becomes one record
 /// whose `kind` field names the variant.
 ///
-/// Payloads are never stored: arguments appear only as a digest. Storing
-/// redacted payloads needs the secret detectors, which are a later milestone.
+/// Payloads are never stored: arguments appear only as a digest, and a
+/// finding names the kind of thing found and where, never the text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -57,6 +57,53 @@ pub enum Event {
         /// Digest of the policy in force.
         policy: String,
     },
+    /// A human was asked about a call and the request was settled, or an
+    /// approval presented with a call was checked.
+    Approval {
+        /// Who called.
+        principal: String,
+        /// The upstream server.
+        server: String,
+        /// The tool name.
+        tool: String,
+        /// `sha256:<hex>` of the canonical JSON of the arguments.
+        args_digest: String,
+        /// How the human was reached: `elicitation`, `local`, or
+        /// `remembered` when an earlier answer still applied.
+        channel: String,
+        /// What came of it: `allow_once`, `allow_for`, `deny`, `declined`,
+        /// `cancelled`, `timeout`, `unavailable`, or `invalid:<why>` for an
+        /// approval that did not verify.
+        outcome: String,
+        /// Milliseconds between asking and the answer, when keepgate held
+        /// the call and so knows.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        latency_ms: Option<u64>,
+        /// Digest of the policy in force.
+        policy: String,
+    },
+    /// The scanners found something, or acted, on text passing through.
+    Scan {
+        /// The upstream server.
+        server: String,
+        /// What was scanned: `tool_args`, `tool_result`, `tool_definition`,
+        /// `resource` or `prompt`.
+        surface: String,
+        /// The tool, resource or prompt concerned.
+        name: String,
+        /// `seq` of the [`Event::ToolCall`] record, for a tool result.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_seq: Option<u64>,
+        /// The injection score in thousandths (920 is 0.92), when injection
+        /// scanning ran.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        injection_score: Option<u32>,
+        /// What was done: `block`, `strip`, `wrap`, `redact`, `flag`,
+        /// `deny`, `ask` or `hide`. Several are joined with `+`.
+        action: String,
+        /// What was found.
+        findings: Vec<Finding>,
+    },
     /// A checkpoint: a statement that the log held `records` records, ending
     /// in a record with hash `head`, when it was written. Optionally signed.
     Checkpoint {
@@ -73,6 +120,21 @@ pub enum Event {
     },
 }
 
+/// One thing a scanner found. The text itself is never recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    /// `secret`, `injection` or `oversize`.
+    pub kind: String,
+    /// The kind of secret (`github-token`) or the rule family
+    /// (`instruction-override`).
+    #[serde(rename = "type")]
+    pub what: String,
+    /// Where it was: `/body` for an argument, `content/0` for a result's
+    /// first content block, `description` for a tool definition.
+    #[serde(rename = "where")]
+    pub place: String,
+}
+
 /// What the gateway did with a call after the policy decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +144,9 @@ pub enum Action {
     Forwarded,
     /// The call was refused and never reached the upstream server.
     Blocked,
+    /// A human was asked. The call has not been sent; what happens next is
+    /// in a later record.
+    Asked,
 }
 
 /// How a forwarded call ended.

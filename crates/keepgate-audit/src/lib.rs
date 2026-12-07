@@ -49,7 +49,7 @@ mod time;
 mod verify;
 
 pub use chain::{Chain, GENESIS, RECORD_VERSION, Receipt};
-pub use event::{Action, Event, Outcome};
+pub use event::{Action, Event, Finding, Outcome};
 pub use log::{AuditError, AuditLog, Checkpoints};
 pub use sign::{KeyError, Signer, TrustedKey};
 pub use verify::{
