@@ -7,6 +7,14 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # curve25519-dalek AVX-512 backend bug. No patched release exists (affects
+    # 1.1.0 to 5.0.0 inclusive). It only applies when the AVX-512 backend is
+    # compiled in, which needs nightly or an explicit avx512 cfg/target-feature.
+    # keepgate builds on stable with default flags and only verifies/signs audit
+    # checkpoints, so the vulnerable backend is never used. Revisit when fixed.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not compiled in (stable, default target features); no patched version exists" },
+]
 
 [licenses]
 version = 2
@@ -19,6 +27,7 @@ allow = [
     "BSL-1.0",
     "ISC",
     "MIT",
+    "MIT-0",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
