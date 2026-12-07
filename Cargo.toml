@@ -21,6 +21,7 @@ keepgate-proxy = { path = "crates/keepgate-proxy", version = "0.0.1" }
 # version is pinned on purpose: rmcp releases roughly weekly.
 rmcp = { version = "~3.12.1", default-features = false }
 
+aho-corasick = "1"
 anyhow = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 globset = { version = "0.4", default-features = false }

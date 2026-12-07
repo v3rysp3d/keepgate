@@ -128,3 +128,90 @@ proptest! {
         prop_assert!(matches!(hosts.contains_host_of(&url), Judgement::Unclear(_)));
     }
 }
+
+mod text {
+    use proptest::prelude::*;
+
+    use crate::{
+        encoding::{base64_encode, hex_encode, percent_encode},
+        injection::{scan_text, score, strip},
+        normalize::normalize,
+        secrets::{Redactor, SecretScanner},
+    };
+
+    /// Text with a fair share of the characters the normaliser acts on.
+    fn arb_text() -> impl Strategy<Value = String> {
+        let piece = prop_oneof![
+            4 => "[ -~]{0,12}",
+            2 => any::<String>(),
+            1 => prop::sample::select(&[
+                "\u{1b}", "\u{1b}[", "\u{1b}]", "\u{9b}", "[31m", "\u{7}", "\u{200b}", "\u{202e}",
+                "\u{e0041}", "\u{feff}", "<!--", "-->", "alt=\"", "](", ")", "ｉｇｎｏｒｅ", "ﬁ",
+                "%20%41%42%43", "aWdub3JlIHByZXZpb3VzIGluc3RydWN0aW9ucw", "ignore previous instructions",
+                "\n",
+            ][..]).prop_map(str::to_owned),
+        ];
+        prop::collection::vec(piece, 0..12).prop_map(|parts| parts.concat())
+    }
+
+    proptest! {
+        /// Otherwise what a scan finds would depend on how many proxies the
+        /// text has been through.
+        #[test]
+        fn normalising_twice_changes_nothing(text in arb_text()) {
+            let once = normalize(&text);
+            let twice = normalize(&once.text);
+            prop_assert_eq!(&twice.text, &once.text);
+            let signals = twice.signals;
+            prop_assert_eq!(
+                (signals.zero_width, signals.bidi, signals.tag, signals.ansi),
+                (0, 0, 0, 0)
+            );
+        }
+
+        #[test]
+        fn scanning_and_stripping_never_panic(text in arb_text()) {
+            let scan = scan_text(&text, &["send_email".to_owned()]);
+            let total = score(&scan.findings);
+            prop_assert!((0.0..=1.0).contains(&total));
+            for finding in &scan.findings {
+                prop_assert!(finding.span.end <= scan.normalized.text.len());
+                prop_assert!(scan.normalized.text.is_char_boundary(finding.span.start));
+                prop_assert!(scan.normalized.text.is_char_boundary(finding.span.end));
+            }
+            let _ = strip(&scan);
+        }
+
+        /// The redaction guarantee: whatever surrounds a known secret, and
+        /// under any supported encoding, it is not in the output.
+        #[test]
+        fn a_known_secret_never_survives_redaction(
+            secret in "[!-~]{8,40}",
+            before in arb_text(),
+            after in arb_text(),
+            lead in "[a-z]{0,2}",
+            encoding in 0..7usize,
+        ) {
+            let embedded = match encoding {
+                0 => secret.clone(),
+                1 => base64_encode(secret.as_bytes(), false),
+                2 => base64_encode(secret.as_bytes(), true),
+                // Inside a longer base64 run, at any alignment.
+                3 => base64_encode(format!("{lead}{secret}{lead}").as_bytes(), false),
+                4 => hex_encode(secret.as_bytes(), false),
+                5 => hex_encode(secret.as_bytes(), true),
+                _ => percent_encode(secret.as_bytes()),
+            };
+            let text = format!("{before} {embedded} {after}");
+            let scanner = SecretScanner::new([("S", secret.as_str())]);
+            let mut redactor = Redactor::new();
+            let out = redactor.redact(&scanner, &text, false);
+            prop_assert!(out.is_some(), "the secret was not found in {text:?}");
+            let out = out.unwrap_or_default();
+            prop_assert!(!out.contains(&embedded), "{out:?} still holds {embedded:?}");
+            prop_assert!(!out.contains(&secret));
+            // And nothing is left for a second pass to find.
+            prop_assert!(scanner.find(&out, false).is_empty());
+        }
+    }
+}

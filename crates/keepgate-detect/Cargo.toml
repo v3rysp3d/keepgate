@@ -1,6 +1,6 @@
 [package]
 name = "keepgate-detect"
-description = "Pure checks on what passes through keepgate: path and URL validators, JSON Schema validation of arguments"
+description = "Pure checks on what passes through keepgate: path and URL validators, schema validation, injection rules and secret detectors"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,9 @@ repository.workspace = true
 
 [dependencies]
 keepgate-core = { workspace = true }
+aho-corasick = { workspace = true }
 jsonschema = { workspace = true }
+regex = { workspace = true }
 serde_json = { workspace = true }
 unicode-normalization = { workspace = true }
 url = { workspace = true }

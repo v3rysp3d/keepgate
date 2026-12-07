@@ -1,4 +1,6 @@
-//! Checks on the values that pass through keepgate.
+//! Checks on the values that pass through keepgate: path and URL
+//! validators, JSON Schema validation of arguments, a text normaliser,
+//! prompt-injection rules and secret detectors.
 //!
 //! Everything here is a pure function of its input: no file is opened, no
 //! name is resolved, no clock is read. That keeps the checks fast, testable
@@ -17,8 +19,13 @@
 //! whoever is asking: an unclear value never satisfies a rule that allows,
 //! and always satisfies a rule that restricts.
 
+pub mod classifier;
+pub mod encoding;
+pub mod injection;
+pub mod normalize;
 pub mod path;
 pub mod schema;
+pub mod secrets;
 pub mod url;
 
 pub use keepgate_core::Judgement;
