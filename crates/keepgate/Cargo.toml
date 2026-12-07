@@ -1,15 +1,20 @@
 [package]
 name = "keepgate"
-description = "A measured security gateway for the Model Context Protocol: policy, audit and (soon) scanning between an MCP client and its servers"
+description = "A measured security gateway for the Model Context Protocol: policy, human approval, content scanning and an audit log between an MCP client and its servers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-readme = "../../README.md"
+documentation = "https://github.com/v3rysp3d/keepgate#readme"
+readme = "README.md"
 keywords = ["mcp", "security", "proxy", "gateway", "llm"]
 categories = ["command-line-utilities", "development-tools"]
+# The integration tests need the repository around them (the example policy,
+# the demo server's build). They are run from the repository, not from the
+# package.
+exclude = ["tests/"]
 
 [[bin]]
 name = "keepgate"

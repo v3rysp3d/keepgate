@@ -9,6 +9,8 @@ rust-version = "1.89"
 license = "Apache-2.0"
 authors = ["Nathan Burr"]
 repository = "https://github.com/v3rysp3d/keepgate"
+keywords = ["mcp", "security", "proxy", "gateway", "llm"]
+categories = ["development-tools", "network-programming"]
 
 [workspace.dependencies]
 keepgate-core = { path = "crates/keepgate-core", version = "0.0.1" }
