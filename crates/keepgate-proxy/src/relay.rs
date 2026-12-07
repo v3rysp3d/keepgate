@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     pin::Pin,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use keepgate_audit::Outcome;
@@ -16,8 +16,13 @@ use rmcp::{
     },
     transport::Transport,
 };
+use serde_json::{Value, json};
 
-use crate::mediator::{CallDecision, CallTicket, Mediator};
+use crate::{
+    approval::{self, Answer},
+    local::LocalAnswer,
+    mediator::{CallDecision, CallInput, CallTicket, HoldChannel, Mediator, PendingAsk},
+};
 
 /// How many messages may wait to be written in one direction before the
 /// relay stops reading the side that produces them. This is the relay's
@@ -67,8 +72,46 @@ pub enum RelayError {
 enum Pending {
     ListTools,
     CallTool(CallTicket),
+    ReadResource(String),
+    GetPrompt(String),
     Other,
 }
+
+/// A `tools/call` kept back until a human answers.
+struct Held {
+    /// The call as the client sent it.
+    message: ClientJsonRpcMessage,
+    ask: PendingAsk,
+    channel: HeldChannel,
+    deadline: Instant,
+    /// The client's progress token, to keep the request alive.
+    progress_token: Option<Value>,
+    ticks: u32,
+}
+
+enum HeldChannel {
+    /// Waiting for the client to answer this request of keepgate's.
+    Elicit { request_id: RequestId },
+    /// Waiting for an answer file with this id.
+    Local { id: String },
+}
+
+/// Ids of the `elicitation/create` requests keepgate itself sends the
+/// client start with this.
+const APPROVAL_ID_PREFIX: &str = "keepgate-approval-";
+
+fn is_approval_id(id: &RequestId) -> bool {
+    serde_json::to_value(id)
+        .ok()
+        .and_then(|id| id.as_str().map(|id| id.starts_with(APPROVAL_ID_PREFIX)))
+        .unwrap_or(false)
+}
+
+/// How often held calls are looked at: local answers are polled for and
+/// deadlines checked.
+const HOLD_TICK: Duration = Duration::from_millis(200);
+/// Send a progress notification for a held call every this many ticks.
+const PROGRESS_EVERY_TICKS: u32 = 25;
 
 impl<D, U> Relay<D, U>
 where
@@ -104,10 +147,16 @@ where
         let mut state = State {
             mediator,
             pending: HashMap::new(),
+            held: HashMap::new(),
+            elicitations: HashMap::new(),
+            next_elicitation: 0,
             to_upstream: VecDeque::new(),
             to_downstream: VecDeque::new(),
+            approved: None,
         };
         tokio::pin!(shutdown);
+        let mut tick = tokio::time::interval(HOLD_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         // `Transport::receive` is cancel-safe for the stdio transports (a
         // partly read line is kept), and `drive` only ever polls the front of
@@ -135,9 +184,14 @@ where
                     tracing::debug!(%error, "write to the client failed");
                     break ClosedBy::Downstream;
                 },
+                // Only while a call is waiting for a human.
+                _ = tick.tick(), if !state.held.is_empty() && room_up && room_down => {
+                    state.on_tick(&mut downstream, &mut upstream);
+                }
                 () = &mut shutdown => break ClosedBy::Downstream,
             }
         };
+        state.drop_held();
 
         match closed_by {
             ClosedBy::Downstream => {
@@ -166,8 +220,22 @@ where
 struct State<DE, UE> {
     mediator: Mediator,
     pending: HashMap<RequestId, Pending>,
+    /// Calls waiting for a human, by the id of the client's request.
+    held: HashMap<RequestId, Held>,
+    /// keepgate's own elicitation requests to the client: their id to the id
+    /// of the call each is about.
+    elicitations: HashMap<RequestId, RequestId>,
+    next_elicitation: u64,
     to_upstream: Outbox<UE>,
     to_downstream: Outbox<DE>,
+    /// Set by `release` for `settle` to pick up: the call just approved.
+    approved: Option<Forwarding>,
+}
+
+/// What `resolve_hold` returned for an approved call.
+struct Forwarding {
+    ticket: CallTicket,
+    arguments: Option<rmcp::model::JsonObject>,
 }
 
 impl<DE, UE> State<DE, UE>
@@ -193,41 +261,77 @@ where
     /// Handle one message from the client.
     fn on_client_message<D, U>(
         &mut self,
-        message: ClientJsonRpcMessage,
+        mut message: ClientJsonRpcMessage,
         downstream: &mut D,
         upstream: &mut U,
     ) where
         D: Transport<RoleServer, Error = DE>,
         U: Transport<RoleClient, Error = UE>,
     {
-        match &message {
+        match &mut message {
             JsonRpcMessage::Request(request) => {
                 let id = request.id.clone();
-                let pending = match &request.request {
+                let pending = match &mut request.request {
                     ClientRequest::CallToolRequest(call) => {
-                        self.note_client_from_meta(call.extensions.get::<RequestMetaObject>());
-                        let params = &call.params;
-                        match self
-                            .mediator
-                            .decide_call(&params.name, params.arguments.as_ref())
-                        {
-                            CallDecision::Forward(ticket) => Pending::CallTool(ticket),
-                            CallDecision::Block(result) => {
-                                let mut result = ServerResult::CallToolResult(result);
-                                // `resultType` only exists from protocol
-                                // 2026-07-28, where every request states its
-                                // protocol version in `_meta`.
-                                let modern = call
-                                    .extensions
-                                    .get::<RequestMetaObject>()
-                                    .is_some_and(|meta| meta.protocol_version().is_some());
-                                if !modern {
-                                    result.strip_result_type_for_legacy_peer();
+                        let meta = call.extensions.get::<RequestMetaObject>();
+                        if let Some(info) = meta.and_then(RequestMetaObject::client_info) {
+                            self.mediator.note_client(&info.name);
+                        }
+                        // `resultType` and in-band approval only exist from
+                        // protocol 2026-07-28, where every request states
+                        // its protocol version in `_meta`.
+                        let modern = meta.is_some_and(|meta| meta.protocol_version().is_some());
+                        let elicitation = meta
+                            .and_then(RequestMetaObject::client_capabilities)
+                            .and_then(|capabilities| capabilities.elicitation)
+                            .is_some_and(|e| e.form.is_some() || e.url.is_none());
+                        let progress_token = meta
+                            .and_then(RequestMetaObject::get_progress_token)
+                            .and_then(|token| serde_json::to_value(token).ok());
+                        let params = &mut call.params;
+                        let decision = self.mediator.decide_call(CallInput {
+                            tool: &params.name,
+                            arguments: params.arguments.as_ref(),
+                            input_responses: params.input_responses.as_ref(),
+                            request_state: params.request_state.as_deref(),
+                            modern,
+                            elicitation,
+                        });
+                        match decision {
+                            CallDecision::Forward {
+                                ticket,
+                                arguments,
+                                mrtr,
+                            } => {
+                                if let Some(arguments) = arguments {
+                                    params.arguments = Some(arguments);
                                 }
-                                self.send_down(
+                                if let Some((responses, state)) = mrtr {
+                                    params.input_responses = responses;
+                                    params.request_state = state;
+                                }
+                                Pending::CallTool(ticket)
+                            }
+                            CallDecision::Block(result) => {
+                                self.answer_call(
                                     downstream,
-                                    ServerJsonRpcMessage::response(result, id),
+                                    id,
+                                    ServerResult::CallToolResult(result),
+                                    modern,
                                 );
+                                return;
+                            }
+                            CallDecision::AskInBand(result) => {
+                                self.answer_call(
+                                    downstream,
+                                    id,
+                                    ServerResult::InputRequiredResult(result),
+                                    modern,
+                                );
+                                return;
+                            }
+                            CallDecision::Hold(channel, ask) => {
+                                self.hold(downstream, id, message, channel, ask, progress_token);
                                 return;
                             }
                         }
@@ -236,9 +340,23 @@ where
                         self.note_client_from_meta(list.extensions.get::<RequestMetaObject>());
                         Pending::ListTools
                     }
+                    ClientRequest::ReadResourceRequest(read) => {
+                        Pending::ReadResource(read.params.uri.clone())
+                    }
+                    ClientRequest::GetPromptRequest(get) => {
+                        Pending::GetPrompt(get.params.name.clone())
+                    }
                     ClientRequest::InitializeRequest(initialize) => {
                         self.mediator
                             .note_client(&initialize.params.client_info.name);
+                        // An empty `elicitation` object means forms.
+                        let elicitation = initialize
+                            .params
+                            .capabilities
+                            .elicitation
+                            .as_ref()
+                            .is_some_and(|e| e.form.is_some() || e.url.is_none());
+                        self.mediator.note_legacy_elicitation(elicitation);
                         Pending::Other
                     }
                     _ => Pending::Other,
@@ -249,18 +367,290 @@ where
                 if let ClientNotification::CancelledNotification(cancelled) =
                     &notification.notification
                     && let Some(id) = &cancelled.params.request_id
-                    && let Some(pending) = self.pending.remove(id)
-                    && let Pending::CallTool(ticket) = pending
                 {
-                    // A late answer to this request is now dropped by
-                    // `on_server_message`, as the specification expects.
-                    self.mediator.record_outcome(ticket, Outcome::Cancelled, 0);
+                    if let Some(held) = self.held.remove(id) {
+                        // The call never went upstream, so neither does its
+                        // cancellation.
+                        self.release(downstream, held, Answer::Cancelled, false);
+                        return;
+                    }
+                    if let Some(Pending::CallTool(ticket)) = self.pending.remove(id) {
+                        // A late answer to this request is now dropped by
+                        // `on_server_message`, as the specification expects.
+                        self.mediator.record_outcome(ticket, Outcome::Cancelled, 0);
+                    }
                 }
             }
-            // The client answering a request the server made of it.
-            JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_) => {}
+            // The client answering a request: one the server made of it, or
+            // keepgate's own request for approval.
+            JsonRpcMessage::Response(response) => {
+                if is_approval_id(&response.id) {
+                    // An answer to keepgate's own request: never the
+                    // server's business, even when it comes too late.
+                    if let Some(call_id) = self.elicitations.remove(&response.id) {
+                        let remember_for = self.mediator.policy().approvals().remember_for();
+                        let answer = serde_json::to_value(&response.result)
+                            .map_or(Answer::Cancelled, |result| {
+                                approval::read_answer(&result, remember_for)
+                            });
+                        self.settle(downstream, upstream, &call_id, answer);
+                    }
+                    return;
+                }
+            }
+            JsonRpcMessage::Error(error) => {
+                if let Some(id) = error.id.as_ref().filter(|id| is_approval_id(id)) {
+                    if let Some(call_id) = self.elicitations.remove(id) {
+                        self.settle(downstream, upstream, &call_id, Answer::Unavailable);
+                    }
+                    return;
+                }
+            }
         }
         self.send_up(upstream, message);
+    }
+
+    /// Answer a `tools/call` from keepgate itself.
+    fn answer_call<D>(
+        &mut self,
+        downstream: &mut D,
+        id: RequestId,
+        mut result: ServerResult,
+        modern: bool,
+    ) where
+        D: Transport<RoleServer, Error = DE>,
+    {
+        if !modern {
+            result.strip_result_type_for_legacy_peer();
+        }
+        self.send_down(downstream, ServerJsonRpcMessage::response(result, id));
+    }
+
+    /// Keep a call back and ask a human about it.
+    fn hold<D>(
+        &mut self,
+        downstream: &mut D,
+        id: RequestId,
+        message: ClientJsonRpcMessage,
+        channel: HoldChannel,
+        ask: PendingAsk,
+        progress_token: Option<Value>,
+    ) where
+        D: Transport<RoleServer, Error = DE>,
+    {
+        let channel = match channel {
+            HoldChannel::Elicit { params } => {
+                self.next_elicitation += 1;
+                // Ids with this prefix are keepgate's: a request from the
+                // upstream server that uses one is dropped.
+                let request_id = format!("{APPROVAL_ID_PREFIX}{}", self.next_elicitation);
+                let request = serde_json::from_value::<ServerJsonRpcMessage>(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "elicitation/create",
+                    "params": params,
+                }));
+                let (Ok(request), Ok(request_id)) = (
+                    request,
+                    serde_json::from_value::<RequestId>(json!(request_id)),
+                ) else {
+                    tracing::error!("could not build the approval request");
+                    let modern = ask.modern;
+                    let decision = self.mediator.resolve_hold(ask, Answer::Unavailable);
+                    self.finish_decision(downstream, id, decision, modern);
+                    return;
+                };
+                self.elicitations.insert(request_id.clone(), id.clone());
+                self.send_down(downstream, request);
+                HeldChannel::Elicit { request_id }
+            }
+            HoldChannel::Local { id: approval_id } => {
+                eprintln!(
+                    "keepgate: a call is waiting for approval; answer it with `keepgate approvals`"
+                );
+                HeldChannel::Local { id: approval_id }
+            }
+        };
+        let deadline = Instant::now() + self.mediator.approval_ttl();
+        self.held.insert(
+            id,
+            Held {
+                message,
+                ask,
+                channel,
+                deadline,
+                progress_token,
+                ticks: 0,
+            },
+        );
+    }
+
+    /// A human answered (or failed to answer) the held call `call_id`.
+    fn settle<D, U>(
+        &mut self,
+        downstream: &mut D,
+        upstream: &mut U,
+        call_id: &RequestId,
+        answer: Answer,
+    ) where
+        D: Transport<RoleServer, Error = DE>,
+        U: Transport<RoleClient, Error = UE>,
+    {
+        let Some(held) = self.held.remove(call_id) else {
+            return;
+        };
+        if let Some(mut message) = self.release(downstream, held, answer, true) {
+            // Approved: the call goes upstream after all.
+            if let JsonRpcMessage::Request(request) = &mut message
+                && let ClientRequest::CallToolRequest(call) = &mut request.request
+                && let Some(Forwarding { ticket, arguments }) = self.approved.take()
+            {
+                if let Some(arguments) = arguments {
+                    call.params.arguments = Some(arguments);
+                }
+                self.pending
+                    .insert(call_id.clone(), Pending::CallTool(ticket));
+                self.send_up(upstream, message);
+            }
+        }
+    }
+
+    /// Stop holding a call. With `respond`, the client is answered when the
+    /// call is not approved; without (the client cancelled), it is not.
+    /// Returns the original message when the call was approved.
+    fn release<D>(
+        &mut self,
+        downstream: &mut D,
+        held: Held,
+        answer: Answer,
+        respond: bool,
+    ) -> Option<ClientJsonRpcMessage>
+    where
+        D: Transport<RoleServer, Error = DE>,
+    {
+        let Held {
+            message,
+            ask,
+            channel,
+            ..
+        } = held;
+        match channel {
+            HeldChannel::Elicit { request_id } => {
+                // If the dialog is still open, tell the client to close it.
+                if self.elicitations.remove(&request_id).is_some()
+                    && let Ok(cancel) = serde_json::from_value::<ServerJsonRpcMessage>(json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": { "requestId": request_id, "reason": "the approval request is over" },
+                    }))
+                {
+                    self.send_down(downstream, cancel);
+                }
+            }
+            HeldChannel::Local { id } => {
+                if let Some(local) = self.mediator.local() {
+                    local.withdraw(&id);
+                }
+            }
+        }
+        let call_id = match &message {
+            JsonRpcMessage::Request(request) => request.id.clone(),
+            _ => return None,
+        };
+        let modern = ask.modern;
+        match self.mediator.resolve_hold(ask, answer) {
+            CallDecision::Forward {
+                ticket, arguments, ..
+            } => {
+                self.approved = Some(Forwarding { ticket, arguments });
+                Some(message)
+            }
+            decision => {
+                if respond {
+                    self.finish_decision(downstream, call_id, decision, modern);
+                }
+                None
+            }
+        }
+    }
+
+    /// Send the client keepgate's own answer to a call that was held.
+    fn finish_decision<D>(
+        &mut self,
+        downstream: &mut D,
+        id: RequestId,
+        decision: CallDecision,
+        modern: bool,
+    ) where
+        D: Transport<RoleServer, Error = DE>,
+    {
+        if let CallDecision::Block(result) = decision {
+            self.answer_call(downstream, id, ServerResult::CallToolResult(result), modern);
+        }
+    }
+
+    /// Look at the held calls: collect local answers, expire the overdue,
+    /// and keep the patient ones alive.
+    fn on_tick<D, U>(&mut self, downstream: &mut D, upstream: &mut U)
+    where
+        D: Transport<RoleServer, Error = DE>,
+        U: Transport<RoleClient, Error = UE>,
+    {
+        let now = Instant::now();
+        let mut settled = Vec::new();
+        let mut progress = Vec::new();
+        for (call_id, held) in &mut self.held {
+            if let HeldChannel::Local { id } = &held.channel
+                && let Some(answer) = self
+                    .mediator
+                    .local()
+                    .and_then(|local| local.take_answer(id))
+            {
+                let answer = match answer {
+                    LocalAnswer::AllowOnce => Answer::AllowOnce,
+                    LocalAnswer::AllowFor => Answer::AllowFor,
+                    _ => Answer::Deny,
+                };
+                settled.push((call_id.clone(), answer));
+            } else if now >= held.deadline {
+                settled.push((call_id.clone(), Answer::Timeout));
+            } else {
+                held.ticks += 1;
+                if held.ticks % PROGRESS_EVERY_TICKS == 0
+                    && let Some(token) = &held.progress_token
+                {
+                    progress.push((token.clone(), held.ticks / PROGRESS_EVERY_TICKS));
+                }
+            }
+        }
+        for (token, count) in progress {
+            if let Ok(notification) = serde_json::from_value::<ServerJsonRpcMessage>(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": token,
+                    "progress": count,
+                    "message": "keepgate: waiting for a person to approve this call",
+                },
+            })) {
+                self.send_down(downstream, notification);
+            }
+        }
+        for (call_id, answer) in settled {
+            self.settle(downstream, upstream, &call_id, answer);
+        }
+    }
+
+    /// The session is over: take back what was posted for held calls.
+    fn drop_held(&mut self) {
+        for (_, held) in self.held.drain() {
+            if let HeldChannel::Local { id } = &held.channel
+                && let Some(local) = self.mediator.local()
+            {
+                local.withdraw(id);
+            }
+            let _ = self.mediator.resolve_hold(held.ask, Answer::Cancelled);
+        }
     }
 
     fn note_client_from_meta(&mut self, meta: Option<&RequestMetaObject>) {
@@ -304,19 +694,23 @@ where
                         }
                     }
                     Some(Pending::CallTool(ticket)) => {
-                        let outcome = match &response.result {
-                            ServerResult::CallToolResult(result)
-                                if result.is_error == Some(true) =>
-                            {
-                                Outcome::ToolError
-                            }
-                            ServerResult::CallToolResult(_) => Outcome::Result,
-                            ServerResult::InputRequiredResult(_) => Outcome::InputRequired,
-                            _ => Outcome::Unrecognised,
-                        };
-                        let bytes =
-                            serde_json::to_vec(&response.result).map_or(0, |json| json.len());
-                        self.mediator.record_outcome(ticket, outcome, bytes);
+                        self.mediator.finish_call(ticket, &mut response.result);
+                    }
+                    Some(Pending::ReadResource(uri)) => {
+                        if let ServerResult::ReadResourceResult(read) = &mut response.result
+                            && let Err(withheld) = self.mediator.scan_resource(&uri, read)
+                        {
+                            let error = ErrorData::internal_error(withheld.0, None);
+                            message = ServerJsonRpcMessage::error(error, Some(response.id.clone()));
+                        }
+                    }
+                    Some(Pending::GetPrompt(name)) => {
+                        if let ServerResult::GetPromptResult(prompt) = &mut response.result
+                            && let Err(withheld) = self.mediator.scan_prompt(&name, prompt)
+                        {
+                            let error = ErrorData::internal_error(withheld.0, None);
+                            message = ServerJsonRpcMessage::error(error, Some(response.id.clone()));
+                        }
                     }
                     Some(Pending::Other) => {}
                 }
@@ -337,13 +731,22 @@ where
                             self.mediator
                                 .record_outcome(ticket, Outcome::ProtocolError, 0);
                         }
-                        Some(Pending::ListTools | Pending::Other) => {}
+                        Some(_) => {}
                     }
                 }
             }
-            // Requests the server makes of the client (sampling, elicitation,
-            // roots) and notifications are not mediated yet.
-            JsonRpcMessage::Request(_) | JsonRpcMessage::Notification(_) => {}
+            // A request the server makes of the client (sampling,
+            // elicitation, roots). Not mediated, except that its id must not
+            // be one keepgate uses for requests of its own: the client's
+            // answer would be taken for an approval.
+            JsonRpcMessage::Request(request) => {
+                if is_approval_id(&request.id) {
+                    tracing::warn!(id = ?request.id, "dropping an upstream request whose id is reserved for approval requests");
+                    return;
+                }
+            }
+            // Notifications are not mediated.
+            JsonRpcMessage::Notification(_) => {}
         }
         self.send_down(downstream, message);
     }

@@ -11,8 +11,14 @@ version = 1
 [defaults]
 # What happens to a call no rule matches: allow | ask | deny.
 decision = "ask"
-# There is no approval channel yet, so an `ask` becomes this.
+# What an `ask` becomes when no human can be reached: the client has no
+# approval dialog (elicitation) and no other channel is listed below.
 on_ask_unavailable = "deny"
+
+[approvals]
+# Tried in order. `local` holds the call until someone runs
+# `keepgate approvals` in another terminal.
+channels = ["elicitation"]
 
 [audit]
 path = "~/.local/state/keepgate/audit.jsonl"

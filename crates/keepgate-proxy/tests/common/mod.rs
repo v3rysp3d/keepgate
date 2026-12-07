@@ -173,6 +173,11 @@ pub fn spawn_relay(
     policy: Policy,
     audit: Option<AuditLog>,
 ) -> (DuplexStream, DuplexStream, RelayTask) {
+    spawn_relay_with(Mediator::new("fixture", policy, audit))
+}
+
+/// Start a relay with a mediator the test built itself.
+pub fn spawn_relay_with(mediator: Mediator) -> (DuplexStream, DuplexStream, RelayTask) {
     let (client_end, relay_down) = tokio::io::duplex(64 * 1024);
     let (relay_up, server_end) = tokio::io::duplex(64 * 1024);
     let (down_read, down_write) = tokio::io::split(relay_down);
@@ -180,7 +185,7 @@ pub fn spawn_relay(
     let relay = Relay::new(
         AsyncRwTransport::new_server(down_read, down_write),
         AsyncRwTransport::new_client(up_read, up_write),
-        Mediator::new("fixture", policy, audit),
+        mediator,
     );
     (client_end, server_end, tokio::spawn(relay.run()))
 }

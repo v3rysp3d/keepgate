@@ -19,6 +19,7 @@ path = "src/main.rs"
 keepgate-core = { workspace = true }
 keepgate-policy = { workspace = true }
 keepgate-audit = { workspace = true }
+keepgate-detect = { workspace = true }
 keepgate-proxy = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }

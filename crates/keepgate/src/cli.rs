@@ -24,6 +24,64 @@ pub(crate) enum Command {
     /// Work with the audit log.
     #[command(subcommand)]
     Audit(AuditCommand),
+    /// List and answer the calls waiting for approval on the `local`
+    /// channel.
+    ///
+    /// With no subcommand, lists what is waiting.
+    Approvals(ApprovalsArgs),
+    /// Run the injection and secret detectors over a text and print what
+    /// they find. Reads FILE, or standard input.
+    ///
+    /// For finding out why something was, or was not, flagged.
+    Scan {
+        /// The text to scan. `-` or nothing reads standard input.
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+        /// Also report high-entropy values next to words such as
+        /// `password`, as is done for arguments.
+        #[arg(long)]
+        generic_secrets: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ApprovalsArgs {
+    /// Policy file, to find the state directory from its `[state]` section.
+    #[arg(
+        long,
+        short,
+        env = "KEEPGATE_CONFIG",
+        value_name = "FILE",
+        global = true
+    )]
+    pub(crate) config: Option<PathBuf>,
+    /// The state directory, overriding the policy file.
+    #[arg(long, env = "KEEPGATE_STATE_DIR", value_name = "DIR", global = true)]
+    pub(crate) state_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    pub(crate) command: Option<ApprovalsCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ApprovalsCommand {
+    /// Show the calls waiting for an answer.
+    List,
+    /// Let a waiting call through.
+    Allow {
+        /// The approval's id, or enough of its start to be unique.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Also allow the same call again for the time the policy offers
+        /// (`[approvals] remember`).
+        #[arg(long)]
+        remember: bool,
+    },
+    /// Refuse a waiting call.
+    Deny {
+        /// The approval's id, or enough of its start to be unique.
+        #[arg(value_name = "ID")]
+        id: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -45,6 +103,11 @@ pub(crate) struct RunArgs {
     /// others by default). A `*` matches any run of characters. Repeatable.
     #[arg(long, value_name = "NAME", value_delimiter = ',')]
     pub(crate) inherit_env: Vec<String>,
+
+    /// Where keepgate keeps files of its own (pending approvals), overriding
+    /// `[state] dir` in the policy file.
+    #[arg(long, env = "KEEPGATE_STATE_DIR", value_name = "DIR")]
+    pub(crate) state_dir: Option<PathBuf>,
 
     /// The server command and its arguments, after `--`.
     #[arg(last = true, required = true, value_name = "COMMAND")]

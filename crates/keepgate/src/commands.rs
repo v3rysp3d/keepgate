@@ -7,13 +7,13 @@ use std::{
 use anyhow::Context as _;
 use keepgate_audit::{AuditLog, Checkpoints, Signer, TrustedKey};
 use keepgate_core::{Decision, ToolCall};
-use keepgate_policy::{AuditSettings, Config, EnvAllowlist, Policy, PolicyError};
-use keepgate_proxy::Mediator;
+use keepgate_policy::{ApprovalChannel, AuditSettings, Config, EnvAllowlist, Policy, PolicyError};
+use keepgate_proxy::{LocalAnswer, LocalApprovals, LocalError, Mediator};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    cli::{AuditCommand, Cli, Command, PolicyCommand, RunArgs},
+    cli::{ApprovalsArgs, ApprovalsCommand, AuditCommand, Cli, Command, PolicyCommand, RunArgs},
     exit,
 };
 
@@ -28,6 +28,11 @@ pub(crate) fn dispatch(cli: Cli) -> u8 {
             public_key,
             key_file,
         }) => audit_verify(&path, public_key.as_deref(), key_file.as_deref()),
+        Command::Approvals(args) => approvals(args),
+        Command::Scan {
+            file,
+            generic_secrets,
+        } => scan(file.as_deref(), generic_secrets),
     };
     match result {
         Ok(code) => code,
@@ -47,13 +52,13 @@ fn policy_failure(path: &Path, error: &PolicyError) -> u8 {
 fn run(args: RunArgs) -> anyhow::Result<u8> {
     // Fail closed: everything that can be wrong with the configuration is
     // found before the server is started.
-    let (policy, audit_settings, configured_env) = match &args.config {
+    let (policy, audit_settings, configured_env, configured_state) = match &args.config {
         Some(path) => match Config::load(path) {
             Ok(config) => {
                 let env = config
                     .upstream(&args.server)
                     .and_then(|upstream| upstream.inherit_env.clone());
-                (config.policy, config.audit, env)
+                (config.policy, config.audit, env, config.state.dir)
             }
             Err(error) => {
                 eprintln!("keepgate: not starting the server: the policy is invalid");
@@ -62,7 +67,7 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
         },
         None => {
             eprintln!("keepgate: no policy file given (--config); forwarding everything");
-            (Policy::allow_all(), AuditSettings::default(), None)
+            (Policy::allow_all(), AuditSettings::default(), None, None)
         }
     };
     let allowlist = configured_env
@@ -109,7 +114,21 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
             None
         }
     };
-    let mediator = Mediator::new(args.server, policy, audit);
+    let known_secrets = known_secrets(&policy);
+    let local = policy
+        .approvals()
+        .channels
+        .contains(&ApprovalChannel::Local)
+        .then(|| LocalApprovals::new(&state_dir(args.state_dir, configured_state)));
+    let mut mediator = Mediator::new(args.server, policy, audit).with_known_secrets(known_secrets);
+    if let Some(local) = local {
+        eprintln!(
+            "keepgate: calls that need approval and cannot be asked about through the client \
+             wait in {}; answer them with `keepgate approvals`",
+            local.dir().display()
+        );
+        mediator = mediator.with_local_approvals(local);
+    }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -122,6 +141,37 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
         shutdown_signal(),
     ))?;
     Ok(exit::SUCCESS)
+}
+
+/// The state directory: the command line, then the policy file, then
+/// `~/.local/state/keepgate`.
+fn state_dir(flag: Option<PathBuf>, configured: Option<PathBuf>) -> PathBuf {
+    let dir = flag
+        .or(configured)
+        .unwrap_or_else(|| PathBuf::from("~/.local/state/keepgate"));
+    expand_home(&dir)
+}
+
+/// The values of the environment variables the policy names in
+/// `[scan.secrets] known_env`, read from keepgate's own environment. They
+/// are held in memory only. Names, never values, are reported.
+fn known_secrets(policy: &Policy) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut unusable = Vec::new();
+    for name in &policy.scan().secrets.known_env {
+        match std::env::var(name) {
+            Ok(value) if value.len() >= 8 => found.push((name.clone(), value)),
+            _ => unusable.push(name.as_str()),
+        }
+    }
+    if !unusable.is_empty() {
+        eprintln!(
+            "keepgate: `known_env` names variables that are unset, not text, or shorter than 8 \
+             characters, so their values are not looked for: {}",
+            unusable.join(", ")
+        );
+    }
+    found
 }
 
 /// Say on standard error which variables the server is not getting. Names
@@ -181,6 +231,143 @@ fn expand_home(path: &Path) -> PathBuf {
     }
 }
 
+fn approvals(args: ApprovalsArgs) -> anyhow::Result<u8> {
+    let configured = match &args.config {
+        Some(path) => match Config::load(path) {
+            Ok(config) => config.state.dir,
+            Err(error) => return Ok(policy_failure(path, &error)),
+        },
+        None => None,
+    };
+    let store = LocalApprovals::new(&state_dir(args.state_dir, configured));
+    let answered =
+        |result: Result<keepgate_proxy::PendingApproval, LocalError>, verb: &str| match result {
+            Ok(pending) => {
+                println!(
+                    "{verb} {}.{} ({})",
+                    pending.server,
+                    pending.tool,
+                    &pending.id[..8]
+                );
+                Ok(exit::SUCCESS)
+            }
+            Err(
+                error @ (LocalError::NotFound(_)
+                | LocalError::Ambiguous(_)
+                | LocalError::RememberNotOffered),
+            ) => {
+                eprintln!("keepgate: {error}");
+                Ok(exit::FAILURE)
+            }
+            Err(error) => Err(anyhow::Error::new(error)),
+        };
+    match args.command.unwrap_or(ApprovalsCommand::List) {
+        ApprovalsCommand::List => {
+            let pending = store.pending()?;
+            if pending.is_empty() {
+                println!(
+                    "nothing is waiting for approval in {}",
+                    store.dir().display()
+                );
+                return Ok(exit::SUCCESS);
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            for approval in &pending {
+                println!(
+                    "{}  {}.{}  ({}s left)",
+                    &approval.id[..8],
+                    approval.server,
+                    approval.tool,
+                    approval.expires.saturating_sub(now)
+                );
+                for line in approval.summary.lines() {
+                    println!("    {line}");
+                }
+                let longer = approval
+                    .remember_secs
+                    .map(|secs| format!(" | allow {} --remember ({}s)", &approval.id[..8], secs))
+                    .unwrap_or_default();
+                println!(
+                    "    answer: keepgate approvals allow {0}{longer} | deny {0}",
+                    &approval.id[..8]
+                );
+            }
+            Ok(exit::SUCCESS)
+        }
+        ApprovalsCommand::Allow { id, remember } => {
+            let answer = if remember {
+                LocalAnswer::AllowFor
+            } else {
+                LocalAnswer::AllowOnce
+            };
+            answered(store.answer(&id, answer), "allowed")
+        }
+        ApprovalsCommand::Deny { id } => answered(store.answer(&id, LocalAnswer::Deny), "denied"),
+    }
+}
+
+fn scan(file: Option<&Path>, generic_secrets: bool) -> anyhow::Result<u8> {
+    use std::io::Read as _;
+
+    use keepgate_detect::{injection, secrets::SecretScanner};
+
+    let text = match file.filter(|path| *path != Path::new("-")) {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?,
+        None => {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .context("cannot read standard input")?;
+            text
+        }
+    };
+    let scan = injection::scan_text(&text, &[]);
+    let score = injection::score(&scan.findings);
+    println!("injection score: {score:.2}");
+    for finding in &scan.findings {
+        let matched = scan
+            .normalized
+            .text
+            .get(finding.span.clone())
+            .unwrap_or_default();
+        let shown: String = matched
+            .chars()
+            .take(80)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let hidden = finding
+            .hidden
+            .map(|origin| format!(" [hidden: {origin:?}]"))
+            .unwrap_or_default();
+        println!(
+            "  {:<22} {:<28} {:.2}{hidden}  {shown}",
+            finding.family.as_str(),
+            finding.rule,
+            finding.weight
+        );
+    }
+    let signals = scan.normalized.signals;
+    if signals != Default::default() {
+        println!(
+            "removed while normalising: {} zero-width, {} bidi, {} tag-block, {} ANSI",
+            signals.zero_width, signals.bidi, signals.tag, signals.ansi
+        );
+    }
+    let secrets = SecretScanner::default().find(&text, generic_secrets);
+    println!("secrets: {}", secrets.len());
+    for secret in &secrets {
+        // The kind and the place; never the value.
+        println!(
+            "  {:<22} bytes {}..{}",
+            secret.kind, secret.span.start, secret.span.end
+        );
+    }
+    Ok(exit::SUCCESS)
+}
+
 fn policy_check(path: &Path) -> anyhow::Result<u8> {
     match Config::load(path) {
         Ok(config) => {
@@ -195,6 +382,26 @@ fn policy_check(path: &Path) -> anyhow::Result<u8> {
                     keepgate_policy::AskFallback::Deny => "deny",
                     keepgate_policy::AskFallback::Allow => "allow",
                 }
+            );
+            let scan = policy.scan();
+            println!(
+                "  scan:     injection in results: {}, in tool definitions: {}; secrets in \
+                 arguments: {}, in results: {}",
+                format!("{:?}", scan.injection.results).to_lowercase(),
+                format!("{:?}", scan.injection.tool_definitions).to_lowercase(),
+                format!("{:?}", scan.secrets.arguments).to_lowercase(),
+                format!("{:?}", scan.secrets.results).to_lowercase()
+            );
+            let channels: Vec<String> = policy
+                .approvals()
+                .channels
+                .iter()
+                .map(|channel| format!("{channel:?}").to_lowercase())
+                .collect();
+            println!(
+                "  approval: {} (answer within {}s)",
+                channels.join(", then "),
+                defaults.approval_ttl.as_secs()
             );
             println!("  policy:   {}", policy.hash());
             for upstream in &config.upstreams {

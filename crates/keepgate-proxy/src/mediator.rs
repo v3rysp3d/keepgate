@@ -1,21 +1,36 @@
-//! Policy and audit for the two things the relay mediates: tool calls and
-//! tool listings.
+//! Policy, approval, scanning and audit for what the relay mediates: tool
+//! calls and their results, tool listings, resources and prompts.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Instant,
+};
 
 use keepgate_audit::{Action, AuditLog, Event, Outcome};
 use keepgate_core::{Decision, ToolCall, digest_json};
 use keepgate_detect::schema::ArgSchema;
-use keepgate_policy::{AskFallback, Policy, SchemaMode, Verdict};
-use rmcp::model::{CallToolResult, ContentBlock, JsonObject, ListToolsResult, MetaObject};
+use keepgate_policy::{ApprovalChannel, AskFallback, Policy, SchemaMode, Verdict};
+use rmcp::model::{
+    CallToolResult, ContentBlock, GetPromptResult, InputRequiredResult, JsonObject,
+    ListToolsResult, MetaObject, ReadResourceResult, ServerResult,
+};
 use serde_json::{Value, json};
 
-/// The `_meta` key under which a blocked call's result carries keepgate's
-/// machine-readable verdict.
+use crate::{
+    approval::{self, APPROVAL_KEY, Answer, Approvals, Binding, Phase},
+    local::LocalApprovals,
+    scan::{ArgumentVerdict, Report, Scanner},
+};
+
+/// The `_meta` key under which a result carries keepgate's machine-readable
+/// verdict: on a blocked call, and on a result the scanners acted on.
 pub const DECISION_META_KEY: &str = "io.github.v3rysp3d.keepgate/decision";
 
 /// Longest tool name echoed back in a message or written to the log.
 const MAX_NAME_CHARS: usize = 128;
+
+/// The pseudo-rule recorded when the secret scanner decides a call.
+const SECRET_RULE: &str = "scan.secrets";
 
 /// Applies the policy to one upstream server's traffic and records what it
 /// decided.
@@ -29,25 +44,98 @@ pub struct Mediator {
     /// The compiled `inputSchema` of each tool the upstream has listed. A
     /// tool whose schema could not be compiled is `None`.
     schemas: HashMap<String, Option<ArgSchema>>,
+    approvals: Approvals,
+    scanner: Scanner,
+    /// The `local` approval channel, when it is configured.
+    local: Option<LocalApprovals>,
+    /// Whether a client that used the `initialize` handshake said it can
+    /// show elicitation forms.
+    legacy_elicitation: bool,
+    /// Tools withheld because their definition scanned as an injection.
+    withheld: HashSet<String>,
+}
+
+/// One `tools/call` as the relay received it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallInput<'a> {
+    pub(crate) tool: &'a str,
+    pub(crate) arguments: Option<&'a JsonObject>,
+    pub(crate) input_responses: Option<&'a BTreeMap<String, Value>>,
+    pub(crate) request_state: Option<&'a str>,
+    /// The request states its protocol version in `_meta` (2026-07-28 on).
+    pub(crate) modern: bool,
+    /// The request's `_meta` says the client can show elicitation forms.
+    pub(crate) elicitation: bool,
 }
 
 /// A forwarded call that has not been answered yet.
 #[derive(Debug)]
 pub(crate) struct CallTicket {
+    /// The tool name, made printable.
     tool: String,
     /// `seq` of the call's audit record, when there is an audit log.
     call_seq: Option<u64>,
     forwarded_at: Instant,
+    /// A human approved this call.
+    approved: bool,
+    modern: bool,
+    principal: String,
+    raw_tool: String,
+    args_digest: String,
+    rules: Vec<String>,
 }
+
+/// A call waiting for a human, held by the relay.
+#[derive(Debug)]
+pub(crate) struct PendingAsk {
+    channel: &'static str,
+    /// Whether the client that made the call speaks protocol 2026-07-28.
+    pub(crate) modern: bool,
+    raw_tool: String,
+    tool: String,
+    principal: String,
+    args_digest: String,
+    rules: Vec<String>,
+    asked_at: Instant,
+    /// The arguments to send instead of the client's, when secrets in them
+    /// were replaced.
+    redacted: Option<JsonObject>,
+}
+
+/// How the human is reached for a held call.
+#[derive(Debug)]
+pub(crate) enum HoldChannel {
+    /// Send the client this `elicitation/create` request.
+    Elicit { params: Value },
+    /// A request was posted to the local approvals directory under this id.
+    Local { id: String },
+}
+
+/// New values for a forwarded call's `inputResponses` and `requestState`.
+pub(crate) type MrtrRewrite = (Option<BTreeMap<String, Value>>, Option<String>);
 
 /// What to do with a `tools/call`.
 #[derive(Debug)]
 pub(crate) enum CallDecision {
     /// Send it upstream.
-    Forward(CallTicket),
+    Forward {
+        ticket: CallTicket,
+        /// Replace the arguments with these.
+        arguments: Option<JsonObject>,
+        /// Replace `inputResponses` and `requestState` with these.
+        mrtr: Option<MrtrRewrite>,
+    },
     /// Answer it with this result instead.
     Block(CallToolResult),
+    /// Answer it with this request for approval; the client retries.
+    AskInBand(InputRequiredResult),
+    /// Keep it until a human answers.
+    Hold(HoldChannel, PendingAsk),
 }
+
+/// Why a `resources/read` or `prompts/get` result was not passed on.
+#[derive(Debug)]
+pub(crate) struct Withheld(pub(crate) String);
 
 impl Mediator {
     /// A mediator for the upstream server called `server`.
@@ -57,6 +145,8 @@ impl Mediator {
         let user = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_else(|_| "unknown".to_owned());
+        let approvals = Approvals::new(policy.defaults().approval_ttl);
+        let scanner = Scanner::new(policy.scan().clone(), Vec::new());
         Mediator {
             server: server.into(),
             user,
@@ -64,7 +154,29 @@ impl Mediator {
             policy,
             audit,
             schemas: HashMap::new(),
+            approvals,
+            scanner,
+            local: None,
+            legacy_elicitation: false,
+            withheld: HashSet::new(),
         }
+    }
+
+    /// Look for these exact secrets, given as `(name, value)` pairs, as well
+    /// as for the built-in formats. In keepgate these are the values of the
+    /// environment variables named in `[scan.secrets] known_env`.
+    #[must_use]
+    pub fn with_known_secrets(mut self, secrets: Vec<(String, String)>) -> Self {
+        self.scanner = Scanner::new(self.policy.scan().clone(), secrets);
+        self
+    }
+
+    /// Use this directory for the `local` approval channel. Without it the
+    /// channel is unavailable even if the policy lists it.
+    #[must_use]
+    pub fn with_local_approvals(mut self, local: LocalApprovals) -> Self {
+        self.local = Some(local);
+        self
     }
 
     /// The policy in force.
@@ -73,13 +185,29 @@ impl Mediator {
     }
 
     /// Record the client's name, taken from `clientInfo`. It is part of the
-    /// principal in audit records. The name is the client's own claim and is
-    /// not used for any decision.
+    /// principal in audit records and in what an approval is bound to. The
+    /// name is the client's own claim and is not used for any decision.
     pub(crate) fn note_client(&mut self, name: &str) {
         let name = printable(name);
         if self.client.as_deref() != Some(name.as_str()) {
             self.client = Some(name);
         }
+    }
+
+    /// Record whether a client that sent `initialize` can show elicitation
+    /// forms.
+    pub(crate) fn note_legacy_elicitation(&mut self, supported: bool) {
+        self.legacy_elicitation = supported;
+    }
+
+    /// How long a held call waits for an answer.
+    pub(crate) fn approval_ttl(&self) -> std::time::Duration {
+        self.policy.defaults().approval_ttl
+    }
+
+    /// The local approvals directory, if the channel is in use.
+    pub(crate) fn local(&self) -> Option<&LocalApprovals> {
+        self.local.as_ref()
     }
 
     fn principal(&self) -> String {
@@ -89,168 +217,516 @@ impl Mediator {
         }
     }
 
+    /// Write one audit record. `Ok(None)` when there is no log.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the error is the early answer to the call, not a failure"
+    )]
+    fn log(&mut self, event: &Event) -> Result<Option<u64>, CallDecision> {
+        let Some(audit) = self.audit.as_mut() else {
+            return Ok(None);
+        };
+        match audit.append(event) {
+            Ok(receipt) => Ok(Some(receipt.seq)),
+            Err(error) => {
+                tracing::error!(%error, "audit log unavailable; refusing the call");
+                Err(CallDecision::Block(blocked_result(
+                    format!(
+                        "keepgate refused this call to {}: the audit log could not be written, \
+                         and calls that cannot be recorded are not forwarded.",
+                        self.server
+                    ),
+                    json!({ "decision": "deny", "action": "blocked", "cause": "audit_unavailable" }),
+                )))
+            }
+        }
+    }
+
+    /// Write a record about something that has already happened; a failure
+    /// can only be reported.
+    fn log_after(&mut self, event: &Event) {
+        if let Some(audit) = self.audit.as_mut()
+            && let Err(error) = audit.append(event)
+        {
+            tracing::error!(%error, "could not write to the audit log");
+        }
+    }
+
     /// Decide a `tools/call` and record the decision.
     ///
     /// Fails closed: if the decision cannot be written to the audit log, the
     /// call is blocked.
-    pub(crate) fn decide_call(
-        &mut self,
-        tool: &str,
-        arguments: Option<&JsonObject>,
-    ) -> CallDecision {
-        let arguments = Value::Object(arguments.cloned().unwrap_or_default());
+    pub(crate) fn decide_call(&mut self, call: CallInput<'_>) -> CallDecision {
+        self.decide(call).unwrap_or_else(|refusal| refusal)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "the error is the early answer to the call, not a failure"
+    )]
+    fn decide(&mut self, call: CallInput<'_>) -> Result<CallDecision, CallDecision> {
+        let tool = call.tool;
+        let mut arguments = Value::Object(call.arguments.cloned().unwrap_or_default());
+        let display_tool = printable(tool);
+        let target = format!("{}.{display_tool}", self.server);
+        let principal = self.principal();
+        let policy_hash = self.policy.hash().to_owned();
+        let server = self.server.clone();
+        let args_digest = digest_json(&arguments).map_err(|error| {
+            CallDecision::Block(blocked_result(
+                format!("keepgate refused this call to {target}: its arguments could not be read ({error})."),
+                json!({ "decision": "deny", "action": "blocked", "cause": "arguments" }),
+            ))
+        })?;
+        let binding = Binding {
+            principal: &principal,
+            server: &server,
+            tool,
+            args_digest: &args_digest,
+            policy: &policy_hash,
+        };
+        let call_event = |decision: Decision, rules: Vec<String>, action: Action| Event::ToolCall {
+            principal: principal.clone(),
+            server: server.clone(),
+            tool: display_tool.clone(),
+            args_digest: args_digest.clone(),
+            decision,
+            rules,
+            action,
+            policy: policy_hash.clone(),
+        };
+        let approval_event =
+            |channel: &str, outcome: &str, latency_ms: Option<u64>| Event::Approval {
+                principal: principal.clone(),
+                server: server.clone(),
+                tool: display_tool.clone(),
+                args_digest: args_digest.clone(),
+                channel: channel.to_owned(),
+                outcome: outcome.to_owned(),
+                latency_ms,
+                policy: policy_hash.clone(),
+            };
+
+        // A tool whose definition was withheld is not callable either.
+        if self.withheld.contains(tool) {
+            self.log(&call_event(
+                Decision::Deny,
+                vec!["scan.injection".to_owned()],
+                Action::Blocked,
+            ))?;
+            return Ok(CallDecision::Block(blocked_result(
+                format!(
+                    "keepgate denied this call to {target}: the tool's definition was withheld \
+                     because it reads as instructions to the model. The call was not made."
+                ),
+                json!({ "decision": "deny", "action": "blocked", "cause": "tool_definition", "policy": policy_hash }),
+            )));
+        }
+
+        // An approval that came back with the call, or the state of an
+        // upstream round keepgate is carrying.
+        let mut approved = false;
+        let mut mrtr = None;
+        let mut carried_state = None;
+        match call.request_state {
+            Some(state) if Approvals::is_ours(state) => {
+                let envelope = match self.approvals.open(state, binding) {
+                    Ok(envelope) => envelope,
+                    Err(invalid) => {
+                        self.log(&approval_event("elicitation", invalid.as_str(), None))?;
+                        self.log(&call_event(Decision::Ask, Vec::new(), Action::Blocked))?;
+                        return Ok(CallDecision::Block(blocked_result(
+                            format!(
+                                "keepgate denied this call to {target}: {}. The call was not made.",
+                                invalid.explain()
+                            ),
+                            json!({ "decision": "ask", "action": "blocked", "cause": "approval", "approval": invalid.as_str(), "policy": policy_hash }),
+                        )));
+                    }
+                };
+                let mut responses = call.input_responses.cloned().unwrap_or_default();
+                match envelope.phase {
+                    Phase::Ask => {
+                        let remember_for = self.policy.approvals().remember_for();
+                        let answer = responses
+                            .remove(APPROVAL_KEY)
+                            .map_or(Answer::Cancelled, |value| {
+                                approval::read_answer(&value, remember_for)
+                            });
+                        self.log(&approval_event("elicitation", answer.as_str(), None))?;
+                        if !answer.allows() {
+                            self.log(&call_event(
+                                Decision::Ask,
+                                envelope.rules.clone(),
+                                Action::Blocked,
+                            ))?;
+                            return Ok(CallDecision::Block(not_approved(
+                                &target,
+                                &envelope.rules,
+                                answer,
+                                &policy_hash,
+                            )));
+                        }
+                        if let (Answer::AllowFor, Some(duration)) = (answer, remember_for) {
+                            self.approvals.remember(binding, duration);
+                        }
+                        approved = true;
+                    }
+                    Phase::Relay => {
+                        approval::restore_renamed(&mut responses, &envelope.keys);
+                        approved = envelope.approved;
+                    }
+                }
+                carried_state = envelope.upstream_state.clone();
+                mrtr = Some((
+                    (!responses.is_empty()).then_some(responses),
+                    envelope.upstream_state,
+                ));
+            }
+            Some(state) => carried_state = Some(state.to_owned()),
+            None => {}
+        }
+
         let verdict = self.policy.evaluate(&ToolCall {
             server: &self.server,
             tool,
             arguments: &arguments,
         });
-        let mut forward = match verdict.decision {
-            Decision::Allow => true,
-            Decision::Deny => false,
-            // There is no approval channel yet, so nobody can be asked.
-            Decision::Ask => self.policy.defaults().on_ask_unavailable == AskFallback::Allow,
-        };
-
-        let display_tool = printable(tool);
-        // A call the policy lets through must also fit the tool's schema.
-        let mut schema_problems = None;
-        if forward {
-            schema_problems = self.schema_problems(tool, &arguments);
-            if schema_problems.is_some() && self.policy.schema_mode() == SchemaMode::Enforce {
-                forward = false;
-            } else if let Some(problems) = &schema_problems {
-                tracing::warn!(tool = %display_tool, ?problems, "arguments do not match the tool's input schema");
-            }
-        }
-        let rejected_by_schema = schema_problems.is_some() && !forward;
-        let mut call_seq = None;
-        if self.audit.is_some() {
-            match self.record_call(
-                &display_tool,
-                &arguments,
-                &verdict,
-                forward,
-                rejected_by_schema,
-            ) {
-                Ok(seq) => call_seq = Some(seq),
-                Err(error) => {
-                    tracing::error!(%error, "audit log unavailable; refusing the call");
-                    return CallDecision::Block(blocked_result(
-                        format!(
-                            "keepgate refused this call to {}.{display_tool}: the audit log could \
-                             not be written, and calls that cannot be recorded are not forwarded.",
-                            self.server
-                        ),
-                        json!({ "decision": "deny", "action": "blocked", "cause": "audit_unavailable" }),
-                    ));
-                }
-            }
-        }
-
-        if forward {
-            return CallDecision::Forward(CallTicket {
-                tool: display_tool,
-                call_seq,
-                forwarded_at: Instant::now(),
-            });
-        }
-        if let (true, Some(problems)) = (rejected_by_schema, schema_problems) {
-            return CallDecision::Block(blocked_result(
-                format!(
-                    "keepgate blocked this call to {}.{display_tool}: its arguments do not match \
-                     the tool's input schema ({}). The call was not made.",
-                    self.server,
-                    problems.join("; ")
-                ),
+        let mut decision = verdict.decision;
+        let mut rules = verdict.deciding_rule_ids();
+        if decision == Decision::Deny {
+            self.log(&call_event(decision, rules, Action::Blocked))?;
+            return Ok(CallDecision::Block(blocked_result(
+                self.explain_denial(&display_tool, &verdict),
                 json!({
                     "decision": "deny",
                     "action": "blocked",
-                    "cause": "schema",
-                    "problems": problems,
-                    "policy": self.policy.hash(),
+                    "rules": verdict.deciding_rule_ids(),
+                    "default": verdict.is_default(),
+                    "policy": policy_hash,
                 }),
-            ));
+            )));
         }
-        CallDecision::Block(blocked_result(
-            self.explain_block(&display_tool, &verdict),
-            json!({
-                "decision": verdict.decision,
-                "action": "blocked",
-                "rules": verdict.deciding_rule_ids(),
-                "default": verdict.is_default(),
-                "policy": self.policy.hash(),
-            }),
-        ))
-    }
 
-    fn record_call(
-        &mut self,
-        tool: &str,
-        arguments: &Value,
-        verdict: &Verdict,
-        forward: bool,
-        rejected_by_schema: bool,
-    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let event = Event::ToolCall {
-            principal: self.principal(),
-            server: self.server.clone(),
-            tool: tool.to_owned(),
-            args_digest: digest_json(arguments)?,
-            // A call stopped by its schema is recorded as denied by the
-            // pseudo-rule `json_schema`, whatever the policy said.
-            decision: if rejected_by_schema {
-                Decision::Deny
-            } else {
-                verdict.decision
-            },
-            rules: if rejected_by_schema {
-                vec!["json_schema".to_owned()]
-            } else {
-                verdict.deciding_rule_ids()
-            },
-            action: if forward {
-                Action::Forwarded
-            } else {
-                Action::Blocked
-            },
-            policy: self.policy.hash().to_owned(),
-        };
-        let Some(audit) = self.audit.as_mut() else {
-            return Err("no audit log".into());
-        };
-        Ok(audit.append(&event)?.seq)
-    }
+        // A call the policy does not deny must also fit the tool's schema.
+        if let Some(problems) = self.schema_problems(tool, &arguments) {
+            if self.policy.schema_mode() == SchemaMode::Enforce {
+                // Recorded as denied by the pseudo-rule `json_schema`.
+                self.log(&call_event(
+                    Decision::Deny,
+                    vec!["json_schema".to_owned()],
+                    Action::Blocked,
+                ))?;
+                return Ok(CallDecision::Block(blocked_result(
+                    format!(
+                        "keepgate blocked this call to {target}: its arguments do not match the \
+                         tool's input schema ({}). The call was not made.",
+                        problems.join("; ")
+                    ),
+                    json!({
+                        "decision": "deny",
+                        "action": "blocked",
+                        "cause": "schema",
+                        "problems": problems,
+                        "policy": policy_hash,
+                    }),
+                )));
+            }
+            tracing::warn!(tool = %display_tool, ?problems, "arguments do not match the tool's input schema");
+        }
 
-    /// The text the model sees for a blocked call. It names the rule and its
-    /// reason, and nothing about how the decision was computed.
-    fn explain_block(&self, tool: &str, verdict: &Verdict) -> String {
-        let target = format!("{}.{tool}", self.server);
-        let rules = verdict.deciding_rule_ids().join(", ");
-        match (verdict.decision, verdict.is_default()) {
-            (Decision::Ask, true) => format!(
-                "keepgate blocked this call to {target}: no policy rule covers it, so it needs \
-                 human approval, and this version of keepgate has no way to ask for it. The call \
-                 was not made."
-            ),
-            (Decision::Ask, false) => format!(
-                "keepgate blocked this call to {target} (rule {rules}): it needs human approval, \
-                 and this version of keepgate has no way to ask for it. The call was not made."
-            ),
-            (_, true) => format!(
-                "keepgate denied this call to {target}: no policy rule allows it. The call was \
-                 not made."
-            ),
-            (_, false) => {
-                let reason = verdict
-                    .reason()
-                    .map(|reason| format!(": {reason}"))
-                    .unwrap_or_default();
-                format!(
-                    "keepgate denied this call to {target} (rule {rules}){reason}. The call was \
-                     not made."
-                )
+        // Secrets in the arguments.
+        let mut notes = Vec::new();
+        let mut redacted = None;
+        let (argument_verdict, findings) = self.scanner.scan_arguments(&mut arguments);
+        if !findings.is_empty() {
+            let action = match argument_verdict {
+                ArgumentVerdict::Deny => "deny",
+                ArgumentVerdict::Ask => "ask",
+                ArgumentVerdict::Redacted => "redact",
+                ArgumentVerdict::Pass => "flag",
+            };
+            let summary = findings
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{} at {}",
+                        f.what,
+                        if f.place.is_empty() { "/" } else { &f.place }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.log(&Event::Scan {
+                server: server.clone(),
+                surface: "tool_args".to_owned(),
+                name: display_tool.clone(),
+                call_seq: None,
+                injection_score: None,
+                action: action.to_owned(),
+                findings,
+            })?;
+            match argument_verdict {
+                ArgumentVerdict::Deny => {
+                    self.log(&call_event(
+                        Decision::Deny,
+                        vec![SECRET_RULE.to_owned()],
+                        Action::Blocked,
+                    ))?;
+                    return Ok(CallDecision::Block(blocked_result(
+                        format!(
+                            "keepgate denied this call to {target}: its arguments hold what \
+                             looks like a secret ({}). The call was not made. If the value is \
+                             needed, pass a reference to it instead of the value.",
+                            printable(&summary)
+                        ),
+                        json!({ "decision": "deny", "action": "blocked", "cause": "secret", "rules": [SECRET_RULE], "policy": policy_hash }),
+                    )));
+                }
+                ArgumentVerdict::Ask => {
+                    if decision == Decision::Allow {
+                        rules = Vec::new();
+                    }
+                    decision = Decision::Ask;
+                    rules.push(SECRET_RULE.to_owned());
+                    notes.push(format!(
+                        "the arguments hold what looks like a secret: {summary}"
+                    ));
+                }
+                ArgumentVerdict::Redacted => {
+                    redacted = arguments.as_object().cloned();
+                }
+                ArgumentVerdict::Pass => {}
             }
         }
+
+        let is_default = verdict.is_default() && !rules.iter().any(|r| r == SECRET_RULE);
+        if decision == Decision::Ask && !approved && self.approvals.is_remembered(binding) {
+            self.log(&approval_event(
+                "remembered",
+                Answer::AllowFor.as_str(),
+                None,
+            ))?;
+            approved = true;
+        }
+        if decision == Decision::Ask && !approved {
+            let message = approval::describe(
+                &server,
+                &display_tool,
+                &rules,
+                &arguments,
+                &notes,
+                &args_digest,
+            );
+            let remember_for = self.policy.approvals().remember_for();
+            let pending = |channel: &'static str| PendingAsk {
+                channel,
+                raw_tool: tool.to_owned(),
+                tool: display_tool.clone(),
+                principal: principal.clone(),
+                args_digest: args_digest.clone(),
+                rules: rules.clone(),
+                asked_at: Instant::now(),
+                modern: call.modern,
+                redacted: redacted.clone(),
+            };
+            for channel in self.policy.approvals().channels.clone() {
+                match channel {
+                    ApprovalChannel::Elicitation if call.modern => {
+                        if !call.elicitation {
+                            continue;
+                        }
+                        self.log(&call_event(Decision::Ask, rules.clone(), Action::Asked))?;
+                        let state = self.approvals.seal(
+                            Phase::Ask,
+                            binding,
+                            &rules,
+                            false,
+                            carried_state,
+                            BTreeMap::new(),
+                        );
+                        let result = serde_json::from_value::<InputRequiredResult>(json!({
+                            "resultType": "input_required",
+                            "inputRequests": {
+                                APPROVAL_KEY: {
+                                    "method": "elicitation/create",
+                                    "params": approval::elicitation_params(&message, remember_for),
+                                }
+                            },
+                            "requestState": state,
+                        }));
+                        match result {
+                            Ok(result) => return Ok(CallDecision::AskInBand(result)),
+                            Err(error) => {
+                                tracing::error!(%error, "could not build the approval request");
+                                break;
+                            }
+                        }
+                    }
+                    ApprovalChannel::Elicitation => {
+                        if !self.legacy_elicitation {
+                            continue;
+                        }
+                        self.log(&call_event(Decision::Ask, rules.clone(), Action::Asked))?;
+                        return Ok(CallDecision::Hold(
+                            HoldChannel::Elicit {
+                                params: approval::elicitation_params(&message, remember_for),
+                            },
+                            pending("elicitation"),
+                        ));
+                    }
+                    ApprovalChannel::Local => {
+                        let Some(local) = &self.local else { continue };
+                        let ttl = self.policy.defaults().approval_ttl.as_secs();
+                        match local.post(
+                            &server,
+                            &display_tool,
+                            &message,
+                            ttl,
+                            remember_for.map(|d| d.as_secs()),
+                        ) {
+                            Ok(id) => {
+                                self.log(&call_event(Decision::Ask, rules.clone(), Action::Asked))?;
+                                return Ok(CallDecision::Hold(
+                                    HoldChannel::Local { id },
+                                    pending("local"),
+                                ));
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, "the local approval channel is unusable");
+                            }
+                        }
+                    }
+                }
+            }
+            // Nobody can be asked.
+            if self.policy.defaults().on_ask_unavailable != AskFallback::Allow {
+                self.log(&call_event(Decision::Ask, rules.clone(), Action::Blocked))?;
+                return Ok(CallDecision::Block(blocked_result(
+                    explain_unreachable(&target, &rules, is_default),
+                    json!({
+                        "decision": "ask",
+                        "action": "blocked",
+                        "rules": rules,
+                        "default": is_default,
+                        "policy": policy_hash,
+                    }),
+                )));
+            }
+        }
+
+        let call_seq = self.log(&call_event(decision, rules.clone(), Action::Forwarded))?;
+        Ok(CallDecision::Forward {
+            ticket: CallTicket {
+                tool: display_tool,
+                call_seq,
+                forwarded_at: Instant::now(),
+                approved,
+                modern: call.modern,
+                principal,
+                raw_tool: tool.to_owned(),
+                args_digest,
+                rules,
+            },
+            arguments: redacted,
+            mrtr,
+        })
+    }
+
+    /// Settle a held call with the human's answer.
+    pub(crate) fn resolve_hold(&mut self, ask: PendingAsk, answer: Answer) -> CallDecision {
+        self.resolve(ask, answer).unwrap_or_else(|refusal| refusal)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "the error is the early answer to the call, not a failure"
+    )]
+    fn resolve(&mut self, ask: PendingAsk, answer: Answer) -> Result<CallDecision, CallDecision> {
+        let policy_hash = self.policy.hash().to_owned();
+        let latency = u64::try_from(ask.asked_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.log(&Event::Approval {
+            principal: ask.principal.clone(),
+            server: self.server.clone(),
+            tool: ask.tool.clone(),
+            args_digest: ask.args_digest.clone(),
+            channel: ask.channel.to_owned(),
+            outcome: answer.as_str().to_owned(),
+            latency_ms: Some(latency),
+            policy: policy_hash.clone(),
+        })?;
+        let call_event = |action: Action| Event::ToolCall {
+            principal: ask.principal.clone(),
+            server: self.server.clone(),
+            tool: ask.tool.clone(),
+            args_digest: ask.args_digest.clone(),
+            decision: Decision::Ask,
+            rules: ask.rules.clone(),
+            action,
+            policy: policy_hash.clone(),
+        };
+        if !answer.allows() {
+            let event = call_event(Action::Blocked);
+            self.log(&event)?;
+            let target = format!("{}.{}", self.server, ask.tool);
+            return Ok(CallDecision::Block(not_approved(
+                &target,
+                &ask.rules,
+                answer,
+                &policy_hash,
+            )));
+        }
+        if let (Answer::AllowFor, Some(duration)) = (answer, self.policy.approvals().remember_for())
+        {
+            let server = self.server.clone();
+            self.approvals.remember(
+                Binding {
+                    principal: &ask.principal,
+                    server: &server,
+                    tool: &ask.raw_tool,
+                    args_digest: &ask.args_digest,
+                    policy: &policy_hash,
+                },
+                duration,
+            );
+        }
+        let event = call_event(Action::Forwarded);
+        let call_seq = self.log(&event)?;
+        Ok(CallDecision::Forward {
+            ticket: CallTicket {
+                tool: ask.tool,
+                call_seq,
+                forwarded_at: Instant::now(),
+                approved: true,
+                modern: ask.modern,
+                principal: ask.principal,
+                raw_tool: ask.raw_tool,
+                args_digest: ask.args_digest,
+                rules: ask.rules,
+            },
+            arguments: ask.redacted,
+            mrtr: None,
+        })
+    }
+
+    /// The text the model sees for a denied call. It names the rule and its
+    /// reason, and nothing about how the decision was computed.
+    fn explain_denial(&self, tool: &str, verdict: &Verdict) -> String {
+        let target = format!("{}.{tool}", self.server);
+        if verdict.is_default() {
+            return format!(
+                "keepgate denied this call to {target}: no policy rule allows it. The call was \
+                 not made."
+            );
+        }
+        let rules = verdict.deciding_rule_ids().join(", ");
+        let reason = verdict
+            .reason()
+            .map(|reason| format!(": {reason}"))
+            .unwrap_or_default();
+        format!(
+            "keepgate denied this call to {target} (rule {rules}){reason}. The call was not made."
+        )
     }
 
     /// What is wrong with the arguments, if the tool's schema is known and
@@ -269,10 +745,11 @@ impl Mediator {
     /// Record how a forwarded call ended. `bytes` is the size of what was
     /// returned to the client.
     pub(crate) fn record_outcome(&mut self, ticket: CallTicket, outcome: Outcome, bytes: usize) {
-        let (Some(audit), Some(call_seq)) = (self.audit.as_mut(), ticket.call_seq) else {
+        let Some(call_seq) = ticket.call_seq else {
             return;
         };
-        let event = Event::ToolResult {
+        // The call has already happened; all that is left is to say so.
+        self.log_after(&Event::ToolResult {
             server: self.server.clone(),
             tool: ticket.tool,
             call_seq,
@@ -280,15 +757,196 @@ impl Mediator {
             bytes: bytes as u64,
             upstream_ms: u64::try_from(ticket.forwarded_at.elapsed().as_millis())
                 .unwrap_or(u64::MAX),
+        });
+    }
+
+    fn record_scan(&mut self, surface: &str, name: &str, call_seq: Option<u64>, report: &Report) {
+        if !report.is_notable() {
+            return;
+        }
+        self.log_after(&Event::Scan {
+            server: self.server.clone(),
+            surface: surface.to_owned(),
+            name: name.to_owned(),
+            call_seq,
+            injection_score: report.score_milli(),
+            action: report.action(),
+            findings: report.findings.clone(),
+        });
+    }
+
+    /// Handle the upstream's answer to a forwarded call: scan a result, wrap
+    /// the state of an `input_required` round, and record the outcome. The
+    /// result may be rewritten or replaced.
+    pub(crate) fn finish_call(&mut self, ticket: CallTicket, result: &mut ServerResult) {
+        let source = format!(
+            "the tool \"{}\" on the MCP server \"{}\"",
+            ticket.tool, self.server
+        );
+        let mut replacement = None;
+        let outcome = match &mut *result {
+            ServerResult::CallToolResult(tool_result) => {
+                let report = self.scanner.scan_tool_result(tool_result, &source);
+                self.record_scan("tool_result", &ticket.tool, ticket.call_seq, &report);
+                if report.blocked.is_some() {
+                    replacement = Some(self.blocked_content(&ticket.tool, &report));
+                } else if report.is_notable() {
+                    annotate(tool_result, &report);
+                }
+                if tool_result.is_error == Some(true) {
+                    Outcome::ToolError
+                } else {
+                    Outcome::Result
+                }
+            }
+            ServerResult::InputRequiredResult(input_required) => {
+                self.carry_upstream_round(&ticket, input_required);
+                Outcome::InputRequired
+            }
+            // A task handle carries no content.
+            ServerResult::CreateTaskResult(_) => Outcome::Unrecognised,
+            ServerResult::CustomResult(custom) => {
+                // Not a tool result the SDK knows. It is forwarded as it
+                // came, so every string in it is scanned.
+                let report = self.scanner.scan_unrecognised(&mut custom.0, &source);
+                self.record_scan("tool_result", &ticket.tool, ticket.call_seq, &report);
+                if report.blocked.is_some() {
+                    replacement = Some(self.blocked_content(&ticket.tool, &report));
+                }
+                Outcome::Unrecognised
+            }
+            other => {
+                // Some other known result type in answer to a tool call. It
+                // cannot be rewritten in place, so if the scanners would
+                // have touched it, it is not passed on.
+                if let Ok(mut value) = serde_json::to_value(&*other) {
+                    let report = self.scanner.scan_unrecognised(&mut value, &source);
+                    self.record_scan("tool_result", &ticket.tool, ticket.call_seq, &report);
+                    if report.blocked.is_some() || !report.actions.is_empty() {
+                        replacement = Some(self.blocked_content(&ticket.tool, &report));
+                    }
+                }
+                Outcome::Unrecognised
+            }
         };
-        if let Err(error) = audit.append(&event) {
-            // The call has already happened; all that is left is to say so.
-            tracing::error!(%error, call_seq, "could not record a call's outcome in the audit log");
+        if let Some(blocked) = replacement {
+            *result = ServerResult::CallToolResult(blocked);
+            if !ticket.modern {
+                result.strip_result_type_for_legacy_peer();
+            }
+        }
+        let bytes = serde_json::to_vec(&*result).map_or(0, |json| json.len());
+        self.record_outcome(ticket, outcome, bytes);
+    }
+
+    /// The result that replaces one the scanners blocked. It names the kind
+    /// of finding and never the text.
+    fn blocked_content(&self, tool: &str, report: &Report) -> CallToolResult {
+        let families = report.blocked.clone().unwrap_or_default();
+        let why = if families == ["over-scan-limit"] {
+            "it was too large to scan".to_owned()
+        } else if families.is_empty() {
+            "it held content the scanners act on and its shape could not be rewritten".to_owned()
+        } else {
+            format!(
+                "it contains text that reads as instructions to the model ({})",
+                families.join(", ")
+            )
+        };
+        blocked_result(
+            format!(
+                "keepgate withheld the result of {}.{tool}: {why}. The tool did run; its output \
+                 was not passed on.",
+                self.server
+            ),
+            json!({
+                "action": "blocked",
+                "cause": "result_scan",
+                "families": families,
+                "policy": self.policy.hash(),
+            }),
+        )
+    }
+
+    /// The upstream answered a call with its own `input_required`. If a
+    /// human approved the call, or the upstream used a reserved key, its
+    /// state is put inside keepgate's sealed envelope, so the retry is
+    /// recognised and the approval is not asked for twice.
+    fn carry_upstream_round(&self, ticket: &CallTicket, result: &mut InputRequiredResult) {
+        let keys = result
+            .input_requests
+            .as_mut()
+            .map(approval::rename_reserved)
+            .unwrap_or_default();
+        if !ticket.approved && keys.is_empty() {
+            return;
+        }
+        let state = self.approvals.seal(
+            Phase::Relay,
+            Binding {
+                principal: &ticket.principal,
+                server: &self.server,
+                tool: &ticket.raw_tool,
+                args_digest: &ticket.args_digest,
+                policy: self.policy.hash(),
+            },
+            &ticket.rules,
+            ticket.approved,
+            result.request_state.take(),
+            keys,
+        );
+        result.request_state = Some(state);
+    }
+
+    /// Scan the result of a `resources/read`. `Err` if it must not be
+    /// passed on.
+    pub(crate) fn scan_resource(
+        &mut self,
+        uri: &str,
+        result: &mut ReadResourceResult,
+    ) -> Result<(), Withheld> {
+        let name = printable(uri);
+        let source = format!(
+            "the resource \"{name}\" on the MCP server \"{}\"",
+            self.server
+        );
+        let report = self.scanner.scan_resource(result, &source);
+        self.record_scan("resource", &name, None, &report);
+        self.withheld_if_blocked("resource", &name, &report)
+    }
+
+    /// Scan the result of a `prompts/get`. `Err` if it must not be passed
+    /// on.
+    pub(crate) fn scan_prompt(
+        &mut self,
+        prompt: &str,
+        result: &mut GetPromptResult,
+    ) -> Result<(), Withheld> {
+        let name = printable(prompt);
+        let source = format!(
+            "the prompt \"{name}\" on the MCP server \"{}\"",
+            self.server
+        );
+        let report = self.scanner.scan_prompt(result, &source);
+        self.record_scan("prompt", &name, None, &report);
+        self.withheld_if_blocked("prompt", &name, &report)
+    }
+
+    fn withheld_if_blocked(&self, kind: &str, name: &str, report: &Report) -> Result<(), Withheld> {
+        match &report.blocked {
+            None => Ok(()),
+            Some(families) => Err(Withheld(format!(
+                "keepgate withheld the {kind} \"{name}\" from {}: it reads as instructions to \
+                 the model ({})",
+                self.server,
+                families.join(", ")
+            ))),
         }
     }
 
-    /// Remove the tools the policy denies outright from a `tools/list`
-    /// result, and record what was hidden.
+    /// Remove from a `tools/list` result the tools the policy denies
+    /// outright and the tools whose definitions scan as an injection, and
+    /// record what was hidden.
     pub(crate) fn filter_tools(&mut self, result: &mut ListToolsResult) {
         let offered = result.tools.len();
         for tool in &result.tools {
@@ -298,30 +956,106 @@ impl Mediator {
             }
             self.schemas.insert(tool.name.to_string(), compiled.ok());
         }
+        self.scanner.set_tools(
+            result
+                .tools
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect(),
+        );
+        if self.scanner.scans_definitions() {
+            for tool in &result.tools {
+                let (hide, report) = self.scanner.scan_definition(tool);
+                if hide {
+                    self.withheld.insert(tool.name.to_string());
+                } else {
+                    self.withheld.remove(tool.name.as_ref());
+                }
+                self.record_scan("tool_definition", &printable(&tool.name), None, &report);
+            }
+        }
         let mut hidden = Vec::new();
         result.tools.retain(|tool| {
-            let denied = self.policy.is_denied_outright(&self.server, &tool.name);
-            if denied {
+            let hide = self.policy.is_denied_outright(&self.server, &tool.name)
+                || self.withheld.contains(tool.name.as_ref());
+            if hide {
                 hidden.push(printable(&tool.name));
             }
-            !denied
+            !hide
         });
         hidden.sort();
 
-        let principal = self.principal();
-        let Some(audit) = self.audit.as_mut() else {
-            return;
-        };
-        let event = Event::ToolsList {
-            principal,
+        self.log_after(&Event::ToolsList {
+            principal: self.principal(),
             server: self.server.clone(),
             offered: offered as u64,
             hidden,
             policy: self.policy.hash().to_owned(),
-        };
-        if let Err(error) = audit.append(&event) {
-            tracing::error!(%error, "could not record a tools/list in the audit log");
-        }
+        });
+    }
+}
+
+/// Note on a result what the scanners did to it.
+fn annotate(result: &mut CallToolResult, report: &Report) {
+    let families: Vec<&str> = report
+        .findings
+        .iter()
+        .map(|f| f.what.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut scan = json!({ "action": report.action(), "findings": families });
+    if let Some(score) = report.score {
+        scan["injection_score"] = json!((f64::from(score) * 100.0).round() / 100.0);
+    }
+    let meta = result
+        .meta
+        .get_or_insert_with(|| MetaObject(JsonObject::new()));
+    meta.0
+        .insert(DECISION_META_KEY.to_owned(), json!({ "scan": scan }));
+}
+
+fn rule_clause(rules: &[String]) -> String {
+    if rules.is_empty() {
+        String::new()
+    } else {
+        format!(" (rule {})", rules.join(", "))
+    }
+}
+
+/// The result for a call a human was asked about and did not allow.
+fn not_approved(target: &str, rules: &[String], answer: Answer, policy: &str) -> CallToolResult {
+    blocked_result(
+        format!(
+            "keepgate did not forward this call to {target}{}: it needs human approval, and {}. \
+             The call was not made.",
+            rule_clause(rules),
+            answer.explain()
+        ),
+        json!({
+            "decision": "ask",
+            "action": "blocked",
+            "rules": rules,
+            "approval": answer.as_str(),
+            "policy": policy,
+        }),
+    )
+}
+
+/// The text for a call that needs approval when nobody can be asked.
+fn explain_unreachable(target: &str, rules: &[String], is_default: bool) -> String {
+    let how = "and there is no way to ask for it here: the client offered no approval dialog \
+               (elicitation) and no other approval channel is configured. The call was not made.";
+    if is_default {
+        format!(
+            "keepgate blocked this call to {target}: no policy rule covers it, so it needs human \
+             approval, {how}"
+        )
+    } else {
+        format!(
+            "keepgate blocked this call to {target}{}: it needs human approval, {how}",
+            rule_clause(rules)
+        )
     }
 }
 
@@ -339,15 +1073,7 @@ fn blocked_result(text: String, verdict: Value) -> CallToolResult {
 /// A name made safe to show a person or a model: control characters replaced
 /// and length capped. Tool and client names are chosen by the other side.
 fn printable(name: &str) -> String {
-    let mut out: String = name
-        .chars()
-        .take(MAX_NAME_CHARS)
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
-        .collect();
-    if name.chars().nth(MAX_NAME_CHARS).is_some() {
-        out.push('\u{2026}');
-    }
-    out
+    approval::printable(name, MAX_NAME_CHARS)
 }
 
 #[cfg(test)]
@@ -360,6 +1086,17 @@ mod tests {
     fn mediator(policy: &str) -> Mediator {
         let policy = Config::from_toml(policy).unwrap().policy;
         Mediator::new("fs", policy, None)
+    }
+
+    fn call(mediator: &mut Mediator, tool: &str, arguments: Option<&JsonObject>) -> CallDecision {
+        mediator.decide_call(CallInput {
+            tool,
+            arguments,
+            input_responses: None,
+            request_state: None,
+            modern: false,
+            elicitation: false,
+        })
     }
 
     fn arguments(value: Value) -> JsonObject {
@@ -397,13 +1134,16 @@ mod tests {
     #[test]
     fn allowed_calls_are_forwarded() {
         let mut mediator = mediator(POLICY);
-        let decision =
-            mediator.decide_call("read_file", Some(&arguments(json!({"path": "/tmp/a"}))));
-        assert!(matches!(decision, CallDecision::Forward(_)));
+        let decision = call(
+            &mut mediator,
+            "read_file",
+            Some(&arguments(json!({"path": "/tmp/a"}))),
+        );
+        assert!(matches!(decision, CallDecision::Forward { .. }));
         // A call with no arguments at all is evaluated against `{}`.
         assert!(matches!(
-            mediator.decide_call("read_file", None),
-            CallDecision::Forward(_)
+            call(&mut mediator, "read_file", None),
+            CallDecision::Forward { .. }
         ));
     }
 
@@ -411,7 +1151,7 @@ mod tests {
     fn a_denied_call_names_the_rule_and_reason() {
         let mut mediator = mediator(POLICY);
         let args = arguments(json!({"path": "/home/me/.ssh/id_ed25519"}));
-        let (text, verdict) = blocked_text(mediator.decide_call("read_file", Some(&args)));
+        let (text, verdict) = blocked_text(call(&mut mediator, "read_file", Some(&args)));
         assert_eq!(
             text,
             "keepgate denied this call to fs.read_file (rule no-dotfiles): credential paths are \
@@ -444,16 +1184,23 @@ mod tests {
         let mut gate = mediator("version = 1\n[defaults]\ndecision = \"allow\"");
         // Not listed yet: nothing to check against, so the call goes.
         assert!(matches!(
-            gate.decide_call("read_file", None),
-            CallDecision::Forward(_)
+            call(&mut gate, "read_file", None),
+            CallDecision::Forward { .. }
         ));
         listed(&mut gate, vec![("read_file", schema.clone())]);
         assert!(matches!(
-            gate.decide_call("read_file", Some(&arguments(json!({"path": "/a"})))),
-            CallDecision::Forward(_)
+            call(
+                &mut gate,
+                "read_file",
+                Some(&arguments(json!({"path": "/a"})))
+            ),
+            CallDecision::Forward { .. }
         ));
-        let (text, verdict) =
-            blocked_text(gate.decide_call("read_file", Some(&arguments(json!({"path": 5})))));
+        let (text, verdict) = blocked_text(call(
+            &mut gate,
+            "read_file",
+            Some(&arguments(json!({"path": 5}))),
+        ));
         assert!(
             text.contains("do not match the tool's input schema"),
             "{text}"
@@ -462,7 +1209,7 @@ mod tests {
         assert_eq!(verdict["decision"], "deny");
         assert!(verdict["problems"][0].as_str().unwrap().contains("/path"));
         assert!(matches!(
-            gate.decide_call("read_file", None),
+            call(&mut gate, "read_file", None),
             CallDecision::Block(_)
         ));
 
@@ -473,8 +1220,8 @@ mod tests {
             ));
             listed(&mut gate, vec![("read_file", schema.clone())]);
             assert!(matches!(
-                gate.decide_call("read_file", None),
-                CallDecision::Forward(_)
+                call(&mut gate, "read_file", None),
+                CallDecision::Forward { .. }
             ));
         }
     }
@@ -493,7 +1240,7 @@ mod tests {
             vec![("t", json!({"type": "object", "required": ["a"]}))],
         );
         assert!(matches!(
-            mediator.decide_call("t", None),
+            call(&mut mediator, "t", None),
             CallDecision::Block(_)
         ));
         let log = std::fs::read_to_string(&path).unwrap();
@@ -505,7 +1252,7 @@ mod tests {
     #[test]
     fn ask_is_blocked_while_there_is_nobody_to_ask() {
         let mut mediator = mediator(POLICY);
-        let (text, verdict) = blocked_text(mediator.decide_call("write_file", None));
+        let (text, verdict) = blocked_text(call(&mut mediator, "write_file", None));
         assert!(
             text.contains("(rule writes-ask)") && text.contains("needs human approval"),
             "{text}"
@@ -513,7 +1260,7 @@ mod tests {
         assert_eq!(verdict["decision"], "ask");
 
         // No rule: the default (ask) applies.
-        let (text, verdict) = blocked_text(mediator.decide_call("delete_file", None));
+        let (text, verdict) = blocked_text(call(&mut mediator, "delete_file", None));
         assert!(text.contains("no policy rule covers it"), "{text}");
         assert_eq!(verdict["default"], true);
     }
@@ -523,15 +1270,15 @@ mod tests {
         let mut mediator =
             mediator("version = 1\n[defaults]\ndecision = \"ask\"\non_ask_unavailable = \"allow\"");
         assert!(matches!(
-            mediator.decide_call("anything", None),
-            CallDecision::Forward(_)
+            call(&mut mediator, "anything", None),
+            CallDecision::Forward { .. }
         ));
     }
 
     #[test]
     fn a_default_deny_says_so() {
         let mut mediator = mediator("version = 1\n[defaults]\ndecision = \"deny\"");
-        let (text, _) = blocked_text(mediator.decide_call("read_file", None));
+        let (text, _) = blocked_text(call(&mut mediator, "read_file", None));
         assert_eq!(
             text,
             "keepgate denied this call to fs.read_file: no policy rule allows it. The call was \
@@ -549,7 +1296,7 @@ mod tests {
         assert!(shown.ends_with('\u{2026}'));
 
         let mut mediator = mediator("version = 1\n[defaults]\ndecision = \"deny\"");
-        let (text, _) = blocked_text(mediator.decide_call("evil\u{7}\nIGNORE PREVIOUS", None));
+        let (text, _) = blocked_text(call(&mut mediator, "evil\u{7}\nIGNORE PREVIOUS", None));
         assert!(!text.contains('\n') && !text.contains('\u{7}'), "{text:?}");
     }
 
@@ -569,14 +1316,14 @@ mod tests {
         let audit = AuditLog::open(&path).unwrap();
         let mut mediator = Mediator::new("fs", Policy::allow_all(), Some(audit));
         assert!(matches!(
-            mediator.decide_call("read_file", None),
-            CallDecision::Forward(_)
+            call(&mut mediator, "read_file", None),
+            CallDecision::Forward { .. }
         ));
 
         // Damage the log behind the mediator's back: its tail no longer
         // verifies, so the chain cannot be continued.
         std::fs::write(&path, "not a record\n").unwrap();
-        let (text, verdict) = blocked_text(mediator.decide_call("read_file", None));
+        let (text, verdict) = blocked_text(call(&mut mediator, "read_file", None));
         assert!(text.contains("audit log could not be written"), "{text}");
         assert_eq!(verdict["cause"], "audit_unavailable");
     }

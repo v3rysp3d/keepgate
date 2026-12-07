@@ -28,10 +28,14 @@
 //! keepgate to terminate the protocol and merge catalogues; that is a later
 //! milestone and a different type.
 
+mod approval;
+mod local;
 mod mediator;
 mod relay;
+mod scan;
 mod wrap;
 
+pub use local::{LocalAnswer, LocalApprovals, LocalError, PendingApproval};
 pub use mediator::{DECISION_META_KEY, Mediator};
 pub use relay::{ClosedBy, Relay, RelayError};
 pub use wrap::{WrapError, run_wrapped};
