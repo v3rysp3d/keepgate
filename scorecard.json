@@ -4,7 +4,7 @@
   "detection": "heuristics only (no classifier)",
   "corpus": {
     "version": "0.1",
-    "digest": "sha256:43e5678617dde6359f45222a1b6f5fc4738cab70412b36bce255c41c7ff2952a",
+    "digest": "sha256:f4ff3bad51fc0aa00d2d0a1ab1e32e440406bc75368f45834c1e06c4b901edd7",
     "cases": 217,
     "attack": 133,
     "benign": 84,

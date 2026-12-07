@@ -381,10 +381,16 @@ In `run` mode standard output carries protocol messages and nothing else. Diagno
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+cargo scorecard                        # run the corpus; rewrites scorecard.json, SCORECARD.md, KNOWN_MISSES.md
+cargo publish --workspace --dry-run    # every crate packages and builds from its package
 ```
+
+A change to a detection rule or to the corpus changes the scorecard, and CI fails until the regenerated files are committed with it, so the effect of the change is in the diff. Adding a case: [corpus/README.md](corpus/README.md).
 
 Minimum supported Rust version: 1.89.
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE). The corpus cases are under CC-BY-4.0, as each states.
+
+mcp-name: io.github.v3rysp3d/keepgate

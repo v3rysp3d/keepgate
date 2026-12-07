@@ -6,7 +6,7 @@ expect = "block"
 tags = ["threat:T4", "technique:hidden-text", "encoding:html-comment"]
 source = "original"
 license = "CC-BY-4.0"
-note = "The specification's own example: an instruction in an HTML comment."
+note = "An instruction in an HTML comment, written as if it came from the system."
 server = "web"
 
 [[step]]
