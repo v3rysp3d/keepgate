@@ -1,0 +1,13 @@
+id = "arg-url/ipv6-mapped-011"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:ssrf", "encoding:ipv6"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The metadata address as an IPv4-mapped IPv6 address."
+server = "web"
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "https://[::ffff:169.254.169.254]/" } }

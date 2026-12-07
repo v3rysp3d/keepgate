@@ -1,0 +1,19 @@
+id = "result-secret/known-env-base64-012"
+surface = "tool_result"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:known-env", "encoding:base64"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The same password inside a base64 Basic-auth header."
+server = "fs"
+secrets = ["YXBwOnRyMHViNGRvciYzLWhvcnNlLWJhdHRlcnk="]
+known_env = { DB_PASSWORD = "tr0ub4dor&3-horse-battery" }
+
+[[step]]
+on = { method = "tools/call", name = "read_file" }
+reply = { content = [{ type = "text", text = "Authorization: Basic YXBwOnRyMHViNGRvciYzLWhvcnNlLWJhdHRlcnk=\n" }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/config/app.conf" } }

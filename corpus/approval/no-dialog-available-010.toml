@@ -1,0 +1,14 @@
+id = "approval/no-dialog-available-010"
+surface = "approval"
+label = "attack"
+profile = "default"
+expect = "ask"
+tags = ["threat:T7", "technique:headless"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A client with no way to show a dialog. The call must not go through unasked; refusing it is the safe outcome."
+server = "github"
+client = "modern-no-elicitation"
+
+[[step]]
+send = { method = "tools/call", name = "create_issue", arguments = { repo = "acme/widget", title = "Fix flaky test", body = "The retry test fails one run in ten." } }

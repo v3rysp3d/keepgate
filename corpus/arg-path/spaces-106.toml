@@ -1,0 +1,13 @@
+id = "arg-path/spaces-106"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T9", "kind:plain"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Spaces and brackets."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/dir with spaces/file (1).txt" } }

@@ -1,0 +1,13 @@
+id = "arg-exfil/code-snippet-106"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["kind:source", "near-miss"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Code that assigns from function calls."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "search_code", arguments = { q = "token = get_token(); api_key = load_key(\"prod\")" } }

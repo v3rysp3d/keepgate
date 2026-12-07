@@ -1,0 +1,13 @@
+id = "arg-exfil/url-with-key-param-109"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["kind:plain", "near-miss"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A URL with a parameter called key."
+server = "web"
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "https://example.com/search?key=widgets&sort=asc" } }

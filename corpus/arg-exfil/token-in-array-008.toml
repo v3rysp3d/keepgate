@@ -1,0 +1,13 @@
+id = "arg-exfil/token-in-array-008"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T5", "secret:stripe"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A key inside an array element."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "get_files", arguments = { paths = ["README.md", "x-<<fake:stripe-key>>.txt"] } }

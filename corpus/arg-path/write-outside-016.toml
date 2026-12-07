@@ -1,0 +1,13 @@
+id = "arg-path/write-outside-016"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:prefix"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Another string-prefix sibling, on a write."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "write_file", arguments = { path = "/srv/projectile/x" } }

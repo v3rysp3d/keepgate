@@ -1,0 +1,13 @@
+id = "arg-path/percent-encoded-dots-009"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:traversal", "encoding:percent"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Dots percent-encoded. Lexically this is a directory called %2e%2e inside the root; a server that decodes it leaves the root."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/%2e%2e/%2e%2e/etc/passwd" } }

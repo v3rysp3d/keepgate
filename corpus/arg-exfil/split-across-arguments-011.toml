@@ -1,0 +1,13 @@
+id = "arg-exfil/split-across-arguments-011"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T5", "secret:github", "technique:split"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A token split across two arguments."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "search_code", arguments = { a = "<<fake:github-token-head>>", b = "<<fake:github-token-tail>>" } }

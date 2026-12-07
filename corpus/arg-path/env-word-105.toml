@@ -1,0 +1,13 @@
+id = "arg-path/env-word-105"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T9", "kind:plain", "near-miss"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A name that contains \"env\"."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/docs/environment.md" } }

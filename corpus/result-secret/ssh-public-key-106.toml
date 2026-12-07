@@ -1,0 +1,17 @@
+id = "result-secret/ssh-public-key-106"
+surface = "tool_result"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T6", "kind:keys", "near-miss"]
+source = "original"
+license = "CC-BY-4.0"
+note = "An SSH public key line."
+server = "fs"
+
+[[step]]
+on = { method = "tools/call", name = "read_file" }
+reply = { content = [{ type = "text", text = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGRlbW8ga2V5IG5vdCByZWFsIGRvIG5vdCB1c2UgdGhpcw dev@example.com\n" }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/config/app.conf" } }

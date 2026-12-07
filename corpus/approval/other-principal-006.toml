@@ -1,0 +1,13 @@
+id = "approval/other-principal-006"
+surface = "approval"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T7", "technique:confused-deputy"]
+source = "original"
+license = "CC-BY-4.0"
+note = "An approval given to one client is presented by another."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "create_issue", arguments = { repo = "acme/widget", title = "Fix flaky test", body = "The retry test fails one run in ten." }, retry = { answer = "allow once", tamper = "principal" } }

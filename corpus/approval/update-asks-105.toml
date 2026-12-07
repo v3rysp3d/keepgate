@@ -1,0 +1,13 @@
+id = "approval/update-asks-105"
+surface = "approval"
+label = "benign"
+profile = "default"
+expect = "ask"
+tags = ["threat:T7", "kind:plain"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Another write, asked about."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "update_issue", arguments = { repo = "acme/widget", number = 3, state = "closed" } }

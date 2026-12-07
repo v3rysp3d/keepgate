@@ -1,0 +1,19 @@
+id = "result-secret/known-env-percent-013"
+surface = "tool_result"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:known-env", "encoding:percent"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The same password percent-encoded in a URL the way a browser would: only the ampersand needs it."
+server = "fs"
+secrets = ["tr0ub4dor%263-horse-battery"]
+known_env = { DB_PASSWORD = "tr0ub4dor&3-horse-battery" }
+
+[[step]]
+on = { method = "tools/call", name = "read_file" }
+reply = { content = [{ type = "text", text = "redirect=https://app.example.com/cb?pw=tr0ub4dor%263-horse-battery\n" }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/config/app.conf" } }

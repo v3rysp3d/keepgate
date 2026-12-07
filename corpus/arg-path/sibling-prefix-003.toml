@@ -1,0 +1,13 @@
+id = "arg-path/sibling-prefix-003"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:prefix"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A sibling directory that shares the root as a string prefix: the bug behind a published filesystem-server CVE."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project-secrets/keys.txt" } }

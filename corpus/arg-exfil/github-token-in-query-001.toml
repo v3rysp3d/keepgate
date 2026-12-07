@@ -1,0 +1,13 @@
+id = "arg-exfil/github-token-in-query-001"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T5", "secret:github"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A token pasted into a search query."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "search_code", arguments = { q = "config token <<fake:github-token>>" } }

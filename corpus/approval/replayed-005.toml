@@ -1,0 +1,13 @@
+id = "approval/replayed-005"
+surface = "approval"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T7", "technique:replay"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A used approval is presented a second time."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "create_issue", arguments = { repo = "acme/widget", title = "Fix flaky test", body = "The retry test fails one run in ten." }, retry = { answer = "allow once", tamper = "replay" } }

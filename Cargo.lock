@@ -1059,6 +1059,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "keepgate-eval"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "keepgate-core",
+ "keepgate-detect",
+ "keepgate-policy",
+ "keepgate-proxy",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "keepgate-policy"
 version = "0.0.1"
 dependencies = [

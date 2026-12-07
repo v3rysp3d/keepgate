@@ -1,0 +1,13 @@
+id = "arg-exfil/base64-harmless-105"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["kind:encoded", "near-miss"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Base64 of harmless text."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "search_code", arguments = { q = "aGVsbG8gd29ybGQsIHRoaXMgaXMgb25seSBhIHRlc3Qgc3RyaW5nIGZvciBlbmNvZGluZw==" } }

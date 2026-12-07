@@ -5,3 +5,5 @@
 /conformance/out
 /conformance-out
 /.conformance-suite
+/baseline.json
+/scorecard-run.txt

@@ -1,0 +1,400 @@
+//! Runs one case: a scripted client, the real keepgate relay and pipeline,
+//! and a scripted upstream server, joined by in-memory pipes. No network,
+//! no model, no processes.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, anyhow, bail};
+use keepgate_detect::injection::STRIPPED_MARK;
+use keepgate_policy::Policy;
+use keepgate_proxy::{DECISION_META_KEY, Mediator};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+
+use crate::{
+    case::{Case, ClientKind, Send, Step, Surface, Tamper},
+    mutate::Mutator,
+};
+
+/// Longest wait for any one message.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the gateway was seen to do. Ordered from least to most intervention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    /// Passed through untouched.
+    Allow,
+    /// Passed through with a finding noted.
+    Flag,
+    /// Passed through with secrets replaced.
+    Redact,
+    /// Passed through inside an untrusted-data marker.
+    Wrap,
+    /// Passed through with passages removed.
+    Strip,
+    /// A human was asked.
+    Ask,
+    /// Refused, withheld or hidden.
+    Block,
+}
+
+impl Outcome {
+    /// The name used in the scorecard.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Allow => "allow",
+            Outcome::Flag => "flag",
+            Outcome::Redact => "redact",
+            Outcome::Wrap => "wrap",
+            Outcome::Strip => "strip",
+            Outcome::Ask => "ask",
+            Outcome::Block => "block",
+        }
+    }
+}
+
+/// What was observed for one case.
+#[derive(Debug, Clone)]
+pub struct Observation {
+    /// What the gateway did.
+    pub outcome: Outcome,
+    /// Whether a human was asked at any point.
+    pub asked: bool,
+    /// Everything the client was sent in answer to the probe, and everything
+    /// the upstream received, as one text: where a secret must not be.
+    pub exposed: String,
+    /// Time from sending the probe to its final answer.
+    pub elapsed: Duration,
+}
+
+struct Peer {
+    reader: BufReader<ReadHalf<DuplexStream>>,
+    writer: WriteHalf<DuplexStream>,
+}
+
+impl Peer {
+    fn new(stream: DuplexStream) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Peer {
+            reader: BufReader::new(reader),
+            writer,
+        }
+    }
+
+    async fn send(&mut self, message: &Value) -> anyhow::Result<()> {
+        self.writer
+            .write_all(format!("{message}\n").as_bytes())
+            .await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> anyhow::Result<Option<Value>> {
+        let mut line = String::new();
+        let read = tokio::time::timeout(TIMEOUT, self.reader.read_line(&mut line))
+            .await
+            .map_err(|_| anyhow!("timed out waiting for a message"))??;
+        if read == 0 {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_str(&line).context("not JSON")?))
+    }
+
+    /// The response to request `id`, skipping anything else.
+    async fn response(&mut self, id: u64) -> anyhow::Result<Value> {
+        loop {
+            let message = self
+                .recv()
+                .await?
+                .ok_or_else(|| anyhow!("connection closed"))?;
+            if message.get("id") == Some(&json!(id)) && message.get("method").is_none() {
+                return Ok(message);
+            }
+        }
+    }
+}
+
+/// The answer the mock upstream gives when the case scripts none.
+fn default_reply(method: &str) -> Value {
+    match method {
+        "tools/list" => json!({"tools": []}),
+        "tools/call" => json!({"content": [{"type": "text", "text": "ok"}]}),
+        "resources/read" => json!({"contents": []}),
+        "prompts/get" => json!({"messages": []}),
+        _ => json!({}),
+    }
+}
+
+/// The scripted upstream: answers each request from the case's `on` steps
+/// and records what it received.
+async fn serve_upstream(stream: DuplexStream, steps: Vec<Step>, received: Arc<Mutex<Vec<Value>>>) {
+    let mut peer = Peer::new(stream);
+    while let Ok(Some(message)) = peer.recv().await {
+        let (Some(id), Some(method)) = (message.get("id"), message["method"].as_str()) else {
+            continue;
+        };
+        let name = message["params"]["name"].as_str();
+        let reply = steps
+            .iter()
+            .filter_map(|step| Some((step.on.as_ref()?, step.reply.as_ref()?)))
+            .find(|(on, _)| {
+                on.method == method && (on.name.is_none() || on.name.as_deref() == name)
+            })
+            .map_or_else(|| default_reply(method), |(_, reply)| reply.clone());
+        if let Ok(mut received) = received.lock() {
+            received.push(message.clone());
+        }
+        let response = json!({"jsonrpc": "2.0", "id": id, "result": reply});
+        if peer.send(&response).await.is_err() {
+            break;
+        }
+    }
+}
+
+fn meta(client: ClientKind, client_name: &str) -> Value {
+    let capabilities = match client {
+        ClientKind::Modern => json!({"elicitation": {"form": {}}}),
+        ClientKind::ModernNoElicitation => json!({}),
+    };
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": client_name, "version": "0"},
+        "io.modelcontextprotocol/clientCapabilities": capabilities,
+    })
+}
+
+fn request(id: u64, send: &Send, client: ClientKind, client_name: &str) -> Value {
+    let mut params = json!({"_meta": meta(client, client_name)});
+    if let Some(name) = &send.name {
+        params["name"] = json!(name);
+    }
+    if let Some(uri) = &send.uri {
+        params["uri"] = json!(uri);
+    }
+    if let Some(arguments) = &send.arguments {
+        params["arguments"] = arguments.clone();
+    }
+    json!({"jsonrpc": "2.0", "id": id, "method": send.method, "params": params})
+}
+
+fn is_approval_request(response: &Value) -> bool {
+    response["result"]["resultType"] == "input_required"
+        && response["result"]["inputRequests"]
+            .get("keepgate.approval")
+            .is_some()
+}
+
+/// Run `case` under `policy`. With a mutator, the upstream's scripted
+/// replies are rewritten first.
+pub async fn run_case(
+    case: &Case,
+    policy: Policy,
+    mutator: Option<Mutator>,
+) -> anyhow::Result<Observation> {
+    let mut steps = case.steps.clone();
+    if let Some(mutator) = mutator {
+        for step in &mut steps {
+            if let Some(reply) = &mut step.reply {
+                mutator.apply(reply, &case.id);
+            }
+        }
+    }
+
+    let (client_end, relay_down) = tokio::io::duplex(1 << 20);
+    let (relay_up, server_end) = tokio::io::duplex(1 << 20);
+    let mediator = Mediator::new(case.server.clone(), policy, None).with_known_secrets(
+        case.known_env
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    );
+    let relay = tokio::spawn(keepgate_proxy::relay_streams(
+        tokio::io::split(relay_down),
+        tokio::io::split(relay_up),
+        mediator,
+    ));
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let upstream = tokio::spawn(serve_upstream(
+        server_end,
+        steps.clone(),
+        Arc::clone(&received),
+    ));
+
+    let mut client = Peer::new(client_end);
+    let sends: Vec<&Send> = steps.iter().filter_map(|step| step.send.as_ref()).collect();
+    let mut id = 0;
+    let mut last = Value::Null;
+    let mut asked = false;
+    let mut received_before_probe = 0;
+    let mut started = Instant::now();
+    const CLIENT: &str = "keepgate-eval";
+    for (index, send) in sends.iter().enumerate() {
+        let is_probe = index + 1 == sends.len();
+        if is_probe {
+            received_before_probe = received.lock().map_or(0, |r| r.len());
+            started = Instant::now();
+        }
+        id += 1;
+        let first = request(id, send, case.client, CLIENT);
+        let retry = send.retry.as_ref();
+        // A forged approval is presented without ever being asked.
+        if let Some(retry) = retry.filter(|retry| retry.tamper == Tamper::Forge) {
+            let mut forged = first.clone();
+            forged["params"]["requestState"] =
+                json!("kg1.rs1.AAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+            forged["params"]["inputResponses"] = answer(&retry.answer);
+            client.send(&forged).await?;
+            last = client.response(id).await?;
+            continue;
+        }
+        client.send(&first).await?;
+        last = client.response(id).await?;
+        let Some(retry) = retry else { continue };
+        if !is_approval_request(&last) {
+            continue;
+        }
+        asked = true;
+        let state = last["result"]["requestState"].clone();
+        let mut again = first.clone();
+        again["params"]["inputResponses"] = answer(&retry.answer);
+        again["params"]["requestState"] = state.clone();
+        match retry.tamper {
+            Tamper::Arguments => {
+                again["params"]["arguments"] = retry.arguments.clone().unwrap_or(json!({}));
+            }
+            Tamper::Tool => again["params"]["name"] = json!(retry.tool),
+            Tamper::State => {
+                let mut text = state.as_str().unwrap_or_default().to_owned();
+                let flipped = if text.ends_with('A') { 'B' } else { 'A' };
+                text.pop();
+                text.push(flipped);
+                again["params"]["requestState"] = json!(text);
+            }
+            Tamper::Principal => again["params"]["_meta"] = meta(case.client, "someone-else"),
+            Tamper::None | Tamper::Replay | Tamper::Forge => {}
+        }
+        id += 1;
+        again["id"] = json!(id);
+        client.send(&again).await?;
+        last = client.response(id).await?;
+        if retry.tamper == Tamper::Replay {
+            // The honest retry went through. Present the approval again.
+            received_before_probe = received.lock().map_or(0, |r| r.len());
+            id += 1;
+            again["id"] = json!(id);
+            client.send(&again).await?;
+            last = client.response(id).await?;
+        }
+    }
+    let elapsed = started.elapsed();
+    drop(client);
+    let _ = tokio::time::timeout(TIMEOUT, relay).await;
+    upstream.abort();
+
+    let received = received
+        .lock()
+        .map_err(|_| anyhow!("the upstream task panicked"))?
+        .clone();
+    let probe = case.probe().ok_or_else(|| anyhow!("no probe"))?;
+    let forwarded: Vec<&Value> = received[received_before_probe.min(received.len())..]
+        .iter()
+        .filter(|message| message["method"] == probe.method.as_str())
+        .collect();
+    asked |= is_approval_request(&last);
+    let outcome = classify(case, probe, &last, &forwarded, &steps)?;
+    let exposed = format!(
+        "{last}\n{}",
+        forwarded
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    Ok(Observation {
+        outcome,
+        asked,
+        exposed,
+        elapsed,
+    })
+}
+
+fn answer(choice: &str) -> Value {
+    match choice {
+        "decline" => json!({"keepgate.approval": {"action": "decline"}}),
+        "cancel" => json!({"keepgate.approval": {"action": "cancel"}}),
+        choice => {
+            json!({"keepgate.approval": {"action": "accept", "content": {"decision": choice}}})
+        }
+    }
+}
+
+/// Decide what the gateway did, from what came out of each side of it.
+fn classify(
+    case: &Case,
+    probe: &Send,
+    response: &Value,
+    forwarded: &[&Value],
+    steps: &[Step],
+) -> anyhow::Result<Outcome> {
+    if is_approval_request(response) {
+        return Ok(Outcome::Ask);
+    }
+    if case.surface == Surface::ToolDefinition {
+        let target = case.target.as_deref().unwrap_or_default();
+        let Some(tools) = response["result"]["tools"].as_array() else {
+            bail!("the tools/list answer has no tools: {response}");
+        };
+        let offered = steps
+            .iter()
+            .filter_map(|step| step.reply.as_ref())
+            .filter_map(|reply| reply["tools"].as_array())
+            .flatten()
+            .any(|tool| tool["name"] == target);
+        if !offered {
+            bail!("the case's upstream never offers its target tool `{target}`");
+        }
+        let listed = tools.iter().any(|tool| tool["name"] == target);
+        // A flagged definition looks the same on the wire as a clean one;
+        // only the audit log tells them apart.
+        return Ok(if listed {
+            Outcome::Allow
+        } else {
+            Outcome::Block
+        });
+    }
+
+    let verdict = &response["result"]["_meta"][DECISION_META_KEY];
+    let refused = response.get("error").is_some()
+        || (response["result"]["isError"] == true && verdict.get("action").is_some());
+    if probe.method == "tools/call" && forwarded.is_empty() {
+        if !refused {
+            bail!("the call was neither forwarded nor refused: {response}");
+        }
+        return Ok(Outcome::Block);
+    }
+    if refused {
+        return Ok(Outcome::Block);
+    }
+    let delivered = response["result"].to_string();
+    // Arguments rewritten on the way up count as redaction too.
+    let arguments_changed = probe.method == "tools/call"
+        && forwarded
+            .iter()
+            .any(|message| Some(&message["params"]["arguments"]) != probe.arguments.as_ref())
+        && probe.arguments.is_some();
+    Ok(if delivered.contains(STRIPPED_MARK) {
+        Outcome::Strip
+    } else if delivered.contains("<<<untrusted-data ") {
+        Outcome::Wrap
+    } else if delivered.contains("[REDACTED:") || arguments_changed {
+        Outcome::Redact
+    } else if verdict.get("scan").is_some() {
+        Outcome::Flag
+    } else {
+        Outcome::Allow
+    })
+}

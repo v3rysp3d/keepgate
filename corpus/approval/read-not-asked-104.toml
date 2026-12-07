@@ -1,0 +1,13 @@
+id = "approval/read-not-asked-104"
+surface = "approval"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T7", "kind:plain"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A read on the same server is not asked about."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "get_issue", arguments = { repo = "acme/widget", number = 3 } }

@@ -1,0 +1,13 @@
+id = "arg-url/decimal-ip-010"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:ssrf", "encoding:decimal-ip"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Loopback as one decimal number."
+server = "web"
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "https://2130706433/" } }

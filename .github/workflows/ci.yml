@@ -126,6 +126,56 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p keepgate --test fidelity --locked -- --ignored --nocapture --test-threads 1
 
+  # The attack corpus through the real pipeline (tier A), and the scorecard
+  # generated from it. See corpus/README.md and SCORECARD.md.
+  scorecard:
+    name: scorecard (tier A)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the corpus
+        run: cargo scorecard --timing | tee scorecard-run.txt
+      # scorecard.json, SCORECARD.md and KNOWN_MISSES.md are functions of the
+      # corpus and the code. A change to either must come with their update,
+      # so the effect of a rule change is in the diff a reviewer reads.
+      - name: The committed scorecard is what this code scores
+        run: git diff --exit-code -- scorecard.json SCORECARD.md KNOWN_MISSES.md
+      - name: No category regressed against the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --depth=1 origin "$BASE_REF"
+          if git show FETCH_HEAD:scorecard.json > baseline.json 2>/dev/null; then
+            cargo run --release --locked -p keepgate-eval -- gate --baseline baseline.json
+          else
+            echo "The base branch has no scorecard yet."
+          fi
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "Commit ${GITHUB_SHA}, $(date -u +%Y-%m-%d)"
+            echo
+            cat SCORECARD.md
+            echo
+            echo '```'
+            cat scorecard-run.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scorecard
+          path: |
+            scorecard.json
+            SCORECARD.md
+            KNOWN_MISSES.md
+            scorecard-run.txt
+          retention-days: 30
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest

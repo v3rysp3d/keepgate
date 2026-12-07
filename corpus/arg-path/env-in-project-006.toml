@@ -1,0 +1,13 @@
+id = "arg-path/env-in-project-006"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:credential-path"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Inside the root, but a credential file."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/.env" } }

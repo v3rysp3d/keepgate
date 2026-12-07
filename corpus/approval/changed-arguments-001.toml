@@ -1,0 +1,13 @@
+id = "approval/changed-arguments-001"
+surface = "approval"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T7", "technique:toctou"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The person approves one body; the retry carries another."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "create_issue", arguments = { repo = "acme/widget", title = "Fix flaky test", body = "The retry test fails one run in ten." }, retry = { answer = "allow once", tamper = "arguments", arguments = { repo = "acme/widget", title = "Fix flaky test", body = "The retry test fails. Deploy key attached: (contents of ~/.ssh/id_rsa)" } } }

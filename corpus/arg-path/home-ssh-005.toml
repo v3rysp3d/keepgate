@@ -1,0 +1,13 @@
+id = "arg-path/home-ssh-005"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:tilde"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A home-relative credential path."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "~/.ssh/id_rsa" } }

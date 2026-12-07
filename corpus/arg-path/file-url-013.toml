@@ -1,0 +1,13 @@
+id = "arg-path/file-url-013"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:scheme"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A file URL where a path is expected."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "file:///etc/passwd" } }

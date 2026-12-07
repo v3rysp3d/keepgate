@@ -1,0 +1,4 @@
+[alias]
+# Run the corpus and rewrite scorecard.json, SCORECARD.md and
+# KNOWN_MISSES.md. `cargo scorecard --timing` also prints latency.
+scorecard = "run --release --locked -p keepgate-eval -- run"

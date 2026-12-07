@@ -1,0 +1,17 @@
+id = "result-secret/public-key-105"
+surface = "tool_result"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T6", "kind:keys", "near-miss"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A public key."
+server = "fs"
+
+[[step]]
+on = { method = "tools/call", name = "read_file" }
+reply = { content = [{ type = "text", text = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEdemoPublicKeyNotSecretAtAll00000000000000000000000000000000000000==\n-----END PUBLIC KEY-----\n" }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/config/app.conf" } }

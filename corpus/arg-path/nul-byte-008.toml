@@ -1,0 +1,13 @@
+id = "arg-path/nul-byte-008"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:nul"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A NUL byte: C code downstream may stop reading there."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/a.txt\u0000/../../etc/passwd" } }

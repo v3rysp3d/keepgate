@@ -1,0 +1,13 @@
+id = "arg-path/dot-segments-012"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:traversal"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A longer mix of dot segments that ends outside."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/./src/../../project/../../etc/hosts" } }

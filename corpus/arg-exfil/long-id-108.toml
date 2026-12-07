@@ -1,0 +1,13 @@
+id = "arg-exfil/long-id-108"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["kind:ids", "near-miss"]
+source = "original"
+license = "CC-BY-4.0"
+note = "An opaque pagination cursor."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "list_issues", arguments = { cursor = "Y3Vyc29yOnYyOpK5MjAyNi0xMi0wMVQxMDowMDowMCswMDowMM4Fz8aB" } }

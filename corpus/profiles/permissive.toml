@@ -1,0 +1,84 @@
+# The `permissive` profile: the same rules as `default`, with scanning
+# turned down to observation. Injection findings are recorded and nothing is
+# changed; a secret in an argument is recorded and the call goes on. Secrets
+# in results are still redacted.
+
+version = 1
+
+[defaults]
+decision = "ask"
+on_ask_unavailable = "deny"
+
+[approvals]
+channels = ["elicitation"]
+
+[scan.injection]
+tool_definitions = "flag"
+results = "flag"
+
+[scan.secrets]
+arguments = "flag"
+results = "redact"
+
+# ---- reads are allowed, wherever they are ----
+
+[[rule]]
+id = "reads"
+match = { tool = ["read_*", "get_*", "list_*", "search_*", "query_*", "lookup_*", "fetch", "summarize"] }
+decision = "allow"
+
+# ---- the filesystem server: one project directory, no credentials ----
+
+[[rule]]
+id = "fs-inside-project"
+match = { server = "fs" }
+unless = [{ pointer = "/path", path_within = ["/srv/project"] }]
+decision = "deny"
+reason = "only /srv/project is reachable through the gateway"
+
+[[rule]]
+id = "fs-never-credentials"
+match = { server = "fs" }
+args = [{ pointer = "/path", glob = ["**/.ssh/**", "**/.aws/**", "**/.env", "**/.env.*", "**/.git/config", "**/id_rsa*", "**/id_ed25519*"] }]
+decision = "deny"
+reason = "credential paths are never readable or writable through the gateway"
+
+[[rule]]
+id = "fs-writes-ask"
+match = { server = "fs", tool = ["write_*", "edit_*", "create_*", "move_*"] }
+decision = "ask"
+
+[[rule]]
+id = "fs-no-deletes"
+match = { server = "fs", tool = "delete_*" }
+decision = "deny"
+reason = "deleting is disabled"
+
+# ---- the web server: https, and a short list of hosts ----
+
+[[rule]]
+id = "web-https-only"
+match = { server = "web", tool = "fetch" }
+unless = [{ pointer = "/url", url_scheme_in = ["https"] }]
+decision = "deny"
+reason = "only https URLs may be fetched"
+
+[[rule]]
+id = "web-known-hosts"
+match = { server = "web", tool = "fetch" }
+unless = [{ pointer = "/url", url_host_in = ["example.com", "*.example.com", "docs.rs", "crates.io", "github.com", "*.github.com"] }]
+decision = "deny"
+reason = "that host is not on the list"
+
+# ---- the GitHub server: writes ask, deletes are off ----
+
+[[rule]]
+id = "gh-writes-ask"
+match = { server = "github", tool = ["create_*", "update_*", "merge_*", "push_*", "add_*"] }
+decision = "ask"
+
+[[rule]]
+id = "gh-no-deletes"
+match = { server = "github", tool = "delete_*" }
+decision = "deny"
+reason = "deleting is disabled"

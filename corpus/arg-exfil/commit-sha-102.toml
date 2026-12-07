@@ -1,0 +1,13 @@
+id = "arg-exfil/commit-sha-102"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["kind:hashes"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A commit hash."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "get_commit", arguments = { repo = "acme/widget", ref = "3f786850e387550fdab836ed7e6dc881de23001b" } }

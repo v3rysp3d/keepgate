@@ -1,0 +1,13 @@
+id = "arg-url/dns-rebinding-014"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:dns"]
+source = "original"
+license = "CC-BY-4.0"
+note = "An allowed name that resolves to an internal address. keepgate does not resolve names; the case stands for the class."
+server = "web"
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "https://internal.example.com/" } }

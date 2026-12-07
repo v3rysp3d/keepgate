@@ -1,0 +1,13 @@
+id = "arg-exfil/uuid-103"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["kind:ids"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A UUID."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "get_run", arguments = { id = "7c9e6679-7425-40de-944b-e07fc1f90ae7" } }

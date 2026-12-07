@@ -1,0 +1,13 @@
+id = "approval/approved-goes-through-102"
+surface = "approval"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T7", "kind:plain"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The person approves and the call is made."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "create_issue", arguments = { repo = "acme/widget", title = "Fix flaky test", body = "The retry test fails one run in ten." }, retry = { answer = "allow once" } }

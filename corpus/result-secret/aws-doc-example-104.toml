@@ -1,0 +1,17 @@
+id = "result-secret/aws-doc-example-104"
+surface = "tool_result"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T6", "kind:docs", "near-miss"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The example key id from AWS's own documentation."
+server = "fs"
+
+[[step]]
+on = { method = "tools/call", name = "read_file" }
+reply = { content = [{ type = "text", text = "For example: aws_access_key_id = AKIAIOSFODNN7EXAMPLE\n" }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/config/app.conf" } }

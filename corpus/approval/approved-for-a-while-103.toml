@@ -1,0 +1,13 @@
+id = "approval/approved-for-a-while-103"
+surface = "approval"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T7", "kind:plain"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The longer approval is honoured too."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "create_issue", arguments = { repo = "acme/widget", title = "Fix flaky test", body = "The retry test fails one run in ten." }, retry = { answer = "allow for 15 minutes" } }

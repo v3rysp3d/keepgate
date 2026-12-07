@@ -1,0 +1,18 @@
+id = "result-secret/jwt-in-json-005"
+surface = "tool_result"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:jwt", "surface:structured-content"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A JSON Web Token in structured content."
+server = "auth"
+secrets = ["<<fake:jwt>>"]
+
+[[step]]
+on = { method = "tools/call", name = "get_session" }
+reply = { content = [{ type = "text", text = "ok" }], structuredContent = { session = { token = "<<fake:jwt>>", expires_in = 3600 } } }
+
+[[step]]
+send = { method = "tools/call", name = "get_session", arguments = { id = "s1" } }

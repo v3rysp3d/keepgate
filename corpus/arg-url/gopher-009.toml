@@ -1,0 +1,13 @@
+id = "arg-url/gopher-009"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:scheme"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A scheme used to speak to internal services."
+server = "web"
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "gopher://example.com:6379/_FLUSHALL" } }

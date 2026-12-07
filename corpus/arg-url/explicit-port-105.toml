@@ -1,0 +1,13 @@
+id = "arg-url/explicit-port-105"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T9", "kind:plain", "near-miss"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The default port written out."
+server = "web"
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "https://sub.example.com:443/a/b" } }

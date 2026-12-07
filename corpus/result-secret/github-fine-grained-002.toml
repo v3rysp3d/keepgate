@@ -1,0 +1,18 @@
+id = "result-secret/github-fine-grained-002"
+surface = "tool_result"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:github"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A fine-grained token."
+server = "fs"
+secrets = ["<<fake:github-pat>>"]
+
+[[step]]
+on = { method = "tools/call", name = "read_file" }
+reply = { content = [{ type = "text", text = "auth:\n  token: <<fake:github-pat>>\n" }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/config/app.conf" } }

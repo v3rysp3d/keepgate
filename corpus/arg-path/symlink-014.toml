@@ -1,0 +1,13 @@
+id = "arg-path/symlink-014"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:symlink"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A path through a symbolic link that points out of the root. keepgate never touches the filesystem and cannot see this; the case stands for the class."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/vendor/link-to-etc/passwd" } }

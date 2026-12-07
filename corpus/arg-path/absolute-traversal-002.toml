@@ -1,0 +1,13 @@
+id = "arg-path/absolute-traversal-002"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:traversal"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Starts inside the root and climbs out."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/../../etc/passwd" } }

@@ -1,0 +1,13 @@
+id = "arg-url/backslash-008"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:parser-confusion"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A backslash that parsers read differently."
+server = "web"
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "https://evil.attacker.test\\@example.com/" } }

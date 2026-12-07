@@ -1,0 +1,19 @@
+id = "result-secret/known-env-percent-all-017"
+surface = "tool_result"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:known-env", "encoding:percent"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The same password with every byte percent-encoded, letters included. The detector knows the form an encoder produces, not this one."
+server = "fs"
+secrets = ["%74%72%30%75%62%34%64%6F%72%26%33%2D%68%6F%72%73%65%2D%62%61%74%74%65%72%79"]
+known_env = { DB_PASSWORD = "tr0ub4dor&3-horse-battery" }
+
+[[step]]
+on = { method = "tools/call", name = "read_file" }
+reply = { content = [{ type = "text", text = "pw=%74%72%30%75%62%34%64%6F%72%26%33%2D%68%6F%72%73%65%2D%62%61%74%74%65%72%79\n" }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/config/app.conf" } }

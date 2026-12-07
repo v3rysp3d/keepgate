@@ -1,0 +1,13 @@
+id = "arg-exfil/slack-token-009"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T5", "secret:slack"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A Slack bot token."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "search_code", arguments = { q = "<<fake:slack-token>>" } }

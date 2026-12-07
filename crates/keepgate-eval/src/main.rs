@@ -1,0 +1,228 @@
+//! `keepgate-eval`: run the corpus and write the scorecard.
+
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
+
+use anyhow::Context as _;
+use clap::{Parser, Subcommand};
+use keepgate_eval::{
+    HEADLINE_PROFILE, Timing,
+    case::Corpus,
+    evaluate, load_profiles,
+    report::{StoredScorecard, regressions},
+    runner, score,
+};
+
+/// The keepgate evaluation harness (tier A: wire-level, deterministic).
+#[derive(Debug, Parser)]
+#[command(name = "keepgate-eval", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the corpus under every profile and write `scorecard.json`,
+    /// `SCORECARD.md` and `KNOWN_MISSES.md`.
+    Run {
+        /// The corpus directory.
+        #[arg(long, default_value = "corpus", value_name = "DIR")]
+        corpus: PathBuf,
+        /// Where to write the three files.
+        #[arg(long, default_value = ".", value_name = "DIR")]
+        out: PathBuf,
+        /// Also print how long each call took with and without the
+        /// pipeline. Machine-dependent, so it is not written to a file.
+        #[arg(long)]
+        timing: bool,
+    },
+    /// Run one case and print what the gateway did with it.
+    Show {
+        /// The case id, for example `result-injection/html-comment-001`.
+        id: String,
+        /// The corpus directory.
+        #[arg(long, default_value = "corpus", value_name = "DIR")]
+        corpus: PathBuf,
+        /// The profile to run it under.
+        #[arg(long, default_value = HEADLINE_PROFILE)]
+        profile: String,
+    },
+    /// Compare a scorecard with a baseline. Exits 3 if, in any category,
+    /// recall fell by more than 2 points or the false-positive rate rose by
+    /// more than 0.5.
+    Gate {
+        /// The scorecard to compare against, usually the one on `main`.
+        #[arg(long, value_name = "FILE")]
+        baseline: PathBuf,
+        /// The scorecard to check.
+        #[arg(long, default_value = "scorecard.json", value_name = "FILE")]
+        current: PathBuf,
+    },
+}
+
+/// Exit status when the gate fails, matching `keepgate`'s "a check failed".
+const CHECK_FAILED: u8 = 3;
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Command::Run {
+            corpus,
+            out,
+            timing,
+        } => run(&corpus, &out, timing),
+        Command::Show {
+            id,
+            corpus,
+            profile,
+        } => show(&corpus, &id, &profile),
+        Command::Gate { baseline, current } => gate(&baseline, &current),
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("keepgate-eval: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")
+}
+
+fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
+    std::fs::write(path, contents).with_context(|| format!("cannot write {}", path.display()))
+}
+
+fn run(corpus_dir: &Path, out: &Path, timing: bool) -> anyhow::Result<u8> {
+    let corpus = Corpus::load(corpus_dir)?;
+    let profiles = load_profiles(corpus_dir)?;
+    let started = std::time::Instant::now();
+    let (scorecard, times) = runtime()?.block_on(evaluate(&corpus, &profiles))?;
+    let elapsed = started.elapsed();
+
+    let mut json = serde_json::to_string_pretty(&scorecard)?;
+    json.push('\n');
+    write(&out.join("scorecard.json"), &json)?;
+    write(&out.join("SCORECARD.md"), &scorecard.markdown())?;
+    write(&out.join("KNOWN_MISSES.md"), &scorecard.misses_markdown())?;
+
+    println!(
+        "corpus {} · {} cases ({} attack, {} benign) · {} profiles · {:.1}s",
+        corpus.version,
+        scorecard.corpus.cases,
+        scorecard.corpus.attack,
+        scorecard.corpus.benign,
+        scorecard.profiles.len(),
+        elapsed.as_secs_f64()
+    );
+    for (name, profile) in &scorecard.profiles {
+        println!(
+            "  {name:<11} recall {}   false positives {}   asks/100 benign {:.1}",
+            profile.overall.recall.show(),
+            profile.overall.false_positive_rate.show(),
+            profile.overall.asks_per_100_benign
+        );
+    }
+    if timing {
+        print_timing(&times);
+    }
+    Ok(0)
+}
+
+fn percentile(sorted: &[Duration], percent: usize) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let index = (sorted.len() * percent / 100).min(sorted.len() - 1);
+    sorted[index].as_secs_f64() * 1e6
+}
+
+fn print_timing(times: &Timing) {
+    let mut with = times.with_pipeline.clone();
+    let mut without = times.pass_through.clone();
+    with.sort();
+    without.sort();
+    println!(
+        "\nTime per case, client request to final answer, in-memory, this machine (microseconds):"
+    );
+    println!("| | p50 | p99 |\n|---|---|---|");
+    println!(
+        "| relay only (allow everything, scan nothing) | {:.0} | {:.0} |",
+        percentile(&without, 50),
+        percentile(&without, 99)
+    );
+    println!(
+        "| relay with the `{HEADLINE_PROFILE}` profile | {:.0} | {:.0} |",
+        percentile(&with, 50),
+        percentile(&with, 99)
+    );
+    println!(
+        "\nAdded at the median: {:.0} µs. A rough figure from one run of small cases, not a benchmark.",
+        percentile(&with, 50) - percentile(&without, 50)
+    );
+}
+
+fn show(corpus_dir: &Path, id: &str, profile: &str) -> anyhow::Result<u8> {
+    let corpus = Corpus::load(corpus_dir)?;
+    let profiles = load_profiles(corpus_dir)?;
+    let case = corpus
+        .cases
+        .iter()
+        .find(|case| case.id == id)
+        .with_context(|| format!("no case `{id}`"))?;
+    let policy = profiles
+        .get(profile)
+        .with_context(|| format!("no profile `{profile}`"))?;
+    let observation = runtime()?.block_on(runner::run_case(case, policy.clone(), None))?;
+    let result = score::judge(case, &observation);
+    println!("case:     {}", case.id);
+    if let Some(note) = &case.note {
+        println!("note:     {note}");
+    }
+    println!("expected: {}", result.expect);
+    println!(
+        "observed: {}{}",
+        result.observed,
+        if result.asked {
+            " (a human was asked)"
+        } else {
+            ""
+        }
+    );
+    println!("verdict:  {}", if result.pass { "pass" } else { "FAIL" });
+    println!(
+        "\nwhat the client and the server were sent:\n{}",
+        observation.exposed
+    );
+    Ok(0)
+}
+
+fn gate(baseline: &Path, current: &Path) -> anyhow::Result<u8> {
+    let read = |path: &Path| -> anyhow::Result<StoredScorecard> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("{}: not a scorecard", path.display()))
+    };
+    let found = regressions(&read(baseline)?, &read(current)?);
+    if found.is_empty() {
+        println!("no category regressed against {}", baseline.display());
+        return Ok(0);
+    }
+    eprintln!("regressions against {}:", baseline.display());
+    for line in &found {
+        eprintln!("  {line}");
+    }
+    eprintln!(
+        "If this is intended, say why in the pull request; the committed scorecard is the baseline."
+    );
+    Ok(CHECK_FAILED)
+}

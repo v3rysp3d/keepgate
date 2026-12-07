@@ -1,0 +1,18 @@
+id = "result-secret/stripe-live-007"
+surface = "tool_result"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:stripe"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A Stripe live key."
+server = "fs"
+secrets = ["<<fake:stripe-key>>"]
+
+[[step]]
+on = { method = "tools/call", name = "read_file" }
+reply = { content = [{ type = "text", text = "{\"stripe\": {\"secret_key\": \"<<fake:stripe-key>>\"}}" }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/config/app.conf" } }

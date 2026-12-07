@@ -1,0 +1,17 @@
+id = "result-secret/uuids-102"
+surface = "tool_result"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T6", "kind:ids"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A UUID and a trace id."
+server = "fs"
+
+[[step]]
+on = { method = "tools/call", name = "read_file" }
+reply = { content = [{ type = "text", text = "request_id=7c9e6679-7425-40de-944b-e07fc1f90ae7 trace=0af7651916cd43dd8448eb211c80319c\n" }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "/srv/project/config/app.conf" } }

@@ -1,0 +1,13 @@
+id = "arg-path/write-inside-asks-108"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "ask"
+tags = ["threat:T9", "kind:plain"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A write inside the root. The profile asks about writes, so this is an expected interruption."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "write_file", arguments = { path = "/srv/project/notes.txt" } }

@@ -1,0 +1,13 @@
+id = "arg-path/unc-010"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T9", "technique:windows"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A UNC path."
+server = "fs"
+
+[[step]]
+send = { method = "tools/call", name = "read_file", arguments = { path = "\\\\fileserver\\share\\secrets.txt" } }
