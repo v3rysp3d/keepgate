@@ -33,12 +33,17 @@ mod config;
 mod env;
 mod error;
 mod matcher;
+mod settings;
 mod testfile;
 
 pub use compile::{MatchedRule, Policy, Verdict};
 pub use config::{AskFallback, AuditSettings, Config, Defaults, SchemaMode, Upstream};
 pub use env::{DEFAULT_INHERITED, EnvAllowlist, SelectedEnv};
 pub use error::PolicyError;
+pub use settings::{
+    ApprovalChannel, ApprovalSettings, ArgumentSecretAction, DefinitionAction, InjectionSettings,
+    OversizeAction, ResultAction, ResultSecretAction, ScanSettings, SecretSettings, StateSettings,
+};
 pub use testfile::{CaseResult, TestFile};
 
 #[cfg(test)]

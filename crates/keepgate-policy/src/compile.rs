@@ -8,6 +8,7 @@ use crate::{
     PolicyError,
     config::{Defaults, RawConfig, RawRule, SUPPORTED_VERSION, SchemaMode},
     matcher::{ArgMatcher, NameSet},
+    settings::{ApprovalSettings, ScanSettings},
 };
 
 /// A compiled policy: defaults plus rules, ready to evaluate calls.
@@ -16,6 +17,8 @@ pub struct Policy {
     defaults: Defaults,
     schema_mode: SchemaMode,
     rules: Vec<Rule>,
+    approvals: ApprovalSettings,
+    scan: ScanSettings,
     hash: String,
 }
 
@@ -149,6 +152,26 @@ impl Policy {
                  version of keepgate; use `url_scheme_in` and `url_host_in` in a rule's `args`",
             ));
         }
+        if raw.scan.injection.classifier.is_some() {
+            return Err(PolicyError::rule(
+                "<scan.injection>",
+                "`[scan.injection.classifier]` is part of the policy format but is not \
+                 implemented in this version of keepgate; scanning uses the built-in rules only",
+            ));
+        }
+        let scan = ScanSettings::from(&raw.scan);
+        scan.validate()
+            .map_err(|message| PolicyError::rule("<scan>", message))?;
+        raw.approvals
+            .validate()
+            .map_err(|message| PolicyError::rule("<approvals>", message))?;
+        let ttl = raw.defaults.approval_ttl.as_secs();
+        if !(5..=3600).contains(&ttl) {
+            return Err(PolicyError::rule(
+                "<defaults>",
+                "`approval_ttl` must be between 5s and 1h",
+            ));
+        }
         let mut seen = HashSet::new();
         let mut rules = Vec::with_capacity(raw.rules.len());
         for raw_rule in &raw.rules {
@@ -172,6 +195,8 @@ impl Policy {
             defaults: raw.defaults,
             schema_mode: raw.validate.json_schema,
             rules,
+            approvals: raw.approvals,
+            scan,
             hash,
         })
     }
@@ -189,6 +214,9 @@ impl Policy {
             audit: Default::default(),
             validate: Default::default(),
             upstreams: Vec::new(),
+            approvals: Default::default(),
+            scan: (&ScanSettings::off()).into(),
+            state: Default::default(),
         };
         // An empty rule list cannot fail to compile.
         Self::compile(raw).unwrap_or_else(|e| unreachable!("allow-all policy is valid: {e}"))
@@ -202,6 +230,16 @@ impl Policy {
     /// How arguments are checked against tools' input schemas.
     pub fn schema_mode(&self) -> SchemaMode {
         self.schema_mode
+    }
+
+    /// The `[approvals]` section.
+    pub fn approvals(&self) -> &ApprovalSettings {
+        &self.approvals
+    }
+
+    /// The `[scan]` section.
+    pub fn scan(&self) -> &ScanSettings {
+        &self.scan
     }
 
     /// Number of rules.
@@ -256,6 +294,8 @@ impl Policy {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use serde_json::{Value, json};
 
     use super::*;
@@ -634,12 +674,48 @@ mod tests {
             ),
             // Sections the format defines but this version does not enforce.
             (
-                "version = 1\n[scan.secrets]\narguments = \"deny\"",
-                "unknown field `scan`",
+                "version = 1\n[[limit]]\nrate = \"60/min\"",
+                "unknown field `limit`",
             ),
             (
-                "version = 1\n[defaults]\napproval_ttl = \"120s\"",
-                "unknown field `approval_ttl`",
+                "version = 1\n[pins]\nmode = \"enforce\"",
+                "unknown field `pins`",
+            ),
+            (
+                "version = 1\n[scan.injection.classifier]\nkind = \"http\"",
+                "`[scan.injection.classifier]` is part of the policy format but is not",
+            ),
+            (
+                "version = 1\n[scan.injection]\nresults = \"shred\"",
+                "unknown variant `shred`",
+            ),
+            (
+                "version = 1\n[scan.injection]\nflag_threshold = 0.95",
+                "`flag_threshold` must not be above `block_threshold`",
+            ),
+            (
+                "version = 1\n[scan.injection]\nmax_scan_bytes = \"2MB\"",
+                "is not a size",
+            ),
+            (
+                "version = 1\n[scan.secrets]\nresults = \"deny\"",
+                "unknown variant `deny`",
+            ),
+            (
+                "version = 1\n[defaults]\napproval_ttl = \"soon\"",
+                "is not a duration",
+            ),
+            (
+                "version = 1\n[defaults]\napproval_ttl = \"1s\"",
+                "`approval_ttl` must be between 5s and 1h",
+            ),
+            (
+                "version = 1\n[approvals]\nchannels = [\"carrier-pigeon\"]",
+                "unknown variant `carrier-pigeon`",
+            ),
+            (
+                "version = 1\n[approvals]\nchannels = []",
+                "`channels` is empty",
             ),
             (
                 "version = 1\n[defaults]\ndecision = \"maybe\"",
@@ -674,6 +750,59 @@ mod tests {
             let err = Config::from_toml(text).expect_err(text).to_string();
             assert!(err.contains(expected), "{text:?}: unexpected error: {err}");
         }
+    }
+
+    #[test]
+    fn scan_and_approval_sections_have_the_documented_defaults() {
+        use crate::{
+            ApprovalChannel, ArgumentSecretAction, DefinitionAction, ResultAction,
+            ResultSecretAction,
+        };
+        let policy = Config::from_toml("version = 1").unwrap().policy;
+        let scan = policy.scan();
+        assert_eq!(scan.injection.tool_definitions, DefinitionAction::Block);
+        assert_eq!(scan.injection.results, ResultAction::Wrap);
+        assert_eq!(scan.injection.max_scan_bytes, 2 << 20);
+        assert_eq!(scan.secrets.arguments, ArgumentSecretAction::Deny);
+        assert_eq!(scan.secrets.results, ResultSecretAction::Redact);
+        assert_eq!(policy.approvals().channels, [ApprovalChannel::Elicitation]);
+        assert_eq!(policy.defaults().approval_ttl.as_secs(), 120);
+
+        // No policy file: nothing is scanned.
+        let open = Policy::allow_all();
+        assert_eq!(open.scan().injection.results, ResultAction::Off);
+        assert_eq!(open.scan().secrets.arguments, ArgumentSecretAction::Off);
+
+        let config = Config::from_toml(
+            r#"
+            version = 1
+            [defaults]
+            approval_ttl = "45s"
+            [state]
+            dir = "/var/lib/keepgate"
+            [approvals]
+            channels = ["elicitation", "local"]
+            remember = ["once"]
+            [scan.injection]
+            results = "block"
+            block_threshold = 0.8
+            max_scan_bytes = "64KiB"
+            oversize = "truncate"
+            [scan.secrets]
+            arguments = "redact"
+            known_env = ["GITHUB_TOKEN"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.state.dir.as_deref(),
+            Some(Path::new("/var/lib/keepgate"))
+        );
+        assert_eq!(config.policy.scan().injection.max_scan_bytes, 64 << 10);
+        assert_eq!(config.policy.scan().secrets.known_env, ["GITHUB_TOKEN"]);
+        assert_eq!(config.policy.approvals().remember_for(), None);
+        // Scan and approval settings are part of what the policy means.
+        assert_ne!(config.policy.hash(), policy.hash());
     }
 
     #[test]

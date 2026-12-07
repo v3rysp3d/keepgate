@@ -180,6 +180,9 @@ fn compile(default: Decision, rules: Vec<RawRule>) -> Policy {
         audit: Default::default(),
         validate: Default::default(),
         upstreams: Vec::new(),
+        approvals: Default::default(),
+        scan: Default::default(),
+        state: Default::default(),
     })
     .expect("generated policies are valid")
 }

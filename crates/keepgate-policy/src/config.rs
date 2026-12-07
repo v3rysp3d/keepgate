@@ -4,13 +4,19 @@
 //! `deny_unknown_fields` everywhere. Compilation into matchers happens in
 //! [`crate::compile`].
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use keepgate_core::Decision;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{EnvAllowlist, Policy, PolicyError};
+use crate::{
+    EnvAllowlist, Policy, PolicyError,
+    settings::{ApprovalSettings, RawScan, StateSettings, duration_text},
+};
 
 /// The policy file version this build reads.
 pub(crate) const SUPPORTED_VERSION: u32 = 1;
@@ -25,6 +31,8 @@ pub struct Config {
     /// The `[[upstream]]` blocks: settings for the servers behind the
     /// gateway.
     pub upstreams: Vec<Upstream>,
+    /// The `[state]` section.
+    pub state: StateSettings,
 }
 
 /// One `[[upstream]]` block: the settings of a server behind the gateway.
@@ -51,6 +59,7 @@ impl Config {
     pub fn from_toml(text: &str) -> Result<Self, PolicyError> {
         let raw: RawConfig = toml::from_str(text)?;
         let audit = raw.audit.clone();
+        let state = raw.state.clone();
         audit.checkpoint_schedule().map_err(|message| {
             PolicyError::rule("<audit>", format!("`checkpoint_every`: {message}"))
         })?;
@@ -71,6 +80,7 @@ impl Config {
             policy: Policy::compile(raw)?,
             audit,
             upstreams,
+            state,
         })
     }
 
@@ -137,6 +147,14 @@ pub struct Defaults {
     /// What to do with an `ask` decision when no human can be reached.
     #[serde(default)]
     pub on_ask_unavailable: AskFallback,
+    /// How long a human has to answer an approval request, and how long an
+    /// approval stays valid before the call it was given for must arrive.
+    #[serde(default = "default_approval_ttl", with = "duration_text")]
+    pub approval_ttl: Duration,
+}
+
+fn default_approval_ttl() -> Duration {
+    Duration::from_secs(120)
 }
 
 fn default_decision() -> Decision {
@@ -148,6 +166,7 @@ impl Default for Defaults {
         Defaults {
             decision: default_decision(),
             on_ask_unavailable: AskFallback::default(),
+            approval_ttl: default_approval_ttl(),
         }
     }
 }
@@ -213,6 +232,12 @@ pub(crate) struct RawConfig {
     pub(crate) validate: RawValidate,
     #[serde(default, rename = "upstream", skip_serializing_if = "Vec::is_empty")]
     pub(crate) upstreams: Vec<RawUpstream>,
+    #[serde(default)]
+    pub(crate) approvals: ApprovalSettings,
+    #[serde(default)]
+    pub(crate) scan: RawScan,
+    #[serde(default, skip_serializing)]
+    pub(crate) state: StateSettings,
 }
 
 /// An `[[upstream]]` block as written.
