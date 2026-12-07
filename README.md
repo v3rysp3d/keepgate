@@ -267,7 +267,7 @@ A tool whose name, description or schema scores over the threshold is removed fr
 
 `keepgate scan FILE` runs the detectors over a file and prints each rule that matched, for finding out why something was or was not flagged.
 
-**Limits.** The rules are in English and match known phrasings; see the first section and the scorecard. `flag` on oversize text means the part over the limit is passed on unscanned. Secrets are looked for in the text as sent, not after normalising, so a secret with an invisible character inserted into it is not found. Text split across several results is scanned one result at a time. The classifier stage in the specification (a model consulted when the rules are unsure) is an interface in `keepgate-detect` and nothing more.
+**Limits.** The rules are in English and match known phrasings; see the first section and the scorecard. Binary content is not scanned: images, audio, and resources returned as a base64 `blob`, even when the blob is text. `flag` on oversize text means the part over the limit is passed on unscanned. Secrets are looked for in the text as sent, not after normalising, so a secret with an invisible character inserted into it is not found. Text split across several results is scanned one result at a time. The classifier stage in the specification (a model consulted when the rules are unsure) is an interface in `keepgate-detect` and nothing more.
 
 ## Audit log
 

@@ -100,6 +100,9 @@ pub(crate) struct PendingAsk {
     /// The arguments to send instead of the client's, when secrets in them
     /// were replaced.
     redacted: Option<JsonObject>,
+    /// The `inputResponses` and `requestState` to send instead of the
+    /// client's, when the call arrived inside keepgate's own envelope.
+    mrtr: Option<MrtrRewrite>,
 }
 
 /// How the human is reached for a held call.
@@ -510,14 +513,11 @@ impl Mediator {
             approved = true;
         }
         if decision == Decision::Ask && !approved {
-            let message = approval::describe(
-                &server,
-                &display_tool,
-                &rules,
-                &arguments,
-                &notes,
-                &args_digest,
-            );
+            // The prompt never shows a secret the scanner found, whatever
+            // the policy does with the call itself.
+            let shown = self.scanner.redacted_for_display(&arguments);
+            let message =
+                approval::describe(&server, &display_tool, &rules, &shown, &notes, &args_digest);
             let remember_for = self.policy.approvals().remember_for();
             let pending = |channel: &'static str| PendingAsk {
                 channel,
@@ -529,6 +529,7 @@ impl Mediator {
                 asked_at: Instant::now(),
                 modern: call.modern,
                 redacted: redacted.clone(),
+                mrtr: mrtr.clone(),
             };
             for channel in self.policy.approvals().channels.clone() {
                 match channel {
@@ -705,7 +706,7 @@ impl Mediator {
                 rules: ask.rules,
             },
             arguments: ask.redacted,
-            mrtr: None,
+            mrtr: ask.mrtr,
         })
     }
 

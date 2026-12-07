@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use crate::{
     approval::{self, Answer},
     local::LocalAnswer,
-    mediator::{CallDecision, CallInput, CallTicket, HoldChannel, Mediator, PendingAsk},
+    mediator::{
+        CallDecision, CallInput, CallTicket, HoldChannel, Mediator, MrtrRewrite, PendingAsk,
+    },
 };
 
 /// How many messages may wait to be written in one direction before the
@@ -106,6 +108,9 @@ fn is_approval_id(id: &RequestId) -> bool {
         .and_then(|id| id.as_str().map(|id| id.starts_with(APPROVAL_ID_PREFIX)))
         .unwrap_or(false)
 }
+
+/// Most calls held for an answer at once.
+const MAX_HELD: usize = 32;
 
 /// How often held calls are looked at: local answers are polled for and
 /// deadlines checked.
@@ -236,6 +241,7 @@ struct State<DE, UE> {
 struct Forwarding {
     ticket: CallTicket,
     arguments: Option<rmcp::model::JsonObject>,
+    mrtr: Option<MrtrRewrite>,
 }
 
 impl<DE, UE> State<DE, UE>
@@ -438,6 +444,20 @@ where
     ) where
         D: Transport<RoleServer, Error = DE>,
     {
+        if self.held.len() >= MAX_HELD {
+            // Each held call costs memory and a person's attention. Past
+            // this many, a new one is treated as one nobody can be asked
+            // about.
+            if let (HoldChannel::Local { id: approval_id }, Some(local)) =
+                (&channel, self.mediator.local())
+            {
+                local.withdraw(approval_id);
+            }
+            let modern = ask.modern;
+            let decision = self.mediator.resolve_hold(ask, Answer::Unavailable);
+            self.finish_decision(downstream, id, decision, modern);
+            return;
+        }
         let channel = match channel {
             HoldChannel::Elicit { params } => {
                 self.next_elicitation += 1;
@@ -503,10 +523,18 @@ where
             // Approved: the call goes upstream after all.
             if let JsonRpcMessage::Request(request) = &mut message
                 && let ClientRequest::CallToolRequest(call) = &mut request.request
-                && let Some(Forwarding { ticket, arguments }) = self.approved.take()
+                && let Some(Forwarding {
+                    ticket,
+                    arguments,
+                    mrtr,
+                }) = self.approved.take()
             {
                 if let Some(arguments) = arguments {
                     call.params.arguments = Some(arguments);
+                }
+                if let Some((responses, state)) = mrtr {
+                    call.params.input_responses = responses;
+                    call.params.request_state = state;
                 }
                 self.pending
                     .insert(call_id.clone(), Pending::CallTool(ticket));
@@ -560,9 +588,15 @@ where
         let modern = ask.modern;
         match self.mediator.resolve_hold(ask, answer) {
             CallDecision::Forward {
-                ticket, arguments, ..
+                ticket,
+                arguments,
+                mrtr,
             } => {
-                self.approved = Some(Forwarding { ticket, arguments });
+                self.approved = Some(Forwarding {
+                    ticket,
+                    arguments,
+                    mrtr,
+                });
                 Some(message)
             }
             decision => {

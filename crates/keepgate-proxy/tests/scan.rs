@@ -356,3 +356,55 @@ async fn with_no_policy_file_nothing_is_scanned() {
     let answer = round_trip(&mut client, &mut server, result.clone()).await;
     assert_eq!(answer["result"], result);
 }
+
+#[tokio::test]
+async fn asking_about_a_secret_does_not_show_the_secret() {
+    let policy = format!("{ALLOW}[scan.secrets]\narguments = \"ask\"\n");
+    let (mut client, mut server) = peers(&policy);
+    let token = token();
+    client
+        .send(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}}
+                },
+                "name": "create_issue", "arguments": {"body": format!("token {token}")}
+            }}),
+        )
+        .await;
+    let asked = client.recv().await.unwrap();
+    assert_eq!(asked["result"]["resultType"], "input_required", "{asked}");
+    let message = asked["result"]["inputRequests"]["keepgate.approval"]["params"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(message.contains("rule: scan.secrets"), "{message}");
+    assert!(
+        message
+            .contains("note: the arguments hold what looks like a secret: github-token at /body")
+    );
+    assert!(
+        message.contains("body: token [REDACTED:github-token:1]"),
+        "{message}"
+    );
+    assert!(!asked.to_string().contains(&token));
+    server.expect_silence().await;
+
+    // Approved, the call goes on with what the client sent.
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}}
+            },
+            "name": "create_issue", "arguments": {"body": format!("token {token}")},
+            "inputResponses": {"keepgate.approval": {"action": "accept", "content": {"decision": "allow once"}}},
+            "requestState": asked["result"]["requestState"],
+        }}))
+        .await;
+    let forwarded = server.recv().await.unwrap();
+    assert_eq!(
+        forwarded["params"]["arguments"]["body"],
+        format!("token {token}")
+    );
+}

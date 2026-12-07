@@ -202,6 +202,21 @@ impl Scanner {
         (verdict, findings)
     }
 
+    /// A copy of `arguments` with every secret replaced, for showing to a
+    /// person. Independent of what the policy does with the call.
+    pub(crate) fn redacted_for_display(&self, arguments: &Value) -> Value {
+        let mut copy = arguments.clone();
+        let mut leaves = Vec::new();
+        value_leaves(&mut copy, String::new(), &mut leaves);
+        let mut redactor = Redactor::new();
+        for (_, text) in leaves {
+            if let Some(redacted) = redactor.redact(&self.secrets, text, true) {
+                *text = redacted;
+            }
+        }
+        copy
+    }
+
     /// Scan and, as configured, rewrite a set of texts from one message.
     /// `source` says where they came from, for the wrap notice.
     fn scan_leaves(&mut self, mut leaves: Vec<Leaf<'_>>, source: &str) -> Report {
