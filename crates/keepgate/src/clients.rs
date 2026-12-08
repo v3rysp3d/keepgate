@@ -2196,7 +2196,8 @@ mod tests {
         let paths = |client| -> Vec<String> {
             locations(client, &places())
                 .into_iter()
-                .map(|location| location.path.display().to_string())
+                // Windows joins with `\`; the places are what is under test.
+                .map(|location| location.path.display().to_string().replace('\\', "/"))
                 .collect()
         };
         let claude_code = paths(Client::ClaudeCode);
