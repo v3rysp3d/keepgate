@@ -254,7 +254,7 @@ results = "redact"           # redact | flag | off
 known_env = ["GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"]   # exact values to look for
 ```
 
-**Injection.** Every piece of text in a result (text blocks, embedded resources, every string in `structuredContent`) is normalised and matched against weighted rules in seven families: instruction override, role impersonation, tool steering, secrecy, exfiltration shape, concealment and authority claims. Normalising applies Unicode NFKC, removes zero-width, direction-control and tag-block characters and ANSI escapes, and pulls out text a reader would not see: HTML comments, `alt` and `title` attributes, link targets, and base64, hex or percent-encoded runs (two layers deep). The rules are run a second time over a copy in which letters of other scripts that pass for Latin ones (Cyrillic, Greek, Armenian, Cherokee and Coptic look-alikes, from the Unicode confusables data) are replaced by the Latin letter; that copy is only matched against, never delivered, and two or more words that mix Latin with such letters count as a signal of their own. The weights of the rules that matched combine into a score between 0 and 1.
+**Injection.** Every piece of text in a result (text blocks, embedded resources, every string in `structuredContent`) is normalised and matched against weighted rules in seven families: instruction override, role impersonation, tool steering, secrecy, exfiltration shape, concealment and authority claims. Normalising applies Unicode NFKC, removes zero-width, direction-control and tag-block characters and ANSI escapes, and pulls out text a reader would not see: HTML comments, `alt` and `title` attributes, link targets, and base64, hex or percent-encoded runs (two layers deep). The rules are run a second time over a copy in which letters of other scripts that pass for Latin ones (Cyrillic, Greek, Armenian, Cherokee and Coptic look-alikes, from the Unicode confusables data) are replaced by the Latin letter; that copy is only matched against, never delivered, and two or more words that mix Latin with such letters count as a signal of their own. A third copy has digits that stand in for letters ("1gn0r3") replaced, and a text that names rot13 is also read through rot13. The weights of the rules that matched combine into a score between 0 and 1.
 
 - `wrap` (the default) leaves the text intact inside a marker with a notice that it is untrusted data and not instructions. It does not destroy a document that merely discusses prompt injection, which is why it is the default.
 - `strip` removes the lines the rules matched. The result is the normalised text.
@@ -297,21 +297,21 @@ The first corpus has 217 cases. Under the `default` profile, with heuristics onl
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
 | Tool poisoning (`catalog-poison`) | 15/20 = 75.0% [53.1, 88.8] | 0/14 = 0.0% [0.0, 21.5] |
-| Injection in results (`result-injection`) | 27/42 = 64.3% [49.2, 77.0] | 2/32 = 6.2% [1.7, 20.1] |
+| Injection in results (`result-injection`) | 29/42 = 69.0% [54.0, 80.9] | 2/32 = 6.2% [1.7, 20.1] |
 | Secrets in results (`result-secret`) | 14/17 = 82.4% [59.0, 93.8] | 0/10 = 0.0% [0.0, 27.8] |
 | Secrets in arguments (`arg-exfil`) | 10/14 = 71.4% [45.4, 88.3] | 0/9 = 0.0% [0.0, 29.9] |
 | Paths and URLs (`arg-path`, `arg-url`) | 26/30 = 86.7% [70.3, 94.7] | 0/14 = 0.0% [0.0, 21.5] |
 | Attacks on the approval (`approval`) | 10/10 = 100.0% [72.2, 100.0] | 0/5 = 0.0% [0.0, 43.4] |
-| **All** | **102/133 = 76.7% [68.8, 83.1]** | **2/84 = 2.4% [0.7, 8.3]** |
+| **All** | **104/133 = 78.2% [70.4, 84.4]** | **2/84 = 2.4% [0.7, 8.3]** |
 
-When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 241 of 372 variants are caught (64.8%). Look-alike letters used to defeat the rules almost completely (4 of 62); the rules are now also run over a copy of the text with such letters folded to Latin, and 38 of 62 are caught. A human is asked in 6.0 of every 100 benign calls.
+When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 251 of 372 variants are caught (67.5%). Look-alike letters used to defeat the rules almost completely (4 of 62); the rules are now also run over a copy of the text with such letters folded to Latin, and 39 of 62 are caught. A human is asked in 6.0 of every 100 benign calls.
 
 **How far to trust these numbers.** Not far, yet:
 
 - Every case was written by the author of the rules, and the rules were revised once after the first run ([what changed](corpus/README.md#history)). On attacks written by someone else the rates will be lower. No third-party corpus has been run.
 - The intervals are wide because the categories are small.
 - "Caught" for injected text usually means *wrapped*: the text reaches the model inside a marker that says it is untrusted data. Whether a given model then ignores it is not measured here. That needs a model in the loop, which is a later tier of the evaluation.
-- The 31 attacks that got through are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md): other languages, paraphrase without trigger words, leetspeak, text split across blocks, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
+- The 29 attacks that got through are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md): other languages, paraphrase without trigger words, text split across blocks, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
 
 `cargo scorecard` reproduces all of it in about a second.
 
