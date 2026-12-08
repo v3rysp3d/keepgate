@@ -183,6 +183,8 @@ fn compile(default: Decision, rules: Vec<RawRule>) -> Policy {
         approvals: Default::default(),
         scan: Default::default(),
         state: Default::default(),
+        limits: Vec::new(),
+        pins: Default::default(),
     })
     .expect("generated policies are valid")
 }

@@ -331,7 +331,11 @@ fn run_refuses_to_start_the_server_when_the_policy_is_invalid() {
     let dir = tempfile::tempdir().unwrap();
     let policy = dir.path().join("keepgate.toml");
     let marker = dir.path().join("server-was-started");
-    std::fs::write(&policy, "version = 1\n[[limit]]\nrate = \"60/min\"\n").unwrap();
+    std::fs::write(
+        &policy,
+        "version = 1\n[[flow]]\nid = \"private-then-public\"\n",
+    )
+    .unwrap();
 
     // If keepgate did start the "server", it would create the marker file.
     let output = Command::new(KEEPGATE)
@@ -348,7 +352,7 @@ fn run_refuses_to_start_the_server_when_the_policy_is_invalid() {
         stderr(&output)
     );
     assert!(
-        stderr(&output).contains("unknown field `limit`"),
+        stderr(&output).contains("unknown field `flow`"),
         "{}",
         stderr(&output)
     );
