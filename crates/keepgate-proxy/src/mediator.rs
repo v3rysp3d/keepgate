@@ -10,7 +10,8 @@ use keepgate_audit::{Action, AuditLog, Event, Outcome};
 use keepgate_core::{Decision, ToolCall, digest_json};
 use keepgate_detect::schema::ArgSchema;
 use keepgate_policy::{
-    ApprovalChannel, AskFallback, FirstSeen, PinChange, PinMode, Policy, SchemaMode, Verdict,
+    ApprovalChannel, AskFallback, FirstSeen, OversizeResult, PinChange, PinMode, Policy,
+    SchemaMode, Verdict,
 };
 use rmcp::model::{
     CallToolResult, ContentBlock, ElicitRequestParams, GetPromptResult, InputRequest,
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::{
     approval::{self, APPROVAL_KEY, Answer, Approvals, Binding, Phase},
+    limits::{self, Buckets},
     local::LocalApprovals,
     pins::{self, PinStore, SightingState},
     scan::{ArgumentVerdict, Report, Scanner},
@@ -29,6 +31,9 @@ use crate::{
 /// The `_meta` key under which a result carries keepgate's machine-readable
 /// verdict: on a blocked call, and on a result the scanners acted on.
 pub const DECISION_META_KEY: &str = "io.github.v3rysp3d.keepgate/decision";
+
+/// Where that key is in a result written as JSON.
+const DECISION_META_KEY_PATH: [&str; 2] = ["_meta", DECISION_META_KEY];
 
 /// Longest tool name echoed back in a message or written to the log.
 const MAX_NAME_CHARS: usize = 128;
@@ -84,6 +89,8 @@ pub struct Mediator {
     legacy_elicitation: bool,
     /// Tools withheld because their definition scanned as an injection.
     withheld: HashSet<String>,
+    /// The token buckets of the policy's rate limits.
+    buckets: Buckets,
     /// The tool pins, unless `[pins] mode = "off"`.
     pins: Option<PinStore>,
     /// Tools the server last offered with a definition that is not approved.
@@ -204,6 +211,7 @@ impl Mediator {
             local: None,
             legacy_elicitation: false,
             withheld: HashSet::new(),
+            buckets: Buckets::default(),
             pins,
             unapproved: HashMap::new(),
             first_sight: false,
@@ -603,6 +611,43 @@ impl Mediator {
             notes.push(format!("{what} (see `keepgate pins diff`)"));
         }
 
+        // Rate limits. A retry that carries keepgate's own sealed state is
+        // the continuation of a call that was counted when it first came.
+        if mrtr.is_none()
+            && let Err(refusal) = self.buckets.take(
+                self.policy.limits_for(&self.server, tool),
+                tool,
+                Instant::now(),
+            )
+        {
+            let rule = format!("limit:{}", refusal.limit);
+            self.log(&call_event(
+                Decision::Deny,
+                vec![rule.clone()],
+                Action::Blocked,
+            ))?;
+            // Rounded up, and never "0 seconds".
+            let wait = refusal.retry_after.as_millis().div_ceil(1000).max(1);
+            return Ok(CallDecision::Block(blocked_result(
+                format!(
+                    "keepgate refused this call to {target}: it is being called too often \
+                     (limit {}: {}). The call was not made. Wait about {wait} second{} before \
+                     calling it again; a retry before then will be refused as well.",
+                    refusal.limit,
+                    refusal.allowed,
+                    if wait == 1 { "" } else { "s" }
+                ),
+                json!({
+                    "decision": "deny",
+                    "action": "blocked",
+                    "cause": "rate_limit",
+                    "rules": [rule],
+                    "retry_after_ms": u64::try_from(refusal.retry_after.as_millis()).unwrap_or(u64::MAX),
+                    "policy": policy_hash,
+                }),
+            )));
+        }
+
         let is_default = verdict.is_default() && rules.is_empty();
         if decision == Decision::Ask
             && !approved
@@ -888,8 +933,10 @@ impl Mediator {
             "the tool \"{}\" on the MCP server \"{}\"",
             ticket.tool, self.server
         );
-        let mut replacement = None;
+        let mut replacement = self.cap_result(&ticket, result);
         let outcome = match &mut *result {
+            // Already over the size cap and replaced below.
+            _ if replacement.is_some() => Outcome::Result,
             ServerResult::CallToolResult(tool_result) => {
                 let report = self.scanner.scan_tool_result(tool_result, &source);
                 self.record_scan("tool_result", &ticket.tool, ticket.call_seq, &report);
@@ -965,6 +1012,89 @@ impl Mediator {
         }
         let bytes = serde_json::to_vec(&*result).map_or(0, |json| json.len());
         self.record_outcome(ticket, outcome, bytes);
+    }
+
+    /// Apply the size cap of the tool's `[[limit]]` blocks to a result: cut
+    /// a tool result in place, or return the error that replaces a result
+    /// that is refused (or that has a shape that cannot be cut).
+    fn cap_result(
+        &mut self,
+        ticket: &CallTicket,
+        result: &mut ServerResult,
+    ) -> Option<CallToolResult> {
+        let cap = limits::size_cap(self.policy.limits_for(&self.server, &ticket.raw_tool))?;
+        let bytes = match &*result {
+            // Not content: a request for input, or a task handle.
+            ServerResult::InputRequiredResult(_) | ServerResult::CreateTaskResult(_) => {
+                return None;
+            }
+            other => serde_json::to_vec(other).map_or(u64::MAX, |json| json.len() as u64),
+        };
+        if bytes <= cap.max {
+            return None;
+        }
+        let cut = match (&mut *result, cap.on_oversize) {
+            (ServerResult::CallToolResult(tool_result), OversizeResult::Truncate) => {
+                serde_json::to_value(&*tool_result).ok().and_then(|mut json| {
+                    limits::cut_result(&mut json, cap.max, |cut| {
+                        let mut left_out = Vec::new();
+                        if cut.text_shortened {
+                            left_out.push("the end of a text block".to_owned());
+                        }
+                        if cut.blocks_dropped > 0 {
+                            left_out.push(format!("{} content block(s)", cut.blocks_dropped));
+                        }
+                        if cut.structured_dropped {
+                            left_out.push("the structured content".to_owned());
+                        }
+                        format!(
+                            "[keepgate: this result was cut. It was {bytes} bytes and the limit \
+                             for {}.{} is {} (limit {}). Left out: {}. Ask for less at a time.]",
+                            self.server,
+                            ticket.tool,
+                            cap.max,
+                            cap.limit,
+                            left_out.join(", ")
+                        )
+                    });
+                    json[DECISION_META_KEY_PATH[0]][DECISION_META_KEY_PATH[1]] = json!({
+                        "limit": { "action": "truncate", "limit": cap.limit, "bytes": bytes, "max": cap.max }
+                    });
+                    serde_json::from_value::<CallToolResult>(json).ok()
+                })
+            }
+            _ => None,
+        };
+        let action = if cut.is_some() { "truncate" } else { "deny" };
+        self.log_after(&Event::Limit {
+            server: self.server.clone(),
+            tool: ticket.tool.clone(),
+            call_seq: ticket.call_seq,
+            limit: cap.limit.clone(),
+            action: action.to_owned(),
+            bytes,
+            max: cap.max,
+        });
+        if let (Some(cut), ServerResult::CallToolResult(tool_result)) = (cut, &mut *result) {
+            *tool_result = cut;
+            return None;
+        }
+        Some(blocked_result(
+            format!(
+                "keepgate withheld the result of {}.{}: it is {bytes} bytes, over the limit of \
+                 {} (limit {}). The tool did run; its output was not passed on. Ask for less \
+                 at a time.",
+                self.server, ticket.tool, cap.max, cap.limit
+            ),
+            json!({
+                "action": "blocked",
+                "cause": "result_size",
+                "limit": cap.limit,
+                "bytes": bytes,
+                "max": cap.max,
+                "policy": self.policy.hash(),
+            }),
+        ))
     }
 
     /// The result that replaces one the scanners blocked. It names the kind
@@ -1342,8 +1472,20 @@ fn annotate(result: &mut CallToolResult, report: &Report) {
     let meta = result
         .meta
         .get_or_insert_with(|| MetaObject(JsonObject::new()));
-    meta.0
-        .insert(DECISION_META_KEY.to_owned(), json!({ "scan": scan }));
+    // Beside anything already noted there (a result that was cut).
+    match meta
+        .0
+        .get_mut(DECISION_META_KEY)
+        .and_then(Value::as_object_mut)
+    {
+        Some(noted) => {
+            noted.insert("scan".to_owned(), scan);
+        }
+        None => {
+            meta.0
+                .insert(DECISION_META_KEY.to_owned(), json!({ "scan": scan }));
+        }
+    }
 }
 
 fn rule_clause(rules: &[String]) -> String {

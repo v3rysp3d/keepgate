@@ -910,6 +910,31 @@ mod tests {
     }
 
     #[test]
+    fn explain_lists_the_limits_a_call_is_under() {
+        let policy = Config::from_toml(&format!(
+            "{POLICY}\n[[limit]]\nrate = \"60/min\"\nburst = 20\nmax_result = \"256KiB\"\n\
+             [[limit]]\nid = \"gh\"\nmatch = {{ server = \"gh\" }}\nrate = \"1/s\"\n"
+        ))
+        .unwrap()
+        .policy;
+        let explain_call = |call: &str| explain(&policy, &serde_json::from_str(call).unwrap());
+        assert_eq!(
+            explain_call(r#"{"server":"fs","tool":"read_file","arguments":{"path":"/tmp/a"}}"#),
+            "decision: allow\n\
+             \x20 matched  fs-reads  allow  <- wins\n\
+             limit 1: 60/min (burst 20) per tool; results over 262144 bytes are cut\n"
+        );
+        // A call that is denied is never counted, so no limit is listed.
+        let denied = explain_call(r#"{"server":"gh","tool":"run_shell"}"#);
+        assert!(!denied.contains("limit "), "{denied}");
+        let both = explain_call(r#"{"server":"gh","tool":"get_issue"}"#);
+        assert!(
+            both.contains("limit 1: ") && both.contains("limit gh: 1/s (burst 1) per tool"),
+            "{both}"
+        );
+    }
+
+    #[test]
     fn explain_notes_a_hidden_tool() {
         let out = explain_call(r#"{"server":"gh","tool":"run_shell"}"#);
         assert!(out.starts_with("decision: deny\n"), "{out}");

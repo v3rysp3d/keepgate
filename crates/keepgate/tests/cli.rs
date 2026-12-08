@@ -335,6 +335,52 @@ fn an_upstream_block_sets_the_whole_allowlist_for_its_server() {
 }
 
 #[test]
+fn policy_check_reports_pins_and_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("keepgate.toml");
+    std::fs::write(
+        &policy,
+        "version = 1\n[pins]\non_change = \"ask\"\n\
+         [[limit]]\nid = \"all\"\nrate = \"120/min\"\nper = \"server\"\n\
+         [[limit]]\nmatch = { tool = \"fetch\" }\nmax_result = \"1MiB\"\non_oversize = \"deny\"\n",
+    )
+    .unwrap();
+    let output = keepgate(&["policy", "check", "--config", policy.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains(
+            "  pins:     enforce: a changed or new tool needs approval for every call; a \
+             server's tools are pinned the first time it is seen\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("  limit all: 120/min (burst 120) per server\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  limit 2: results over 1048576 bytes are refused\n"),
+        "{out}"
+    );
+
+    // The parts of the format that are not enforced are still refused.
+    std::fs::write(
+        &policy,
+        "version = 1\n[[limit]]\nrate = \"1/s\"\nmax_concurrent = 2\n",
+    )
+    .unwrap();
+    let output = keepgate(&["policy", "check", "--config", policy.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        stderr(&output)
+            .contains("`max_concurrent` is part of the policy format but is not implemented"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn run_refuses_to_start_the_server_when_the_policy_is_invalid() {
     let dir = tempfile::tempdir().unwrap();
     let policy = dir.path().join("keepgate.toml");
