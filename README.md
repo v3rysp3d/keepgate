@@ -222,9 +222,9 @@ A pointer that names nothing never matches, except with `exists = false`.
 **Inside arrays: `*`.** A pointer segment that is exactly `*` stands for every element of an array, or every member of an object, so `/steps/*/type` names the `type` of each step and `/env/*` each value in `env`. The matcher then has several values to look at, and which of them must satisfy the operator depends on which way a match cuts:
 
 - Where a match **restricts** (the `args` of an `ask` or `deny` rule, the `unless` of an `allow` rule), **any one** value is enough.
-- Where a match **permits** (the `args` of an `allow` rule, the `unless` of an `ask` or `deny` rule), **every** value must satisfy it, and there must be at least one.
+- Where a match **permits** (the `args` of an `allow` rule, the `unless` of an `ask` or `deny` rule), **every** element must satisfy it, and there must be at least one. An element that lacks the member (a step with no `type`) does not satisfy it.
 
-So one bad element always meets a restriction and one good element never earns an allow, which is the same rule the "unclear" answers below follow. An element that lacks the member is not among the values. `exists` with a `*` asks whether any element has the member at all. A rule contributes its decision once however many elements match, and rules combine as always: the most severe wins.
+So one bad element always meets a restriction and one good element never earns an allow, which is the same rule the "unclear" answers below follow. `exists` with a `*` is asked of each element in the same way: `exists = true` is "has the member" and `exists = false` is "lacks it", any element where that restricts and every element where it permits. With no elements at all (an empty list, or no list) nothing matches. A rule contributes its decision once however many elements match, and rules combine as always: the most severe wins.
 
 ```toml
 # Deny a scripted run if any of its steps speaks or runs a command.
@@ -353,7 +353,7 @@ on_change = "block"       # block | ask
 
 **What is pinned.** The SHA-256 of the canonical JSON (RFC 8785) of the tool's `name`, `title`, `description`, `inputSchema`, `outputSchema` and `annotations`. The order of keys and the spelling of a number (`100` or `100.0`) do not matter; one changed character does. Icons and `_meta` are not part of a pin.
 
-**First sight.** With `on_first_seen = "trust"`, the default, the first listing from a server keepgate has no pins for is pinned as it stands: trust on first use, as with an SSH host key. `keepgate init` pins the catalog at the moment it shows it to you, which is the better first sight. With `on_first_seen = "ask"` nothing is trusted and every tool is withheld until you approve it. A definition the injection scanner withholds is never pinned, on first sight or later.
+**First sight.** With `on_first_seen = "trust"`, the default, the first listing from a server keepgate has no pins for is pinned as it stands: trust on first use, as with an SSH host key. The trust lasts for that one listing (all its pages) and no longer: a tool that turns up later in the same session, in another listing or after an announcement, is not pinned unseen. `keepgate init` pins the catalog at the moment it shows it to you, which is the better first sight. With `on_first_seen = "ask"` nothing is trusted and every tool is withheld until you approve it. A definition the injection scanner withholds is never pinned, on first sight or later.
 
 **After that.** A tool whose definition is not the pinned one, and a tool that turns up on a server that already has pins, is unapproved:
 
@@ -384,7 +384,7 @@ approved fs/read_file c41e77a09d35 (was 9b1d04e2aa10)
 
 `--hash` accepts only the definition that was shown; without it, whatever is waiting at that moment is accepted, which may not be what you read. A session that is running sees the approval at the next call, without a restart. With `--config`, the approval is written to that policy's audit log. `keepgate pins forget fs` drops a server's pins, so that its next listing is a first sight. The difference is printed with control, invisible and direction-changing characters replaced, since the text is the server's.
 
-**Both protocol eras, and announcements.** Every `tools/list` result is checked, page by page, whichever era the client speaks. When a server sends `notifications/tools/list_changed`, keepgate passes it on and also asks the server for its tools on its own account (with the `_meta` of the client's last listing, so a `2026-07-28` server accepts the request), so a changed tool is refused from then on whether or not the client lists again. The answer is not shown to the client, and at most four such requests wait for an answer at once.
+**Both protocol eras, and announcements.** Every `tools/list` result is checked, page by page, whichever era the client speaks. When a server sends `notifications/tools/list_changed`, keepgate passes it on and also asks the server for its tools on its own account (with the `_meta` of the client's last listing, so a `2026-07-28` server accepts the request), so a changed tool is refused from then on whether or not the client lists again. The answer is not shown to the client, nothing in it is trusted as a first sight, and at most four such requests wait for an answer at once.
 
 **Where pins live.** In `pins.json` in the state directory (`[state] dir`, by default `~/.local/state/keepgate`), mode 0600 in a directory of mode 0700:
 
@@ -402,7 +402,7 @@ approved fs/read_file c41e77a09d35 (was 9b1d04e2aa10)
 }
 ```
 
-`pinned` is the approved definition and `pending` one the server has offered since; the definitions are kept so the difference can be shown (one over 256 KiB is pinned by its hash alone). At most 4096 tools are remembered for a server; the ones beyond that are treated as unapproved. The file is rewritten whole under a lock, so several keepgate processes and `keepgate pins` can share it. `keepgate run` refuses to start if the file cannot be read or the directory cannot be written: a pin that does not outlive the session is not one.
+`pinned` is the approved definition and `pending` one the server has offered since; the definitions are kept so the difference can be shown (one over 64 KiB, or beyond 16 MiB for one server, is pinned by its hash alone). At most 4096 tools are remembered for a server: when that is reached, tools that were never approved and are no longer offered are dropped to make room, and any still beyond it are treated as unapproved. A name that one listing offers with two different definitions is unapproved, whatever the definitions are. The file is rewritten whole under a lock, so several keepgate processes and `keepgate pins` can share it. `keepgate run` refuses to start if the file cannot be read or the directory cannot be written: a pin that does not outlive the session is not one.
 
 **Limits.**
 
@@ -434,9 +434,9 @@ Every block whose `match` names a call applies to it. A block needs `rate`, `max
 
 A call the policy denies is not counted. A call that is put to a person is counted once, when it is asked about, and the approved retry is the same call. Each further round of a server's own input requests is a request to the server and is counted.
 
-**Result size.** A tool result larger than the smallest `max_result` that applies (its size as JSON) is cut to it or refused. `truncate` keeps content blocks whole and in order while they fit, shortens the first text block that does not, leaves out what follows, and drops `structuredContent` unless all of it still fits; a last text block says what was left out. `deny` replaces the result with an error. A result that is not a tool result cannot be cut and is refused. The cap is applied before scanning, so what is left is scanned as usual. Resources and prompts are not capped.
+**Result size.** A tool result larger than the smallest `max_result` that applies (its size as JSON) has its content cut to that size, or is refused. `truncate` keeps content blocks whole and in order while they fit, shortens the first text block that does not, leaves out what follows, and drops `structuredContent` unless all of it still fits; a last text block says what was left out. That notice and the JSON around the content come on top of the cap, up to 2 KiB. A result that is still larger after the cut carries its bulk outside its content (in `_meta`, say) and is refused, as is a result that is not a tool result at all. `deny` replaces any oversize result with an error. The cap is applied before scanning, so what is left is scanned as usual.
 
-**Limits of the limits.** Buckets are in memory, one set for each keepgate process, and start full: restarting the server's entry in the client refills them. A keepgate process serves one client, so there is no per-caller dimension. The keys of the format for concurrency (`max_concurrent`), cost budgets (`cost_per_call`, `budget`) and repeat detection (`repeat`) are not implemented and are errors. keepgate cannot see what a model costs; it counts calls and bytes.
+**Limits of the limits.** The size cap is on tool results: a JSON-RPC error, a request for more input (`input_required`), resources and prompts are not capped. Buckets are in memory, one set for each keepgate process, and start full: restarting the server's entry in the client refills them. A keepgate process serves one client, so there is no per-caller dimension. The keys of the format for concurrency (`max_concurrent`), cost budgets (`cost_per_call`, `budget`) and repeat detection (`repeat`) are not implemented and are errors. keepgate cannot see what a model costs; it counts calls and bytes.
 
 ## Observe mode
 

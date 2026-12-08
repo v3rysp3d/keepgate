@@ -62,6 +62,16 @@ const CAUTION_WORDS: [&str; 22] = [
     "web",
 ];
 
+/// Words that say a tool changes something, wherever in the name they are:
+/// `search_and_replace` and `read_then_delete` do not only read.
+const CHANGE_WORDS: [&str; 46] = [
+    "write", "delete", "remove", "replace", "update", "edit", "create", "send", "post", "put",
+    "set", "move", "rename", "exec", "execute", "run", "kill", "drop", "insert", "append",
+    "modify", "patch", "push", "upload", "install", "add", "clear", "reset", "save", "commit",
+    "merge", "close", "open", "start", "stop", "restart", "deploy", "publish", "share", "invite",
+    "pay", "buy", "order", "transfer", "grant", "revoke",
+];
+
 /// Top-level argument names that hold a path.
 const PATH_ARGUMENTS: [&str; 12] = [
     "path",
@@ -127,6 +137,11 @@ fn sort(tool: &Value) -> Sorted {
         .any(|word| CAUTION_WORDS.contains(&word.as_str()))
     {
         Some("its name suggests secrets or the network")
+    } else if words
+        .iter()
+        .any(|word| CHANGE_WORDS.contains(&word.as_str()))
+    {
+        Some("its name says it changes something")
     } else if !words
         .first()
         .is_some_and(|first| READ_WORDS.contains(&first.as_str()))
@@ -194,7 +209,18 @@ pub(crate) fn starter_policy(
             printable(server, 64)
         ));
     }
-    let sorted: Vec<Sorted> = tools.iter().map(sort).collect();
+    let mut sorted: Vec<Sorted> = tools.iter().map(sort).collect();
+    // A name listed twice is allowed only if every tool that has it is.
+    let held_back: std::collections::HashSet<String> = sorted
+        .iter()
+        .filter(|tool| tool.why_not.is_some())
+        .map(|tool| tool.name.clone())
+        .collect();
+    for tool in &mut sorted {
+        if tool.why_not.is_none() && held_back.contains(&tool.name) {
+            tool.why_not = Some("the server lists another tool with the same name");
+        }
+    }
     let mut allowed: Vec<&str> = sorted
         .iter()
         .filter(|tool| tool.why_not.is_none())
@@ -294,7 +320,11 @@ pub(crate) fn starter_policy(
          # do not know what the server makes of `..` or a symbolic link.\n",
     );
     for pointer in &pointers {
-        let argument = pointer.trim_start_matches('/').trim_end_matches("/*");
+        // `/path` and `/path/*` are different rules and need different ids.
+        let argument = match pointer.trim_start_matches('/').strip_suffix("/*") {
+            Some(list) => format!("{list}-items"),
+            None => pointer.trim_start_matches('/').to_owned(),
+        };
         let _ = write!(
             out,
             "[[rule]]\n\
@@ -406,6 +436,11 @@ mod tests {
         assert!(!allowed(json!({"name": "write_file"})));
         assert!(!allowed(json!({"name": "readme_delete"})));
         assert!(!allowed(json!({"name": "delete_file"})));
+        // A reading first word, and a word further on that changes things.
+        assert!(!allowed(json!({"name": "search_and_replace"})));
+        assert!(!allowed(json!({"name": "read_then_delete"})));
+        assert!(!allowed(json!({"name": "getAndSendReport"})));
+        assert!(!allowed(json!({"name": "list_and_remove_stale"})));
         // A read of something that may be secret, or over the network.
         assert!(!allowed(json!({"name": "get_secret"})));
         assert!(!allowed(json!({"name": "read_env"})));
@@ -512,7 +547,7 @@ mod tests {
         // the server says they do.
         assert!(
             starter.text.contains(
-                "#   write_file \"Create or overwrite a file.\" (its name does not say it only reads)"
+                "#   write_file \"Create or overwrite a file.\" (its name says it changes something)"
             ),
             "{}",
             starter.text
@@ -559,6 +594,47 @@ mod tests {
                 assert_eq!(line, "decision = \"allow\"", "{line}");
             }
         }
+    }
+
+    #[test]
+    fn a_path_argument_of_an_unexpected_type_still_gives_a_valid_policy() {
+        // `path` as a list and `paths` as a string: each adds a pointer
+        // beside the two every starter has.
+        let tools = [tool(
+            "read_many",
+            "Read files",
+            json!({"path": {"type": "array"}, "paths": {"type": "string"}}),
+        )];
+        let starter = starter(&tools);
+        let policy =
+            Config::from_toml(&starter.text).unwrap_or_else(|e| panic!("{e}\n{}", starter.text));
+        // One allow rule and four credential rules, each with its own id.
+        assert_eq!(policy.policy.rule_count(), 5);
+        for arguments in [
+            json!({"path": ["/a", "/home/me/.ssh/id_rsa"]}),
+            json!({"path": "/home/me/.ssh/id_rsa"}),
+            json!({"paths": "/home/me/.aws/credentials"}),
+            json!({"paths": ["/a", "/app/.env"]}),
+        ] {
+            assert_eq!(
+                decision(&policy, "read_many", arguments.clone()),
+                Decision::Deny,
+                "{arguments}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_listed_twice_is_allowed_only_if_every_copy_is() {
+        let tools = [
+            json!({"name": "list_things"}),
+            json!({"name": "list_things", "annotations": {"destructiveHint": true}}),
+            json!({"name": "read_thing"}),
+        ];
+        let starter = starter(&tools);
+        let policy = Config::from_toml(&starter.text).unwrap();
+        assert_eq!(decision(&policy, "list_things", json!({})), Decision::Ask);
+        assert_eq!(decision(&policy, "read_thing", json!({})), Decision::Allow);
     }
 
     #[test]

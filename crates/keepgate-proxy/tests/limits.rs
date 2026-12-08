@@ -342,6 +342,28 @@ async fn a_result_that_is_not_a_tool_result_cannot_be_cut_and_is_refused() {
 }
 
 #[tokio::test]
+async fn a_result_whose_bulk_is_outside_its_content_is_refused_not_cut() {
+    let (mut client, mut server) = peers(&format!("{ALLOW}[[limit]]\nmax_result = \"2KiB\"\n"));
+    // Cutting the content would leave all of this in place.
+    let padded = json!({
+        "content": [{"type": "text", "text": "small"}],
+        "_meta": {"example.com/padding": "p".repeat(50_000)},
+    });
+    let (answer, _) = call(&mut client, &mut server, 1, "dump", padded).await;
+    assert_eq!(answer["result"]["isError"], true);
+    assert_eq!(
+        answer["result"]["_meta"][DECISION_META_KEY]["cause"],
+        "result_size"
+    );
+    assert!(serde_json::to_vec(&answer).unwrap().len() < 2048);
+
+    // Whatever is delivered after a cut is within the cap and its allowance.
+    let (answer, _) = call(&mut client, &mut server, 2, "dump", big_result()).await;
+    assert_eq!(answer["result"].get("isError"), None);
+    assert!(serde_json::to_vec(&answer["result"]).unwrap().len() <= 2048 + 2048);
+}
+
+#[tokio::test]
 async fn the_tightest_cap_that_applies_is_the_one_used() {
     let (mut client, mut server) = peers(&format!(
         "{ALLOW}[[limit]]\nid = \"all\"\nmax_result = \"1MiB\"\n\

@@ -170,7 +170,12 @@ pub(crate) struct Cut {
     pub(crate) structured_dropped: bool,
 }
 
-fn json_len(value: &Value) -> usize {
+/// How far over its cap a cut result may be: the notice and the JSON
+/// around the content. A result that is still larger after the cut carries
+/// its bulk somewhere other than its content, and is refused.
+pub(crate) const CUT_ALLOWANCE: u64 = 2048;
+
+pub(crate) fn json_len(value: &Value) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |json| json.len())
 }
 

@@ -33,6 +33,10 @@ pub enum ProbeError {
     Timeout(u64),
 }
 
+/// Most pages of a listing that are followed. A server cannot keep `init`
+/// or `doctor` reading until the timeout by always offering one more.
+const MAX_PAGES: usize = 256;
+
 /// Start `command` as an MCP server with exactly `environment`, complete
 /// the handshake, list all its tools (following pagination), and stop it.
 ///
@@ -56,8 +60,9 @@ pub async fn list_server_tools(
             .await
             .map_err(|error| ProbeError::Handshake(error.to_string()))?;
         let tools = client
-            .list_all_tools()
+            .list_all_tools_with_max_pages(MAX_PAGES)
             .await
+            .map(|listed| listed.items)
             .map_err(|error| ProbeError::List(error.to_string()));
         // Closing the transport stops the server process.
         let _ = client.cancel().await;

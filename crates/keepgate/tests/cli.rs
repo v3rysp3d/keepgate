@@ -1068,7 +1068,8 @@ async fn init_writes_a_policy_a_session_can_run_under_and_doctor_passes_it() {
         .await
         .unwrap();
     assert!(
-        text(&result).contains("(rule notes-never-credentials-path)"),
+        text(&result).contains("(rule notes-never-credentials-path)")
+            && !text(&result).contains("path-items"),
         "{}",
         text(&result)
     );

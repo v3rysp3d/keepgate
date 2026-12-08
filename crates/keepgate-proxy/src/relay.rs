@@ -74,9 +74,9 @@ pub enum RelayError {
 
 /// A client request that has been forwarded and not yet answered.
 enum Pending {
-    /// `tools/list`; `continued` when the request carried a cursor.
+    /// `tools/list`, with the cursor the request carried, if any.
     ListTools {
-        continued: bool,
+        cursor: Option<String>,
     },
     CallTool(CallTicket),
     ReadResource(String),
@@ -387,11 +387,11 @@ where
                                 meta
                             })
                             .filter(|meta| meta.as_object().is_some_and(|m| !m.is_empty()));
-                        let continued = list
+                        let cursor = list
                             .params
                             .as_ref()
-                            .is_some_and(|params| params.cursor.is_some());
-                        Pending::ListTools { continued }
+                            .and_then(|params| params.cursor.clone());
+                        Pending::ListTools { cursor }
                     }
                     ClientRequest::ReadResourceRequest(read) => {
                         Pending::ReadResource(read.params.uri.clone())
@@ -772,17 +772,14 @@ where
                         tracing::debug!(id = ?response.id, "dropping a response that answers no pending request");
                         return;
                     }
-                    Some(Pending::ListTools { continued }) => {
+                    Some(Pending::ListTools { cursor }) => {
                         if self.mediator.is_observing()
                             && !matches!(response.result, ServerResult::ListToolsResult(_))
                         {
                             // Observing: passed on as it came.
                         } else if let ServerResult::ListToolsResult(list) = &mut response.result {
-                            let listing = if continued {
-                                Listing::Continued
-                            } else {
-                                Listing::Fresh
-                            };
+                            let listing =
+                                cursor.as_deref().map_or(Listing::Fresh, Listing::Continued);
                             self.mediator.filter_tools(list, listing);
                         } else {
                             // Fail closed: a listing that could not be read

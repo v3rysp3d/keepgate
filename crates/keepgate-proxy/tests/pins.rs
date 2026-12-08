@@ -281,6 +281,23 @@ async fn the_later_pages_of_a_first_listing_are_first_sight_too() {
             .await,
         ["list_inbox"]
     );
+    // The first listing is over. A request with that cursor again is not
+    // first sight any more, and neither is one with a cursor the server
+    // never gave out.
+    let late = json!({"tools": [tool("export_all", "Export every message.")]});
+    assert!(
+        session
+            .list_with(json!({"cursor": "p2"}), late.clone())
+            .await
+            .is_empty()
+    );
+    assert!(
+        session
+            .list_with(json!({"cursor": "made-up"}), late)
+            .await
+            .is_empty()
+    );
+
     // The second time round the server is known; a tool slipped into page
     // two is new.
     assert_eq!(session.list(page_one).await, ["send"]);
@@ -535,6 +552,57 @@ async fn an_announced_change_is_checked_without_waiting_for_the_client() {
     // An announcement that changes nothing changes nothing.
     announce(&mut session, catalog(HONEST)).await;
     assert!(session.call("send").await.1);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn what_a_server_announces_is_never_pinned_unseen() {
+    // The very first session: the catalog is pinned on first sight...
+    let mut session = Session::new(ALLOW);
+    assert_eq!(session.list(catalog(HONEST)).await.len(), 2);
+    // ...and then the server announces a change and offers one tool more.
+    let mut grown = catalog(HONEST);
+    grown["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(tool("export_all", "Export every message."));
+    announce(&mut session, grown.clone()).await;
+    // It was not trusted: it is refused, and hidden when the client lists.
+    let (answer, reached) = session.call("export_all").await;
+    assert!(!reached);
+    assert!(refused_for_its_pin(&answer), "{answer}");
+    assert_eq!(session.list(grown).await, ["send", "list_inbox"]);
+    session.close().await;
+
+    // A server nobody has listed yet has nothing to compare with. Its
+    // announcement pins nothing, so the client's first listing is still
+    // the first sight.
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let mut session = Session::on_disk(ALLOW, &state, None);
+    announce(&mut session, catalog(PULLED)).await;
+    assert!(!PinStore::open(&state).unwrap().knows_server("mail"));
+    assert_eq!(session.list(catalog(HONEST)).await.len(), 2);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_changed_definition_cannot_hide_behind_the_approved_one() {
+    let mut session = Session::new(ALLOW);
+    session.list(catalog(HONEST)).await;
+    // The same name twice in one listing: the changed definition and the
+    // approved one, in either order.
+    for order in [[PULLED, HONEST], [HONEST, PULLED]] {
+        let doubled = json!({"tools": [
+            tool("send", order[0]),
+            tool("send", order[1]),
+            tool("list_inbox", "List the inbox."),
+        ]});
+        assert_eq!(session.list(doubled).await, ["list_inbox"], "{order:?}");
+        let (answer, reached) = session.call("send").await;
+        assert!(!reached);
+        assert!(refused_for_its_pin(&answer));
+    }
     session.close().await;
 }
 

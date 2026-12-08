@@ -133,6 +133,15 @@ can disagree with them.
   would teach people to approve whole catalogs unread. `keepgate init` pins
   at the moment it shows the catalog, and `"ask"` is there for those who
   want it.
+- **First-sight trust ends with the first listing.** It covers the pages
+  of the listing in which the server was first seen and nothing after: a
+  tool offered later in the same session, in another listing, under a
+  cursor the server did not hand out, or in answer to keepgate's own
+  listing, is new and waits for a person. A server keepgate has no pins
+  for is not pinned from its own announcement at all.
+- **One name, one definition.** A listing that offers a name twice with
+  different definitions gets neither approved, so a changed definition
+  cannot ride in beside the approved one.
 - **A definition the scanner withholds is never pinned.** Otherwise the
   first sight of a poisoned description would make it the approved one,
   and the clean description that followed would be the "change".
@@ -163,11 +172,14 @@ can disagree with them.
   the call that was counted when it was asked about; a call the policy
   denies is not counted at all.
 - **A result is capped before it is scanned.** What is delivered is what
-  was scanned. A result with a shape that cannot be cut is refused.
+  was scanned. Only content can be cut, so a result that cannot be cut, or
+  that is still over the cap once its content has been, is refused.
 - **A wildcard pointer is "any" where a match restricts and "every" where
   it permits**, the direction an unclear value already resolves in. The
   alternative, "any" everywhere, would let one good element of a list earn
-  an allow for the rest.
+  an allow for the rest. For the same reason an element that lacks the
+  member counts against a permission: a step with no `type` is not a step
+  of an allowed type.
 - **Under `--observe` the mark is inside the hash.** A record written
   while nothing was enforced cannot be passed off later as one that was.
 - **`init` uses a server's annotations only to tighten.** `readOnlyHint`

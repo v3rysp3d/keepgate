@@ -43,7 +43,7 @@
 //! path an agent's tools can write.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write as _,
     fs,
     io::Write as _,
@@ -75,13 +75,20 @@ const PINNED_MEMBERS: [&str; 6] = [
 ];
 
 /// Most tools remembered for one server. A server that lists more, or that
-/// lists new names on every call, does not make the file grow without bound;
-/// the tools beyond this are treated as unapproved and not recorded.
+/// lists new names on every call, does not make the file grow without bound.
+/// When the limit is reached, entries that were never approved and are not
+/// in the listing at hand are dropped to make room; tools still beyond it
+/// are treated as unapproved and not recorded.
 pub const MAX_TOOLS_PER_SERVER: usize = 4096;
 
 /// Largest definition kept for `pins diff`, as canonical JSON. A larger one
 /// is pinned by its hash alone.
-const MAX_KEPT_DEFINITION: usize = 256 * 1024;
+const MAX_KEPT_DEFINITION: usize = 64 * 1024;
+
+/// Most bytes of definitions kept for one server. Past this, definitions
+/// are pinned by hash alone, so a server cannot make the file, which is
+/// rewritten whole, as large as it likes.
+const MAX_KEPT_PER_SERVER: usize = 16 * 1024 * 1024;
 
 /// The part of a tool's definition that is pinned, as JSON.
 pub fn definition(tool: &Tool) -> Value {
@@ -313,7 +320,7 @@ impl PinStore {
     /// Check that the store can be written, by taking its lock and writing
     /// it back as it is. Creates the state directory if need be.
     pub fn check_writable(&mut self) -> Result<(), PinError> {
-        self.update(|_| ()).1.map_or(Ok(()), Err)
+        self.update(|_| ((), true)).1.map_or(Ok(()), Err)
     }
 
     /// Read the file again, to see what other processes wrote.
@@ -347,12 +354,15 @@ impl PinStore {
     }
 
     /// Change the store: under the lock, read the file as it now is, apply
-    /// `change`, and write the result. The change is made to the in-memory
-    /// copy even when the file cannot be read or written; the error is
-    /// returned beside the value.
-    fn update<T>(&mut self, change: impl FnOnce(&mut PinFile) -> T) -> (T, Option<PinError>) {
+    /// `change`, and write the result if `change` says it altered anything.
+    /// The change is made to the in-memory copy even when the file cannot
+    /// be read or written; the error is returned beside the value.
+    fn update<T>(
+        &mut self,
+        change: impl FnOnce(&mut PinFile) -> (T, bool),
+    ) -> (T, Option<PinError>) {
         let Some(path) = self.path.clone() else {
-            return (change(&mut self.file), None);
+            return (change(&mut self.file).0, None);
         };
         let (lock_file, mut problem) = match lock(&path) {
             Ok(file) => (Some(file), None),
@@ -365,8 +375,8 @@ impl PinStore {
                 Err(error) => problem = Some(error),
             }
         }
-        let value = change(&mut self.file);
-        if problem.is_none() {
+        let (value, altered) = change(&mut self.file);
+        if altered && problem.is_none() {
             problem = write_file(&path, &self.file).err();
         }
         if let Some(file) = lock_file {
@@ -384,6 +394,10 @@ impl PinStore {
     /// `trust_first_sight` is set. Returns whether new tools were trusted,
     /// each tool's sighting, and the error if the file could not be
     /// written; the sightings stand either way.
+    ///
+    /// A name that the listing offers with two different definitions has no
+    /// one definition to compare or approve: every sighting of it is
+    /// unapproved, and it is never pinned on trust.
     pub fn sight(
         &mut self,
         server: &str,
@@ -392,26 +406,50 @@ impl PinStore {
         trust_first_sight: bool,
     ) -> (bool, Vec<Sighting>, Option<PinError>) {
         let now = unix_now();
+        let hashes: Vec<String> = tools
+            .iter()
+            .map(|(_, definition)| definition_digest(definition))
+            .collect();
+        let mut offered: HashMap<&str, &str> = HashMap::new();
+        let mut conflicted: HashSet<&str> = HashSet::new();
+        for ((name, _), hash) in tools.iter().zip(&hashes) {
+            if *offered.entry(name).or_insert(hash) != hash.as_str() {
+                conflicted.insert(name);
+            }
+        }
         let ((trust, sightings), error) = self.update(|file| {
+            let mut altered = false;
             let known = file.servers.get(server).is_some_and(|t| !t.is_empty());
             let trust = trust_new.unwrap_or(!known && trust_first_sight);
             let entries = file.servers.entry(server.to_owned()).or_default();
+            let mut kept_bytes: usize = entries.values().map(kept_size).sum();
             let mut sightings = Vec::with_capacity(tools.len());
-            for (name, definition) in tools {
-                let hash = definition_digest(definition);
-                let record = || Recorded {
+            for ((name, definition), hash) in tools.iter().zip(&hashes) {
+                let conflict = conflicted.contains(name.as_str());
+                if !entries.contains_key(name) && entries.len() >= MAX_TOOLS_PER_SERVER {
+                    // Make room: a tool that was never approved and is not
+                    // in this listing is only a note of something a server
+                    // once offered.
+                    let before = entries.len();
+                    entries.retain(|existing, entry| {
+                        entry.pinned.is_some() || offered.contains_key(existing.as_str())
+                    });
+                    altered |= entries.len() != before;
+                }
+                let full = entries.len() >= MAX_TOOLS_PER_SERVER;
+                let record = |kept_bytes: &mut usize| Recorded {
                     hash: hash.clone(),
                     at: now,
-                    definition: kept(definition),
+                    definition: kept(definition, kept_bytes),
                 };
-                let full = entries.len() >= MAX_TOOLS_PER_SERVER;
                 let state = match entries.get_mut(name) {
                     None if full => SightingState::New { first_time: true },
                     None => {
-                        let (entry, state) = if trust {
+                        altered = true;
+                        let (entry, state) = if trust && !conflict {
                             (
                                 PinEntry {
-                                    pinned: Some(record()),
+                                    pinned: Some(record(&mut kept_bytes)),
                                     pending: None,
                                 },
                                 SightingState::Pinned,
@@ -420,7 +458,7 @@ impl PinStore {
                             (
                                 PinEntry {
                                     pinned: None,
-                                    pending: Some(record()),
+                                    pending: Some(record(&mut kept_bytes)),
                                 },
                                 SightingState::New { first_time: true },
                             )
@@ -429,24 +467,34 @@ impl PinStore {
                         state
                     }
                     Some(entry) => {
-                        let first_time = entry.pending.as_ref().is_none_or(|p| p.hash != hash);
+                        let first_time = entry.pending.as_ref().is_none_or(|p| p.hash != *hash);
                         match &entry.pinned {
-                            Some(pinned) if pinned.hash == hash => {
+                            Some(pinned) if pinned.hash == *hash && !conflict => {
                                 // The server is offering the approved
                                 // definition (again).
-                                entry.pending = None;
+                                altered |= entry.pending.take().is_some();
                                 SightingState::Match
+                            }
+                            Some(pinned) if pinned.hash == *hash => {
+                                // The approved definition, beside another
+                                // one under the same name.
+                                SightingState::Changed {
+                                    pinned: pinned.hash.clone(),
+                                    first_time: false,
+                                }
                             }
                             Some(pinned) => {
                                 let pinned = pinned.hash.clone();
                                 if first_time {
-                                    entry.pending = Some(record());
+                                    entry.pending = Some(record(&mut kept_bytes));
+                                    altered = true;
                                 }
                                 SightingState::Changed { pinned, first_time }
                             }
                             None => {
                                 if first_time {
-                                    entry.pending = Some(record());
+                                    entry.pending = Some(record(&mut kept_bytes));
+                                    altered = true;
                                 }
                                 SightingState::New { first_time }
                             }
@@ -455,14 +503,14 @@ impl PinStore {
                 };
                 sightings.push(Sighting {
                     tool: name.clone(),
-                    hash,
+                    hash: hash.clone(),
                     state,
                 });
             }
             if entries.is_empty() {
                 file.servers.remove(server);
             }
-            (trust, sightings)
+            ((trust, sightings), altered)
         });
         (trust, sightings, error)
     }
@@ -470,7 +518,8 @@ impl PinStore {
     /// Accept the pending definition of `tool` on `server`, or of every
     /// unapproved tool on the server when `tool` is `None`. With
     /// `hash_prefix`, only a pending definition whose digest starts with it
-    /// (with or without `sha256:`) is accepted.
+    /// (with or without `sha256:`) is accepted. All or nothing: if any
+    /// definition named is not the one asked for, none is accepted.
     pub fn approve(
         &mut self,
         server: &str,
@@ -482,15 +531,19 @@ impl PinStore {
             None => server.to_owned(),
         };
         let (result, error) = self.update(|file| {
+            let nothing = || (Err(PinError::NothingPending(named.clone())), false);
             let Some(entries) = file.servers.get_mut(server) else {
-                return Err(PinError::NothingPending(named.clone()));
+                return nothing();
             };
-            let mut approved = Vec::new();
-            for (name, entry) in entries.iter_mut() {
-                if tool.is_some_and(|tool| tool != name) {
-                    continue;
-                }
-                let Some(pending) = &entry.pending else {
+            // Find what would be accepted and check every digest before
+            // anything is changed.
+            let mut chosen = Vec::new();
+            for (name, entry) in entries.iter() {
+                let Some(pending) = entry
+                    .pending
+                    .as_ref()
+                    .filter(|_| tool.is_none_or(|tool| tool == name))
+                else {
                     continue;
                 };
                 if let Some(wanted) = hash_prefix {
@@ -500,30 +553,38 @@ impl PinStore {
                         .strip_prefix("sha256:")
                         .unwrap_or(&pending.hash);
                     if wanted.is_empty() || !found.starts_with(wanted) {
-                        return Err(PinError::HashMismatch {
+                        let mismatch = PinError::HashMismatch {
                             server: server.to_owned(),
                             tool: name.clone(),
                             found: pending.hash.clone(),
                             wanted: wanted.to_owned(),
-                        });
+                        };
+                        return (Err(mismatch), false);
                     }
                 }
-                let previous = entry.pinned.as_ref().map(|pinned| pinned.hash.clone());
-                let mut accepted = pending.clone();
+                chosen.push(name.clone());
+            }
+            if chosen.is_empty() {
+                return nothing();
+            }
+            let mut approved = Vec::new();
+            for name in chosen {
+                let Some(entry) = entries.get_mut(&name) else {
+                    continue;
+                };
+                let Some(mut accepted) = entry.pending.take() else {
+                    continue;
+                };
                 accepted.at = unix_now();
                 approved.push(Approved {
                     server: server.to_owned(),
-                    tool: name.clone(),
+                    tool: name,
                     hash: accepted.hash.clone(),
-                    previous,
+                    previous: entry.pinned.as_ref().map(|pinned| pinned.hash.clone()),
                 });
                 entry.pinned = Some(accepted);
-                entry.pending = None;
             }
-            if approved.is_empty() {
-                return Err(PinError::NothingPending(named.clone()));
-            }
-            Ok(approved)
+            (Ok(approved), true)
         });
         match (result, error) {
             (Err(error), _) | (Ok(_), Some(error)) => Err(error),
@@ -535,7 +596,15 @@ impl PinStore {
     /// server is seen its tools are treated as on first sight. Returns how
     /// many entries were removed.
     pub fn forget(&mut self, server: &str, tool: Option<&str>) -> Result<usize, PinError> {
-        let (removed, error) = self.update(|file| match tool {
+        let (removed, error) = self.update(|file| {
+            let removed = Self::forget_in(file, server, tool);
+            (removed, removed > 0)
+        });
+        error.map_or(Ok(removed), Err)
+    }
+
+    fn forget_in(file: &mut PinFile, server: &str, tool: Option<&str>) -> usize {
+        match tool {
             None => file.servers.remove(server).map_or(0, |tools| tools.len()),
             Some(tool) => {
                 let Some(entries) = file.servers.get_mut(server) else {
@@ -547,17 +616,34 @@ impl PinStore {
                 }
                 removed
             }
-        });
-        error.map_or(Ok(removed), Err)
+        }
     }
 }
 
-/// The definition as it is kept in the file: itself, or `null` if too big.
-fn kept(definition: &Value) -> Value {
+/// The definition as it is kept in the file: itself, or `null` if it is
+/// too big or the server's definitions already fill their share of the
+/// file. `kept_bytes` is that share so far.
+fn kept(definition: &Value, kept_bytes: &mut usize) -> Value {
     match keepgate_core::canonical_json(definition) {
-        Ok(json) if json.len() <= MAX_KEPT_DEFINITION => definition.clone(),
+        Ok(json)
+            if json.len() <= MAX_KEPT_DEFINITION
+                && *kept_bytes + json.len() <= MAX_KEPT_PER_SERVER =>
+        {
+            *kept_bytes += json.len();
+            definition.clone()
+        }
         _ => Value::Null,
     }
+}
+
+/// How much of the file one entry's kept definitions take, roughly.
+fn kept_size(entry: &PinEntry) -> usize {
+    [&entry.pinned, &entry.pending]
+        .into_iter()
+        .flatten()
+        .filter(|recorded| !recorded.definition.is_null())
+        .map(|recorded| serde_json::to_vec(&recorded.definition).map_or(0, |json| json.len()))
+        .sum()
 }
 
 fn read_file(path: &Path) -> Result<PinFile, PinError> {
@@ -717,8 +803,8 @@ pub fn describe_change(entry: &PinEntry) -> String {
     if pending.definition.is_null() || old.is_some_and(Value::is_null) {
         let _ = writeln!(
             out,
-            "  (a definition over {MAX_KEPT_DEFINITION} bytes is pinned by its hash alone; \
-             there is no text to compare)"
+            "  (a definition too large to keep is pinned by its hash alone; there is no text \
+             to compare)"
         );
         return out;
     }
@@ -905,6 +991,173 @@ mod tests {
         // The old definition is now the change.
         let (_, sightings, _) = store.sight("fs", &listing("one"), None, true);
         assert!(sightings[0].state.is_unapproved());
+    }
+
+    #[test]
+    fn one_name_with_two_definitions_in_a_listing_is_never_approved() {
+        let both = |first: &str, second: &str| {
+            vec![
+                ("read_file".to_owned(), tool(first)),
+                ("read_file".to_owned(), tool(second)),
+            ]
+        };
+        // On first sight neither is pinned.
+        let mut store = PinStore::in_memory();
+        let (_, sightings, _) = store.sight("fs", &both("one", "two"), None, true);
+        assert!(
+            sightings.iter().all(|s| s.state.is_unapproved()),
+            "{sightings:?}"
+        );
+        assert_eq!(store.entry("fs", "read_file").unwrap().status(), "NEW");
+
+        // On a known server, the approved definition beside another one
+        // does not make the name approved, whichever comes first, and the
+        // other one stays on record.
+        for (first, second) in [("one", "two"), ("two", "one")] {
+            let mut store = PinStore::in_memory();
+            store.sight("fs", &listing("one"), None, true);
+            let (_, sightings, _) = store.sight("fs", &both(first, second), None, true);
+            assert!(
+                sightings.iter().all(|s| s.state.is_unapproved()),
+                "{first} then {second}: {sightings:?}"
+            );
+            let entry = store.entry("fs", "read_file").unwrap();
+            assert_eq!(entry.status(), "CHANGED");
+            assert_eq!(
+                entry.pending.as_ref().unwrap().hash,
+                definition_digest(&tool("two"))
+            );
+        }
+        // The same definition twice is just the same definition.
+        let mut store = PinStore::in_memory();
+        store.sight("fs", &listing("one"), None, true);
+        let (_, sightings, _) = store.sight("fs", &both("one", "one"), None, true);
+        assert!(sightings.iter().all(|s| s.state == SightingState::Match));
+    }
+
+    #[test]
+    fn approving_a_server_with_a_hash_is_all_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PinStore::open(dir.path()).unwrap();
+        let catalog = |a: &str, b: &str| {
+            vec![
+                ("a".to_owned(), json!({"name": "a", "description": a})),
+                ("b".to_owned(), json!({"name": "b", "description": b})),
+            ]
+        };
+        store.sight("fs", &catalog("one", "one"), None, true);
+        let (_, sightings, _) = store.sight("fs", &catalog("two", "three"), None, true);
+        // The hash of `a`'s pending definition does not fit `b`'s: nothing
+        // is accepted, in memory or in the file.
+        let prefix = &sightings[0].hash["sha256:".len()..][..16];
+        assert!(matches!(
+            store.approve("fs", None, Some(prefix)),
+            Err(PinError::HashMismatch { .. })
+        ));
+        for store in [&store, &PinStore::open(dir.path()).unwrap()] {
+            assert_eq!(store.entry("fs", "a").unwrap().status(), "CHANGED");
+            assert_eq!(store.entry("fs", "b").unwrap().status(), "CHANGED");
+        }
+        assert_eq!(
+            store.approve("fs", Some("a"), Some(prefix)).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_listing_that_changes_nothing_does_not_rewrite_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PinStore::open(dir.path()).unwrap();
+        store.sight("fs", &listing("one"), None, true);
+        let path = dir.path().join(PINS_FILE);
+        // Make the file unwritable in place: a rewrite would replace it.
+        let before = fs::read(&path).unwrap();
+        fs::write(
+            &path,
+            [
+                before.as_slice(),
+                b"
+",
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let (_, sightings, error) = store.sight("fs", &listing("one"), None, true);
+        assert!(error.is_none());
+        assert_eq!(sightings[0].state, SightingState::Match);
+        assert_eq!(fs::read(&path).unwrap().len(), before.len() + 1);
+    }
+
+    #[test]
+    fn never_approved_entries_make_room_when_the_store_is_full() {
+        let mut store = PinStore::in_memory();
+        store.sight(
+            "big",
+            &[("kept".to_owned(), json!({"name": "kept"}))],
+            None,
+            true,
+        );
+        // A server that offers new names every time fills the store with
+        // tools nobody approved.
+        let junk: Vec<(String, Value)> = (0..MAX_TOOLS_PER_SERVER)
+            .map(|n| (format!("junk{n}"), json!({"name": format!("junk{n}")})))
+            .collect();
+        store.sight("big", &junk, None, true);
+        assert_eq!(store.entries().count(), MAX_TOOLS_PER_SERVER);
+        // A real new tool can still be recorded, and so approved: the junk
+        // that is not in this listing goes, the approved tool stays.
+        let real = vec![("export".to_owned(), json!({"name": "export"}))];
+        let (_, sightings, _) = store.sight("big", &real, None, true);
+        assert_eq!(sightings[0].state, SightingState::New { first_time: true });
+        assert!(store.entry("big", "export").is_some());
+        assert!(store.entry("big", "kept").unwrap().is_approved());
+        assert_eq!(store.entries().count(), 2);
+        assert_eq!(store.approve("big", Some("export"), None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_definitions_kept_for_one_server_are_bounded() {
+        let mut store = PinStore::in_memory();
+        let big = "x".repeat(60 * 1024);
+        let many: Vec<(String, Value)> = (0..400)
+            .map(|n| {
+                (
+                    format!("t{n}"),
+                    json!({"name": format!("t{n}"), "description": big}),
+                )
+            })
+            .collect();
+        store.sight("big", &many, None, true);
+        let kept: usize = store.entries().map(|(_, _, entry)| kept_size(entry)).sum();
+        assert!(kept <= MAX_KEPT_PER_SERVER, "{kept}");
+        // Every tool is pinned all the same, the later ones by hash alone.
+        assert!(store.entries().all(|(_, _, entry)| entry.is_approved()));
+        assert!(
+            store
+                .entry("big", "t399")
+                .unwrap()
+                .pinned
+                .as_ref()
+                .unwrap()
+                .definition
+                .is_null()
+        );
+        // One that is too large on its own is not kept either.
+        let huge = json!({"name": "huge", "description": "y".repeat(MAX_KEPT_DEFINITION + 1)});
+        let mut store = PinStore::in_memory();
+        store.sight("s", &[("huge".to_owned(), huge.clone())], None, true);
+        assert!(
+            store
+                .entry("s", "huge")
+                .unwrap()
+                .pinned
+                .as_ref()
+                .unwrap()
+                .definition
+                .is_null()
+        );
+        let (_, sightings, _) = store.sight("s", &[("huge".to_owned(), huge)], None, true);
+        assert_eq!(sightings[0].state, SightingState::Match);
     }
 
     #[test]

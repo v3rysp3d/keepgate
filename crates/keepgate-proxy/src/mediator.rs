@@ -49,11 +49,11 @@ const MAX_REPORTED_PINS: usize = 8192;
 
 /// Which `tools/list` result a set of tools came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Listing {
+pub(crate) enum Listing<'a> {
     /// The first page of a listing the client asked for.
     Fresh,
-    /// A later page of one (the request carried a cursor).
-    Continued,
+    /// A later page of one: the request carried this cursor.
+    Continued(&'a str),
     /// A listing keepgate asked for itself, after the server said its tools
     /// had changed.
     Probe,
@@ -100,9 +100,12 @@ pub struct Mediator {
     pins: Option<PinStore>,
     /// Tools the server last offered with a definition that is not approved.
     unapproved: HashMap<String, Unapproved>,
-    /// The listing the client is paging through began with no pins for this
-    /// server, so its tools are being pinned on trust.
-    first_sight: bool,
+    /// Set while the client is paging through the listing in which this
+    /// server was first seen: the cursor of the page that comes next. Only
+    /// a request for exactly that page is still first sight. Trust ends
+    /// with the listing's last page, so nothing a server offers later, by
+    /// whatever route, is pinned unseen.
+    first_sight_next: Option<String>,
     /// Pin findings already written to the log and to standard error, as
     /// (tool, digest), so a server that is listed often is reported once.
     pins_reported: HashSet<(String, String)>,
@@ -221,7 +224,7 @@ impl Mediator {
             last_call_seq: None,
             pins,
             unapproved: HashMap::new(),
-            first_sight: false,
+            first_sight_next: None,
             pins_reported: HashSet::new(),
         }
     }
@@ -1144,6 +1147,12 @@ impl Mediator {
                     json[DECISION_META_KEY_PATH[0]][DECISION_META_KEY_PATH[1]] = json!({
                         "limit": { "action": "truncate", "limit": cap.limit, "bytes": bytes, "max": cap.max }
                     });
+                    // Only the content can be cut. A result that is still
+                    // over the cap carries its bulk elsewhere (`_meta`,
+                    // say), and is refused below instead.
+                    if limits::json_len(&json) as u64 > cap.max + limits::CUT_ALLOWANCE {
+                        return None;
+                    }
                     serde_json::from_value::<CallToolResult>(json).ok()
                 })
             }
@@ -1299,7 +1308,7 @@ impl Mediator {
     /// Remove from a `tools/list` result the tools the policy denies
     /// outright and the tools whose definitions scan as an injection, and
     /// record what was hidden.
-    pub(crate) fn filter_tools(&mut self, result: &mut ListToolsResult, listing: Listing) {
+    pub(crate) fn filter_tools(&mut self, result: &mut ListToolsResult, listing: Listing<'_>) {
         if self.observe {
             // The listing is looked at, pinned and recorded as usual, and
             // passed on whole.
@@ -1309,7 +1318,7 @@ impl Mediator {
         }
     }
 
-    fn filter_listing(&mut self, result: &mut ListToolsResult, listing: Listing) {
+    fn filter_listing(&mut self, result: &mut ListToolsResult, listing: Listing<'_>) {
         let offered = result.tools.len();
         for tool in &result.tools {
             let compiled = ArgSchema::compile(&Value::Object((*tool.input_schema).clone()));
@@ -1343,7 +1352,7 @@ impl Mediator {
             .iter()
             .filter(|tool| !self.withheld.contains(tool.name.as_ref()))
             .collect();
-        self.check_pins(&pinnable, listing);
+        self.check_pins(&pinnable, listing, result.next_cursor.as_deref());
         let hide_unapproved = self.enforces_pins_by_hiding();
         let mut hidden = Vec::new();
         result.tools.retain(|tool| {
@@ -1380,23 +1389,39 @@ impl Mediator {
     /// server said its tools changed, against their pins. Nothing is passed
     /// to the client; a tool that changed is refused from here on.
     pub(crate) fn check_announced_tools(&mut self, tools: &[Tool]) {
+        // A first sight is the client's listing, never keepgate's own: a
+        // server that has no pins yet has nothing to be compared with, and
+        // one that is still being seen for the first time is left to the
+        // listing that is seeing it.
+        let Some(store) = self.pins.as_mut() else {
+            return;
+        };
+        if let Err(error) = store.reload() {
+            tracing::error!(%error, "the pin file could not be read again");
+        }
+        if self.first_sight_next.is_some() || !store.knows_server(&self.server) {
+            return;
+        }
         let scans = self.scanner.scans_definitions();
         let pinnable: Vec<&Tool> = tools
             .iter()
             .filter(|tool| !(scans && self.scanner.scan_definition(tool).0))
             .collect();
-        self.check_pins(&pinnable, Listing::Probe);
+        self.check_pins(&pinnable, Listing::Probe, None);
     }
 
     /// Compare the tools of a `tools/list` result with their pins: pin what
     /// is seen for the first time, note what changed, and record both.
-    fn check_pins(&mut self, tools: &[&Tool], listing: Listing) {
+    fn check_pins(&mut self, tools: &[&Tool], listing: Listing<'_>, next_cursor: Option<&str>) {
         let trust_first_sight = self.policy.pins().on_first_seen == FirstSeen::Trust;
         let trust_new = match listing {
+            // Trusted if the server has no pins at all.
             Listing::Fresh => None,
-            Listing::Continued => Some(self.first_sight),
-            // A probe pins on trust only what a first-sight listing would.
-            Listing::Probe => self.first_sight.then_some(true),
+            // Trusted only as the next page of the listing that was the
+            // first sight.
+            Listing::Continued(cursor) => Some(self.first_sight_next.as_deref() == Some(cursor)),
+            // What a server announces later is never pinned unseen.
+            Listing::Probe => Some(false),
         };
         let Some(store) = self.pins.as_mut() else {
             return;
@@ -1410,10 +1435,17 @@ impl Mediator {
         if let Some(error) = error {
             tracing::error!(%error, "tool pins could not be saved; they hold for this session only");
         }
-        if listing == Listing::Fresh {
-            self.first_sight = trusted;
-            // What is unapproved is what the server now offers.
-            self.unapproved.clear();
+        match listing {
+            Listing::Fresh => {
+                self.first_sight_next = next_cursor.filter(|_| trusted).map(str::to_owned);
+                // What is unapproved is what the server now offers.
+                self.unapproved.clear();
+            }
+            // The first-sight listing goes on to its next page, or ends.
+            Listing::Continued(_) if trusted => {
+                self.first_sight_next = next_cursor.map(str::to_owned);
+            }
+            Listing::Continued(_) | Listing::Probe => {}
         }
         let enforce = self.enforces_pins();
         let action = match (self.policy.pins().mode, self.policy.pins().on_change) {
@@ -1443,6 +1475,18 @@ impl Mediator {
                 SightingState::New { .. } => ("new", None, true),
                 SightingState::Changed { pinned, .. } => ("changed", Some(pinned), false),
             };
+            // The approved definition, offered beside another one under the
+            // same name: the name is unapproved, and this is not the
+            // definition to report or to wait for an approval of.
+            if pinned.as_deref() == Some(sighting.hash.as_str()) {
+                if enforce {
+                    self.unapproved.entry(sighting.tool).or_insert(Unapproved {
+                        hash: String::new(),
+                        new,
+                    });
+                }
+                continue;
+            }
             if enforce {
                 self.unapproved.insert(
                     sighting.tool.clone(),
