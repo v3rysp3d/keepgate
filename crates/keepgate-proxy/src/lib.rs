@@ -26,10 +26,11 @@
 //!   poisoned and changed tools removed; resources and prompts are scanned,
 //!   and so is the other text a server writes for a model or a person: its
 //!   JSON-RPC errors, its log and progress notifications, and the sampling
-//!   prompts and elicitations it asks the client to show. A request whose
-//!   id is already in use is refused, so an answer is only ever the answer
-//!   to one request. Everything else is forwarded as it is. [`Mediator`] holds that logic
-//!   and writes the audit log.
+//!   prompts and elicitations it asks the client to show. The result of a
+//!   task is mediated as the result of the call the task stands for. A
+//!   request whose id is already in use is refused, so an answer is only
+//!   ever the answer to one request. Everything else is forwarded as it
+//!   is. [`Mediator`] holds that logic and writes the audit log.
 //!
 //! Gateway mode, with several upstream servers behind one endpoint, will need
 //! keepgate to terminate the protocol and merge catalogues; that is a later
