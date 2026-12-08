@@ -1124,8 +1124,8 @@ async fn init_writes_a_policy_a_session_can_run_under_and_doctor_passes_it() {
     let out = stdout(&output);
     assert_eq!(output.status.code(), Some(0), "{out}\n{}", stderr(&output));
     for expected in [
-        "policy\n  ok   the policy compiles: 2 rule(s), 1 limit(s)",
-        "2 rule(s) are addressed to the server name `notes`",
+        "policy\n  ok   the policy compiles: 3 rule(s), 1 limit(s)",
+        "3 rule(s) are addressed to the server name `notes`",
         "audit log\n  ok   ",
         "the chain verifies",
         "4 tool(s) of `notes` are pinned",

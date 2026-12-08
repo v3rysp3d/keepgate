@@ -19,10 +19,13 @@
 //!   requests, responses, notifications, and requests the server makes of the
 //!   client. Nothing bypasses it, in either protocol era, because the relay
 //!   does not need to know which era is in use.
-//! * **Mediated at two points today.** `tools/call` requests are put to the
-//!   policy before they are forwarded, and `tools/list` results have denied
-//!   tools removed. Everything else is forwarded as it is. [`Mediator`] holds
-//!   that logic and writes the audit log.
+//! * **Mediated where it matters.** `tools/call` requests are put to the
+//!   pins, the policy, the scanners and the rate limits before they are
+//!   forwarded; their results are capped in size and scanned; `tools/list`
+//!   results are compared with the pinned definitions and have denied,
+//!   poisoned and changed tools removed; resources and prompts are scanned.
+//!   Everything else is forwarded as it is. [`Mediator`] holds that logic
+//!   and writes the audit log.
 //!
 //! Gateway mode, with several upstream servers behind one endpoint, will need
 //! keepgate to terminate the protocol and merge catalogues; that is a later

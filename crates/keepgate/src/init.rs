@@ -138,10 +138,13 @@ fn sort(tool: &Value) -> Sorted {
     Sorted { name, why_not }
 }
 
-/// The path-holding arguments the tools take, as JSON Pointers (`/path`,
-/// or `/paths/*` for a list), sorted.
+/// The arguments that hold paths, as JSON Pointers (`/path`, or `/paths/*`
+/// for a list), sorted: the ones the tools' schemas declare, and always
+/// `/path` and `/paths/*`, since a server's schemas may say nothing (some
+/// publish empty ones) and a pointer that names nothing matches nothing.
 fn path_pointers(tools: &[Value]) -> Vec<String> {
-    let mut pointers = std::collections::BTreeSet::new();
+    let mut pointers: std::collections::BTreeSet<String> =
+        ["/path".to_owned(), "/paths/*".to_owned()].into();
     for tool in tools {
         let Some(properties) = tool["inputSchema"]["properties"].as_object() else {
             continue;
@@ -285,9 +288,11 @@ pub(crate) fn starter_policy(
     }
 
     let pointers = path_pointers(tools);
-    if !pointers.is_empty() {
-        out.push_str("# Paths that hold credentials are refused whatever the tool.\n");
-    }
+    out.push_str(
+        "# Paths that hold credentials are refused whatever the tool, in the arguments\n\
+         # where a path is usually given. These rules read the argument as text: they\n\
+         # do not know what the server makes of `..` or a symbolic link.\n",
+    );
     for pointer in &pointers {
         let argument = pointer.trim_start_matches('/').trim_end_matches("/*");
         let _ = write!(
@@ -539,8 +544,10 @@ mod tests {
         let starter = starter(&hostile);
         let policy =
             Config::from_toml(&starter.text).unwrap_or_else(|e| panic!("{e}\n{}", starter.text));
-        // One allow rule, for the one tool with a plain reading name.
-        assert_eq!(policy.policy.rule_count(), 1);
+        // One allow rule, for the one tool with a plain reading name, and
+        // the two credential-path rules every starter has.
+        assert_eq!(policy.policy.rule_count(), 3);
+        assert!(!starter.text.contains("decision=\"allow\""));
         assert_eq!(decision(&policy, "list_x", json!({})), Decision::Allow);
         for name in ["*", "write_file", "anything_else", "read"] {
             assert_eq!(decision(&policy, name, json!({})), Decision::Ask, "{name}");
@@ -564,7 +571,15 @@ mod tests {
         )
         .unwrap();
         let policy = Config::from_toml(&starter.text).unwrap();
-        assert_eq!(policy.policy.rule_count(), 0);
+        // No allow rule; the credential-path rules are there all the same.
+        assert_eq!(policy.policy.rule_count(), 2);
+        let arguments = json!({"path": "/home/me/.ssh/id_rsa"});
+        let verdict = policy.policy.evaluate(&ToolCall {
+            server: "shell",
+            tool: "run",
+            arguments: &arguments,
+        });
+        assert_eq!(verdict.decision, Decision::Deny);
         assert_eq!(
             policy.state.dir, None,
             "the default state directory is not written"

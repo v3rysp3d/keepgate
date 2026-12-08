@@ -1461,15 +1461,16 @@ impl Mediator {
                 "ask" => "every call to it needs approval",
                 _ => "nothing is withheld (`[pins] mode = \"warn\"`)",
             };
+            // A warning, which `keepgate run` prints on standard error.
             if new {
-                eprintln!(
-                    "keepgate: {target} is a tool with no approved definition; {consequence}. \
-                     Review it with `keepgate pins diff {target}` and accept it with \
-                     `keepgate pins approve {target}`"
+                tracing::warn!(
+                    "{target} is a tool with no approved definition; {consequence}. Review it \
+                     with `keepgate pins diff {target}` and accept it with `keepgate pins \
+                     approve {target}`"
                 );
             } else {
-                eprintln!(
-                    "keepgate: the definition of {target} is not the one that was approved; \
+                tracing::warn!(
+                    "the definition of {target} is not the one that was approved; \
                      {consequence}. Review the change with `keepgate pins diff {target}` and \
                      accept it with `keepgate pins approve {target}`"
                 );
