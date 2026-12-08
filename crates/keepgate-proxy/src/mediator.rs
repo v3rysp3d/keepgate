@@ -3,12 +3,13 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::Arc,
     time::Instant,
 };
 
 use keepgate_audit::{Action, AuditLog, Event, Outcome};
 use keepgate_core::{Decision, ToolCall, digest_json};
-use keepgate_detect::schema::ArgSchema;
+use keepgate_detect::{classifier::Classifier, schema::ArgSchema};
 use keepgate_policy::{
     ApprovalChannel, AskFallback, FirstSeen, OversizeResult, PinChange, PinMode, Policy,
     SchemaMode, Verdict,
@@ -25,7 +26,7 @@ use crate::{
     limits::{self, Buckets},
     local::LocalApprovals,
     pins::{self, PinStore, SightingState},
-    scan::{ArgumentVerdict, Report, Scanner},
+    scan::{ArgumentVerdict, Model, Report, Scanner},
 };
 
 /// The `_meta` key under which a result carries keepgate's machine-readable
@@ -307,8 +308,30 @@ impl Mediator {
     /// environment variables named in `[scan.secrets] known_env`.
     #[must_use]
     pub fn with_known_secrets(mut self, secrets: Vec<(String, String)>) -> Self {
+        let classifier = self.scanner.classifier();
         self.scanner = Scanner::new(self.policy.scan().clone(), secrets);
+        self.scanner.set_classifier(classifier);
         self
+    }
+
+    /// Use this model for the second stage of injection scanning, where
+    /// the policy's `[scan.injection.classifier]` switches it on.
+    ///
+    /// The model is called from the relay's one loop and holds it while
+    /// it reads, so it must be local and bounded. Without one, a policy
+    /// that asks for the stage is served by the rules alone, and
+    /// [`Mediator::wants_classifier`] is how a caller finds that out
+    /// before it starts: `keepgate run` refuses to.
+    #[must_use]
+    pub fn with_classifier(mut self, classifier: Arc<dyn Classifier>) -> Self {
+        self.scanner.set_classifier(Some(Model(classifier)));
+        self
+    }
+
+    /// Whether the policy asks for the second stage of injection
+    /// scanning.
+    pub fn wants_classifier(&self) -> bool {
+        self.policy.scan().injection.classifier.is_some()
     }
 
     /// Use this directory for the `local` approval channel. Without it the
