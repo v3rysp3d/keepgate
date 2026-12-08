@@ -177,8 +177,42 @@ A rule fits a call when its `match` names the server and tool (glob patterns; ei
 | `path_within = ["/dir", …]` | is a string naming a path inside one of the directories |
 | `url_scheme_in = ["https", …]` | is a string that is a URL with one of the schemes |
 | `url_host_in = ["docs.rs", "*.github.com", …]` | is a string that is a URL whose host is listed (`*.x` matches subdomains, not `x`) |
+| `exists = true` | is there at all, whatever it is (`null`, `false` and `""` are there) |
+| `exists = false` | is not there |
 
-A pointer that does not resolve never matches.
+A pointer that names nothing never matches, except with `exists = false`.
+
+**Inside arrays: `*`.** A pointer segment that is exactly `*` stands for every element of an array, or every member of an object, so `/steps/*/type` names the `type` of each step and `/env/*` each value in `env`. The matcher then has several values to look at, and which of them must satisfy the operator depends on which way a match cuts:
+
+- Where a match **restricts** (the `args` of an `ask` or `deny` rule, the `unless` of an `allow` rule), **any one** value is enough.
+- Where a match **permits** (the `args` of an `allow` rule, the `unless` of an `ask` or `deny` rule), **every** value must satisfy it, and there must be at least one.
+
+So one bad element always meets a restriction and one good element never earns an allow, which is the same rule the "unclear" answers below follow. An element that lacks the member is not among the values. `exists` with a `*` asks whether any element has the member at all. A rule contributes its decision once however many elements match, and rules combine as always: the most severe wins.
+
+```toml
+# Deny a scripted run if any of its steps speaks or runs a command.
+[[rule]]
+id = "mc-no-chat-steps"
+match = { server = "mc", tool = "mc_run" }
+args = [{ pointer = "/steps/*/type", in = ["chat", "command"] }]
+decision = "deny"
+
+# Ask whenever JVM arguments are given at all, whatever they are.
+[[rule]]
+id = "mc-jvm-args"
+match = { server = "mc", tool = "mc_launch" }
+args = [{ pointer = "/jvm_args", exists = true }]
+decision = "ask"
+
+# Deny a batch read unless every path is inside the project.
+[[rule]]
+id = "fs-batch-inside-project"
+match = { server = "fs", tool = "read_multiple_files" }
+unless = [{ pointer = "/paths/*", path_within = ["/home/me/projects/app"] }]
+decision = "deny"
+```
+
+`keepgate policy explain` prints the elements a `*` matched at (`/steps/*/type matched at /steps/1/type`). A member whose name is literally `*` cannot be singled out; `*` matches it along with its siblings. `*` inside a longer segment (`/a*`) is not a wildcard.
 
 **Path and URL checks say "unclear".** They are lexical: they read the string and touch neither the filesystem nor the network. Paths are cleaned (`.`, `..`, empty parts, Unicode NFC) and compared with each root by component, so `/srv/app-secrets` is not inside `/srv/app`. When a value is one nobody can be sure about (a NUL byte, a relative path, `~`, `..` above the root, a UNC path or Windows device name, a URL with credentials or a backslash, a host written as `0x7f.1`), the answer is neither yes nor no. The rule's decision settles it in the safe direction: an unclear value never satisfies a rule that allows, and always satisfies a rule that asks or denies (and an unclear `unless` exception never lifts a restriction). They cannot see symbolic links, redirects, or where a hostname resolves to. See [SECURITY.md](SECURITY.md).
 

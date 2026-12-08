@@ -390,6 +390,8 @@ pub(crate) struct RawArgMatcher {
     pub(crate) url_host_in: Option<OneOrMany>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) url_scheme_in: Option<OneOrMany>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exists: Option<bool>,
 
     // Operators the policy format defines but this version cannot evaluate.
     // They are parsed so the error can say so, instead of "unknown field".

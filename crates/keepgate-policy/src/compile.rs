@@ -103,6 +103,9 @@ pub struct MatchedRule {
     pub decision: Decision,
     /// The rule's `reason`, if it has one.
     pub reason: Option<String>,
+    /// For each `args` matcher of the rule whose pointer has a `*`: the
+    /// pointer, and the places in this call's arguments it matched at.
+    pub matched_at: Vec<(String, Vec<String>)>,
 }
 
 /// The outcome of evaluating one call.
@@ -306,6 +309,17 @@ impl Policy {
                 id: rule.id.clone(),
                 decision: rule.decision,
                 reason: rule.reason.clone(),
+                matched_at: rule
+                    .args
+                    .iter()
+                    .filter(|matcher| matcher.is_wildcard())
+                    .map(|matcher| {
+                        (
+                            matcher.pointer().to_owned(),
+                            matcher.satisfied_at(call.arguments),
+                        )
+                    })
+                    .collect(),
             })
             .collect();
         let decision = matched

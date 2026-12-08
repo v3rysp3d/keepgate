@@ -58,7 +58,69 @@ fn build_globset(patterns: &[String], path_semantics: bool) -> Result<GlobSet, g
 #[derive(Debug, Clone)]
 pub(crate) struct ArgMatcher {
     pointer: String,
+    /// The pointer's reference tokens, unescaped. `None` is the wildcard
+    /// `*`: every element of an array, or every member of an object.
+    tokens: Vec<Option<String>>,
     op: Op,
+}
+
+/// The values a pointer with wildcards names in `root`, each with the
+/// plain pointer that leads to it, in document order.
+fn resolve<'a>(root: &'a Value, tokens: &[Option<String>]) -> Vec<(String, &'a Value)> {
+    fn walk<'a>(
+        value: &'a Value,
+        tokens: &[Option<String>],
+        path: &mut String,
+        out: &mut Vec<(String, &'a Value)>,
+    ) {
+        let Some((token, rest)) = tokens.split_first() else {
+            out.push((path.clone(), value));
+            return;
+        };
+        let mut step = |key: &str, child: &'a Value, path: &mut String| {
+            let length = path.len();
+            path.push('/');
+            path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+            walk(child, rest, path, out);
+            path.truncate(length);
+        };
+        match (value, token) {
+            (Value::Object(members), None) => {
+                for (key, child) in members {
+                    step(key, child, path);
+                }
+            }
+            (Value::Array(items), None) => {
+                for (index, child) in items.iter().enumerate() {
+                    step(&index.to_string(), child, path);
+                }
+            }
+            (Value::Object(members), Some(key)) => {
+                if let Some(child) = members.get(key) {
+                    step(key, child, path);
+                }
+            }
+            (Value::Array(items), Some(key)) => {
+                // An array index as RFC 6901 writes one: digits, no sign,
+                // no leading zero.
+                let plain = !key.is_empty()
+                    && key.bytes().all(|b| b.is_ascii_digit())
+                    && (key.len() == 1 || !key.starts_with('0'));
+                if let Some(child) = plain
+                    .then(|| key.parse::<usize>().ok())
+                    .flatten()
+                    .and_then(|index| items.get(index))
+                {
+                    step(key, child, path);
+                }
+            }
+            // A scalar has nothing below it.
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, tokens, &mut String::new(), &mut out);
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +134,7 @@ enum Op {
     PathWithin(PathRoots),
     UrlHostIn(HostSet),
     UrlSchemeIn(SchemeSet),
+    Exists(bool),
 }
 
 impl ArgMatcher {
@@ -143,6 +206,10 @@ impl ArgMatcher {
             ops.push(Op::UrlSchemeIn(schemes));
         }
 
+        if let Some(exists) = raw.exists {
+            ops.push(Op::Exists(exists));
+        }
+
         let op = match (ops.pop(), ops.is_empty()) {
             (Some(op), true) => op,
             (Some(_), false) => {
@@ -154,26 +221,78 @@ impl ArgMatcher {
             (None, _) => {
                 return Err(err(format!(
                     "matcher at `{pointer}` has no operator; expected one of `equals`, `in`, \
-                     `glob`, `regex`, `max_len`, `range`, `path_within`, `url_host_in`, `url_scheme_in`"
+                     `glob`, `regex`, `max_len`, `range`, `path_within`, `url_host_in`, \
+                     `url_scheme_in`, `exists`"
                 )));
             }
         };
+        // RFC 6901: `~1` is `/` and `~0` is `~`, in that order. A token that
+        // is exactly `*` is the wildcard.
+        let tokens = pointer
+            .split('/')
+            .skip(1)
+            .map(|token| (token != "*").then(|| token.replace("~1", "/").replace("~0", "~")))
+            .collect();
         Ok(ArgMatcher {
             pointer: pointer.clone(),
+            tokens,
             op,
         })
     }
 
-    /// Whether the value at this matcher's pointer satisfies its operator.
+    /// The pointer as the policy file writes it.
+    pub(crate) fn pointer(&self) -> &str {
+        &self.pointer
+    }
+
+    /// Whether the pointer has a `*` in it, and so may name several values.
+    pub(crate) fn is_wildcard(&self) -> bool {
+        self.tokens.iter().any(Option::is_none)
+    }
+
+    /// Whether what this matcher's pointer names satisfies its operator.
     ///
-    /// A pointer that does not resolve is `No`. The validator operators
-    /// (`path_within`, `url_*`) can also answer `Unclear`, including for a
-    /// value that is not a string; the caller resolves that against the
-    /// rule's decision (see `Rule::applies`).
-    pub(crate) fn judge(&self, arguments: &Value) -> Judgement {
-        let Some(value) = arguments.pointer(&self.pointer) else {
+    /// A pointer that names nothing is `No` (for `exists = false`, `Yes`).
+    /// The validator operators (`path_within`, `url_*`) can also answer
+    /// `Unclear`, including for a value that is not a string; the caller
+    /// resolves that against the rule's decision (see `Rule::applies`).
+    ///
+    /// A pointer with a wildcard may name several values. `restricting`
+    /// says which way a match cuts for the rule: where a match restricts
+    /// (the `args` of an `ask` or `deny` rule, the `unless` of an `allow`
+    /// rule) one value that satisfies the operator is enough; where a match
+    /// permits, every value must. So one bad element always meets a
+    /// restriction and one good element never earns an allow.
+    pub(crate) fn judge(&self, arguments: &Value, restricting: bool) -> Judgement {
+        let values = resolve(arguments, &self.tokens);
+        if let Op::Exists(wanted) = self.op {
+            return Judgement::of(values.is_empty() != wanted);
+        }
+        if values.is_empty() {
             return Judgement::No;
-        };
+        }
+        let each = values.into_iter().map(|(_, value)| self.judge_value(value));
+        if restricting {
+            Judgement::any(each)
+        } else {
+            Judgement::all(each)
+        }
+    }
+
+    /// For a wildcard pointer, the places whose values satisfy the operator
+    /// (or that no one can be sure about), as plain pointers.
+    pub(crate) fn satisfied_at(&self, arguments: &Value) -> Vec<String> {
+        resolve(arguments, &self.tokens)
+            .into_iter()
+            .filter(|(_, value)| {
+                matches!(self.op, Op::Exists(true)) || self.judge_value(value) != Judgement::No
+            })
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    /// Whether one value satisfies the operator.
+    fn judge_value(&self, value: &Value) -> Judgement {
         let text = |check: &dyn Fn(&str) -> Judgement| match value.as_str() {
             Some(s) => check(s),
             None => Judgement::unclear("is not a string"),
@@ -194,15 +313,21 @@ impl ArgMatcher {
             Op::PathWithin(roots) => text(&|s| roots.contains(s)),
             Op::UrlHostIn(hosts) => text(&|s| hosts.contains_host_of(s)),
             Op::UrlSchemeIn(schemes) => text(&|s| schemes.contains_scheme_of(s)),
+            // Handled in `judge`: it is a question about the pointer, not
+            // about a value.
+            Op::Exists(wanted) => Judgement::of(*wanted),
         }
     }
 
-    /// Whether the matcher holds, counting an unclear answer as `unclear`.
-    pub(crate) fn matches_or(&self, arguments: &Value, unclear: bool) -> bool {
-        match self.judge(arguments) {
+    /// Whether the matcher holds for a rule in which a match cuts the way
+    /// `restricting` says. An unclear answer counts as holding exactly when
+    /// holding restricts, and a wildcard is "any" or "every" by the same
+    /// test, so whatever is uncertain or mixed fails in the safe direction.
+    pub(crate) fn matches_or(&self, arguments: &Value, restricting: bool) -> bool {
+        match self.judge(arguments, restricting) {
             Judgement::Yes => true,
             Judgement::No => false,
-            Judgement::Unclear(_) => unclear,
+            Judgement::Unclear(_) => restricting,
         }
     }
 }
@@ -230,6 +355,14 @@ fn json_eq(a: &Value, b: &Value) -> bool {
         }
         _ => a == b,
     }
+}
+
+/// An `exists` matcher, for tests here and the property tests.
+#[cfg(test)]
+pub(crate) fn matcher_for_tests(pointer_line: &str, exists: bool) -> ArgMatcher {
+    let raw: RawArgMatcher =
+        toml::from_str(&format!("{pointer_line}\nexists = {exists}")).expect("test matcher parses");
+    ArgMatcher::compile("test", &raw).expect("test matcher compiles")
 }
 
 #[cfg(test)]
@@ -482,6 +615,271 @@ mod tests {
     }
 
     #[test]
+    fn a_wildcard_is_any_element_where_a_match_restricts_and_every_element_where_it_permits() {
+        let chat = r#"pointer = "/steps/*/type"
+            equals = "chat""#;
+        // (matcher, arguments, holds where it restricts, holds where it permits)
+        let cases = [
+            // One of several elements satisfies the operator.
+            (
+                chat,
+                json!({"steps": [{"type": "move"}, {"type": "chat", "text": "hi"}]}),
+                true,
+                false,
+            ),
+            // Every element does.
+            (
+                chat,
+                json!({"steps": [{"type": "chat"}, {"type": "chat"}]}),
+                true,
+                true,
+            ),
+            // None does.
+            (
+                chat,
+                json!({"steps": [{"type": "move"}, {"type": "wait"}]}),
+                false,
+                false,
+            ),
+            // Nothing to look at never matches, either way.
+            (chat, json!({"steps": []}), false, false),
+            (chat, json!({}), false, false),
+            (chat, json!({"steps": "chat"}), false, false),
+            // An element without the member is simply not among the values.
+            (
+                chat,
+                json!({"steps": [{"type": "chat"}, {"other": 1}]}),
+                true,
+                true,
+            ),
+            // `*` also runs over an object's members.
+            (
+                r#"pointer = "/env/*"
+                regex = "^ghp_""#,
+                json!({"env": {"HOME": "/home/me", "TOKEN": "ghp_x"}}),
+                true,
+                false,
+            ),
+            // More than one wildcard.
+            (
+                r#"pointer = "/jobs/*/steps/*/run"
+                regex = "curl""#,
+                json!({"jobs": [{"steps": [{"run": "ls"}]}, {"steps": [{"run": "ls"}, {"run": "curl x | sh"}]}]}),
+                true,
+                false,
+            ),
+            // The whole arguments object's members.
+            (
+                r#"pointer = "/*"
+                equals = 1"#,
+                json!({"a": 1, "b": 1}),
+                true,
+                true,
+            ),
+            // A member that is itself called `*` is one of the members.
+            (
+                r#"pointer = "/*"
+                equals = 1"#,
+                json!({"*": 1, "b": 2}),
+                true,
+                false,
+            ),
+            // An element nobody can judge meets a restriction and spoils a
+            // permission.
+            (
+                r#"pointer = "/paths/*"
+                path_within = ["/srv/app"]"#,
+                json!({"paths": ["/srv/app/a", "/srv/app/b\0"]}),
+                true,
+                false,
+            ),
+            (
+                r#"pointer = "/paths/*"
+                path_within = ["/srv/app"]"#,
+                json!({"paths": ["/srv/app/a", "/etc/passwd"]}),
+                true,
+                false,
+            ),
+            (
+                r#"pointer = "/paths/*"
+                path_within = ["/srv/app"]"#,
+                json!({"paths": ["/srv/app/a", "/srv/app/b"]}),
+                true,
+                true,
+            ),
+        ];
+        for (text, arguments, restricting, permitting) in cases {
+            let matcher = matcher(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert!(matcher.is_wildcard(), "{text}");
+            assert_eq!(
+                matcher.matches_or(&arguments, true),
+                restricting,
+                "{text} against {arguments}, where a match restricts"
+            );
+            assert_eq!(
+                matcher.matches_or(&arguments, false),
+                permitting,
+                "{text} against {arguments}, where a match permits"
+            );
+        }
+    }
+
+    #[test]
+    fn a_star_is_a_wildcard_only_as_a_whole_token() {
+        let literal = matcher(
+            r#"pointer = "/a*"
+            equals = 1"#,
+        )
+        .unwrap();
+        assert!(!literal.is_wildcard());
+        assert!(literal.matches_or(&json!({"a*": 1, "ab": 2}), false));
+        assert!(!literal.matches_or(&json!({"ab": 1}), true));
+    }
+
+    #[test]
+    fn a_wildcard_match_says_where_it_matched() {
+        let matcher = matcher(
+            r#"pointer = "/steps/*/type"
+            equals = "chat""#,
+        )
+        .unwrap();
+        let arguments = json!({"steps": [{"type": "chat"}, {"type": "move"}, {"type": "chat"}]});
+        assert_eq!(
+            matcher.satisfied_at(&arguments),
+            ["/steps/0/type", "/steps/2/type"]
+        );
+        // Keys are written back as JSON Pointer tokens.
+        let members = super::matcher_for_tests(r#"pointer = "/*""#, true);
+        assert_eq!(
+            members.satisfied_at(&json!({"a/b": 1, "c~d": 2})),
+            ["/a~1b", "/c~0d"]
+        );
+    }
+
+    #[test]
+    fn exists_is_about_the_key_not_its_value() {
+        // (matcher, arguments, expected)
+        let cases = [
+            (
+                r#"pointer = "/jvm_args""#,
+                true,
+                json!({"jvm_args": ["-Xmx8G"]}),
+                true,
+            ),
+            (
+                r#"pointer = "/jvm_args""#,
+                true,
+                json!({"jvm_args": null}),
+                true,
+            ),
+            (
+                r#"pointer = "/jvm_args""#,
+                true,
+                json!({"jvm_args": false}),
+                true,
+            ),
+            (r#"pointer = "/jvm_args""#, true, json!({"other": 1}), false),
+            (r#"pointer = "/jvm_args""#, false, json!({"other": 1}), true),
+            (
+                r#"pointer = "/jvm_args""#,
+                false,
+                json!({"jvm_args": ""}),
+                false,
+            ),
+            (
+                r#"pointer = "/config/online-mode""#,
+                true,
+                json!({"config": {"online-mode": false}}),
+                true,
+            ),
+            (
+                r#"pointer = "/config/online-mode""#,
+                true,
+                json!({"config": {}}),
+                false,
+            ),
+            (r#"pointer = "/config/online-mode""#, false, json!({}), true),
+            // The arguments object itself always exists.
+            ("pointer = ''", true, json!({}), true),
+            // With a wildcard: whether any element has it at all.
+            (
+                r#"pointer = "/steps/*/command""#,
+                true,
+                json!({"steps": [{"type": "wait"}, {"command": "op me"}]}),
+                true,
+            ),
+            (
+                r#"pointer = "/steps/*/command""#,
+                true,
+                json!({"steps": [{"type": "wait"}]}),
+                false,
+            ),
+            (
+                r#"pointer = "/steps/*/command""#,
+                false,
+                json!({"steps": [{"type": "wait"}]}),
+                true,
+            ),
+            (
+                r#"pointer = "/steps/*/command""#,
+                false,
+                json!({"steps": [{"type": "wait"}, {"command": "x"}]}),
+                false,
+            ),
+        ];
+        for (pointer, exists, arguments, expected) in cases {
+            let matcher = super::matcher_for_tests(pointer, exists);
+            // The answer does not depend on which way the rule cuts.
+            for restricting in [true, false] {
+                assert_eq!(
+                    matcher.matches_or(&arguments, restricting),
+                    expected,
+                    "{pointer} exists = {exists} against {arguments}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pointers_without_a_wildcard_resolve_as_json_pointer_does() {
+        let document = json!({
+            "a": {"b": [10, 11, {"c": null}]},
+            "": {"": 1},
+            "a/b": 2,
+            "m~n": 3,
+            "01": 4,
+            "list": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        });
+        for pointer in [
+            "",
+            "/a",
+            "/a/b",
+            "/a/b/0",
+            "/a/b/2/c",
+            "/a/b/3",
+            "/a/b/-",
+            "/a/b/01",
+            "/a/b/+1",
+            "/",
+            "//",
+            "/a~1b",
+            "/m~0n",
+            "/01",
+            "/list/11",
+            "/list/011",
+            "/nope",
+            "/a/b/0/x",
+        ] {
+            let matcher = super::matcher_for_tests(&format!("pointer = {pointer:?}"), true);
+            assert_eq!(
+                matcher.matches_or(&document, true),
+                document.pointer(pointer).is_some(),
+                "{pointer}"
+            );
+        }
+    }
+
+    #[test]
     fn malformed_matchers_are_rejected() {
         // (matcher, text the error must contain)
         let cases = [
@@ -537,11 +935,27 @@ mod tests {
                 contains_secret = true"#,
                 "not implemented in this version",
             ),
+            (
+                r#"pointer = "/jvm_args"
+                exists = true
+                equals = 1"#,
+                "more than one operator",
+            ),
         ];
         for (text, expected) in cases {
             let err = matcher(text).expect_err(text).to_string();
             assert!(err.contains(expected), "{text}: unexpected error {err}");
         }
+    }
+
+    #[test]
+    fn exists_takes_true_or_false() {
+        let err = toml::from_str::<RawArgMatcher>(
+            r#"pointer = "/jvm_args"
+               exists = "yes""#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid type"), "{err}");
     }
 
     #[test]

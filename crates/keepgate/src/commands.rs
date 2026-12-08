@@ -779,6 +779,20 @@ fn explain(policy: &Policy, call: &CallSpec) -> String {
             }
         }
         let _ = writeln!(out);
+        // A pointer with `*` in it: say which elements it matched at.
+        for (pointer, places) in &rule.matched_at {
+            const SHOWN: usize = 6;
+            let mut listed = places
+                .iter()
+                .take(SHOWN)
+                .map(|place| printable(place, 120))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if places.len() > SHOWN {
+                let _ = write!(listed, " and {} more", places.len() - SHOWN);
+            }
+            let _ = writeln!(out, "             {pointer} matched at {listed}");
+        }
     }
     if let Some(reason) = verdict.reason() {
         let _ = writeln!(out, "reason: {reason}");
@@ -931,6 +945,50 @@ mod tests {
         assert!(
             both.contains("limit 1: ") && both.contains("limit gh: 1/s (burst 1) per tool"),
             "{both}"
+        );
+    }
+
+    #[test]
+    fn explain_says_which_elements_a_wildcard_matched() {
+        let policy = Config::from_toml(
+            r#"
+            version = 1
+            [defaults]
+            decision = "allow"
+            [[rule]]
+            id = "mc-no-chat"
+            match = { server = "mc", tool = "mc_run" }
+            args = [{ pointer = "/steps/*/type", in = ["chat", "command"] }]
+            decision = "deny"
+            reason = "scripted runs may not speak or run commands"
+            [[rule]]
+            id = "mc-jvm-args-ask"
+            match = { server = "mc" }
+            args = [{ pointer = "/jvm_args", exists = true }]
+            decision = "ask"
+            "#,
+        )
+        .unwrap()
+        .policy;
+        let explain_call = |call: &str| explain(&policy, &serde_json::from_str(call).unwrap());
+        let out = explain_call(
+            r#"{"server":"mc","tool":"mc_run","arguments":{"jvm_args":[],"steps":[{"type":"move"},{"type":"chat","text":"hi"},{"type":"command","command":"op x"}]}}"#,
+        );
+        assert_eq!(
+            out,
+            "decision: deny\n\
+             \x20 matched  mc-no-chat       deny   <- wins (deny > ask)\n\
+             \x20            /steps/*/type matched at /steps/1/type, /steps/2/type\n\
+             \x20 matched  mc-jvm-args-ask  ask  \n\
+             reason: scripted runs may not speak or run commands\n"
+        );
+        // No such step, no such key: neither rule applies.
+        let out = explain_call(
+            r#"{"server":"mc","tool":"mc_run","arguments":{"steps":[{"type":"move"}]}}"#,
+        );
+        assert!(
+            out.starts_with("decision: allow\n  no rule matched"),
+            "{out}"
         );
     }
 
