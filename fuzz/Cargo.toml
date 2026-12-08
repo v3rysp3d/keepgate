@@ -53,6 +53,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "relay_ids"
+path = "fuzz_targets/relay_ids.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "relay_catalog"
 path = "fuzz_targets/relay_catalog.rs"
 test = false

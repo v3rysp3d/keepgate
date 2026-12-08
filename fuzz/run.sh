@@ -40,6 +40,8 @@ for target in "$@"; do
         normalize | injection | secrets) dict=text max_len=4096 ;;
         policy_toml) dict=toml max_len=4096 ;;
         relay_wire) dict=json max_len=8192 ;;
+        # Two bytes a move: a session of a few hundred is long enough.
+        relay_ids) dict=json max_len=512 ;;
         *) dict=json max_len=4096 ;;
     esac
     workers=()

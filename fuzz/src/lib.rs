@@ -1,12 +1,17 @@
 //! Shared helpers for the fuzz targets: a relay between in-memory pipes
 //! that is fed a script of byte chunks, and small JSON utilities.
 
-use std::{cell::RefCell, collections::HashMap, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use keepgate_policy::{Config, Policy};
 use keepgate_proxy::{ClosedBy, Mediator, RelayError, relay_streams};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 /// A made-up secret the gateway is told about in the targets that check
 /// redaction. Its JSON spelling is itself, so it can be looked for in raw
@@ -71,6 +76,46 @@ async fn settle() {
 ///
 /// Panics if the relay does not finish, which is a hang.
 pub fn exchange(mediator: Mediator, script: &[(Side, &[u8])]) -> Exchange {
+    let mut whole = Exchange::default();
+    for step in exchange_steps(mediator, script) {
+        whole.to_client.extend(step.to_client);
+        whole.to_server.extend(step.to_server);
+    }
+    whole
+}
+
+/// Read `from` to its end into `into`, as it comes.
+async fn collect(mut from: impl AsyncRead + Unpin, into: Arc<Mutex<Vec<u8>>>) {
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match from.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => into
+                .lock()
+                .expect("no reader panics while holding the buffer")
+                .extend_from_slice(&chunk[..read]),
+        }
+    }
+}
+
+/// Take what has been collected so far.
+fn drain(buffer: &Mutex<Vec<u8>>) -> Vec<u8> {
+    std::mem::take(
+        &mut *buffer
+            .lock()
+            .expect("no reader panics while holding the buffer"),
+    )
+}
+
+/// As [`exchange`], but what came out of each end is returned apart for
+/// each chunk of the script: element `i` is what the relay wrote in answer
+/// to chunk `i`, and the last element (one more than there are chunks) is
+/// what it wrote once both sides had closed. The runtime has one thread
+/// and the relay is run until it can go no further after every chunk, so
+/// which chunk a message answers does not depend on scheduling.
+///
+/// Panics if the relay does not finish, which is a hang.
+pub fn exchange_steps(mediator: Mediator, script: &[(Side, &[u8])]) -> Vec<Exchange> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -87,18 +132,13 @@ pub fn exchange(mediator: Mediator, script: &[(Side, &[u8])]) -> Exchange {
             tokio::io::split(relay_up),
             mediator,
         ));
-        let (mut client_read, mut client_write) = tokio::io::split(client_end);
-        let (mut server_read, mut server_write) = tokio::io::split(server_end);
-        let to_client = tokio::spawn(async move {
-            let mut out = Vec::new();
-            let _ = client_read.read_to_end(&mut out).await;
-            out
-        });
-        let to_server = tokio::spawn(async move {
-            let mut out = Vec::new();
-            let _ = server_read.read_to_end(&mut out).await;
-            out
-        });
+        let (client_read, mut client_write) = tokio::io::split(client_end);
+        let (server_read, mut server_write) = tokio::io::split(server_end);
+        let to_client = Arc::new(Mutex::new(Vec::new()));
+        let to_server = Arc::new(Mutex::new(Vec::new()));
+        let client_reader = tokio::spawn(collect(client_read, Arc::clone(&to_client)));
+        let server_reader = tokio::spawn(collect(server_read, Arc::clone(&to_server)));
+        let mut steps = Vec::with_capacity(script.len() + 1);
 
         for (side, bytes) in script {
             let writer = match side {
@@ -109,6 +149,10 @@ pub fn exchange(mediator: Mediator, script: &[(Side, &[u8])]) -> Exchange {
             let _ = writer.write_all(bytes).await;
             let _ = writer.flush().await;
             settle().await;
+            steps.push(Exchange {
+                to_client: drain(&to_client),
+                to_server: drain(&to_server),
+            });
         }
         let _ = client_write.shutdown().await;
         drop(client_write);
@@ -123,18 +167,19 @@ pub fn exchange(mediator: Mediator, script: &[(Side, &[u8])]) -> Exchange {
             Ok(Err(join)) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
             Ok(_) => {}
         }
-        let to_client = tokio::time::timeout(HANG, to_client)
+        tokio::time::timeout(HANG, client_reader)
             .await
             .expect("the client's pipe closes")
             .expect("the client's reader does not panic");
-        let to_server = tokio::time::timeout(HANG, to_server)
+        tokio::time::timeout(HANG, server_reader)
             .await
             .expect("the server's pipe closes")
             .expect("the server's reader does not panic");
-        Exchange {
-            to_client,
-            to_server,
-        }
+        steps.push(Exchange {
+            to_client: drain(&to_client),
+            to_server: drain(&to_server),
+        });
+        steps
     })
 }
 
@@ -164,6 +209,20 @@ pub fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
         Value::String(text) => out.push(text),
         Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
         Value::Object(members) => members.values().for_each(|member| strings(member, out)),
+        _ => {}
+    }
+}
+
+/// Every member name in `value`, depth first.
+pub fn names<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| names(item, out)),
+        Value::Object(members) => {
+            for (name, member) in members {
+                out.push(name);
+                names(member, out);
+            }
+        }
         _ => {}
     }
 }

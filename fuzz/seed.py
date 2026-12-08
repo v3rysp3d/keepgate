@@ -275,6 +275,36 @@ def main() -> int:
         for line in unreadable:
             put("relay_wire", bytes([selector]) + line)
 
+    # Sessions whose ids collide: pairs of (move, id and shape), as
+    # fuzz_targets/relay_ids.rs reads them. Each is one of the ways an
+    # answer could be taken for the answer to another request.
+    def ids(*moves: tuple[int, int, int]) -> bytes:
+        return bytes(b for move, ident, shape in moves for b in (move, ident | shape << 3))
+
+    CALL, ASK, READ, PROMPT, LIST, PING, OTHER, CANCEL, APPROVE, DECLINE = range(10)
+    REPLY, RESULT, ERROR, SAMPLE, LOG, CHANGED = range(10, 16)
+    collisions = [
+        # `ping` under the id of a call in flight, then the call's result.
+        ids((CALL, 0, 0), (PING, 0, 0), (RESULT, 0, 7)),
+        # The same under another spelling, answered under each.
+        ids((CALL, 0, 0), (PING, 1, 0), (RESULT, 1, 0), (RESULT, 0, 0)),
+        ids((CALL, 1, 0), (OTHER, 6, 0), (RESULT, 2, 7), (RESULT, 7, 3)),
+        # A second mediated request, of another kind.
+        ids((CALL, 3, 0), (READ, 4, 0), (RESULT, 3, 1), (PROMPT, 3, 0), (RESULT, 4, 2)),
+        # Cancelled, reused, then the late answer; and the id free again.
+        ids((CALL, 0, 0), (CANCEL, 0, 0), (PING, 0, 0), (RESULT, 0, 7), (PING, 0, 0), (RESULT, 0, 6)),
+        # A call held for approval, its id taken, then approved.
+        ids((ASK, 0, 0), (PING, 0, 0), (APPROVE, 0, 0), (RESULT, 0, 0), (DECLINE, 0, 0)),
+        # A listing, an error, and the server's own requests and messages
+        # under the ids the client is using.
+        ids((LIST, 5, 0), (SAMPLE, 5, 0), (REPLY, 5, 0), (RESULT, 5, 4), (CALL, 5, 0), (ERROR, 5, 0)),
+        ids((READ, 0, 0), (LOG, 0, 0), (CHANGED, 0, 0), (SAMPLE, 0, 1), (RESULT, 0, 5)),
+        ids((PROMPT, 3, 0), (RESULT, 3, 0), (RESULT, 3, 2)),
+    ]
+    for selector in range(16):
+        for moves in collisions:
+            put("relay_ids", bytes([selector]) + moves)
+
     # Audit logs: raw (never valid, which is the point of half the target)
     # and as records for the target to reseal.
     lines = "".join(compact(record) + "\n" for record in AUDIT_RECORDS)

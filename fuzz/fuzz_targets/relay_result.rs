@@ -10,8 +10,9 @@
 //! - no text the client is given holds the known secret, as written or in
 //!   base64 or hex, and a second scan of that text finds no secret of any
 //!   provider format either. "Text" is what the scanners claim to cover:
-//!   text content blocks, embedded text resources, every string value of
-//!   the structured content, resource text and prompt message text;
+//!   text content blocks, embedded text resources, every string value and
+//!   member name of the structured content and of the result's `_meta`,
+//!   resource text and prompt message text;
 //! - with a size cap and the scanners off, no result passed on is larger
 //!   than the cap plus the allowance for the notice.
 
@@ -21,7 +22,9 @@ use keepgate_detect::{
     encoding::{base64_encode, hex_encode},
     secrets::SecretScanner,
 };
-use keepgate_fuzz::{KNOWN_SECRET, Side, exchange, messages, policy, split_selector, strings};
+use keepgate_fuzz::{
+    KNOWN_SECRET, Side, exchange, messages, names, policy, split_selector, strings,
+};
 use keepgate_proxy::Mediator;
 use libfuzzer_sys::fuzz_target;
 use serde_json::{Value, json};
@@ -94,6 +97,12 @@ fn covered<'a>(result: &'a Value, out: &mut Vec<&'a str>) {
     }
     if let Some(structured) = result.get("structuredContent") {
         strings(structured, out);
+        names(structured, out);
+    }
+    // For secrets only: `_meta` is not scored for injection.
+    if let Some(meta) = result.get("_meta") {
+        strings(meta, out);
+        names(meta, out);
     }
     for item in result
         .get("contents")
