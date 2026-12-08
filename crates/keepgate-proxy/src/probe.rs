@@ -40,7 +40,9 @@ const MAX_PAGES: usize = 256;
 /// The process group a probed server was started as the leader of. When it
 /// goes, everything still in the group is killed: a server started through
 /// a shell or a runner (`sh -c`, `npx`, `uvx`, `docker`) is a grandchild,
-/// and killing the child alone would leave it running.
+/// and killing the child alone would leave it running. Only read on Unix:
+/// on Windows only the process that was started is stopped.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct Group(Option<u32>);
 
 impl Drop for Group {
