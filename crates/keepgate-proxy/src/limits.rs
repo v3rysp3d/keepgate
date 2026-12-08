@@ -99,7 +99,9 @@ impl Buckets {
                 drawn.push((key, level));
             } else {
                 let wait = (1.0 - level) * rate.per.as_secs_f64() / f64::from(rate.count);
-                let retry_after = Duration::from_secs_f64(wait.max(0.0));
+                // A period of centuries makes a wait no `Duration` holds.
+                let retry_after =
+                    Duration::try_from_secs_f64(wait.max(0.0)).unwrap_or(Duration::MAX);
                 if refusal
                     .as_ref()
                     .is_none_or(|worst| retry_after > worst.retry_after)
@@ -285,6 +287,22 @@ mod tests {
             assert!(buckets.take(limits.iter(), "t", much_later).is_ok());
         }
         assert!(buckets.take(limits.iter(), "t", much_later).is_err());
+    }
+
+    /// A period as long as the format can write. The wait until the next
+    /// token is then longer than a `Duration` can hold, and working it out
+    /// used to panic on the first refused call.
+    #[test]
+    fn the_longest_period_there_is_refuses_without_panicking() {
+        let limits = limits("[[limit]]\nrate = \"1/18446744073709551615s\"");
+        let mut buckets = Buckets::default();
+        let now = Instant::now();
+        assert!(buckets.take(limits.iter(), "t", now).is_ok());
+        let refusal = buckets.take(limits.iter(), "t", now).unwrap_err();
+        assert!(refusal.retry_after > Duration::from_secs(u64::MAX / 2));
+        // A day later the bucket is as good as empty still.
+        let later = now + Duration::from_secs(86_400);
+        assert!(buckets.take(limits.iter(), "t", later).is_err());
     }
 
     #[test]
