@@ -170,20 +170,27 @@ claude-code, project scope: /home/me/project/.mcp.json
       - npx -y @modelcontextprotocol/server-github
       + keepgate run --config /home/me/.config/keepgate/policies/github.toml --server github --inherit-env GITHUB_TOKEN -- npx -y @modelcontextprotocol/server-github
       env: GITHUB_TOKEN (names only; passed on to the server with --inherit-env)
-      policy: /home/me/.config/keepgate/policies/github.toml (would be written from the server's tool list)
+      policy: /home/me/.config/keepgate/policies/github.toml (not there yet)
+      probe: --write --probe RUNS the command on the `-` line, as you, in /home/me/project, to write the policy from its tool list. Not started, the policy asks a person about every call
   `db` (stdio): would be put behind keepgate
       - npx -y some-db-server --api-key … postgres://…@db.example.com/prod?…
       + keepgate run --config /home/me/.config/keepgate/policies/db.toml --server db -- npx -y some-db-server --api-key … postgres://…@db.example.com/prod?…
-      policy: /home/me/.config/keepgate/policies/db.toml (would be written from the server's tool list)
+      policy: /home/me/.config/keepgate/policies/db.toml (not there yet)
+      probe: --write --probe RUNS the command on the `-` line, as you, in /home/me/project, to write the policy from its tool list. Not started, the policy asks a person about every call
   `sentry` (http): not covered: keepgate cannot stand in front of a server reached over the network until gateway mode, so its calls do not pass through keepgate
-Nothing was changed (a dry run). 2 server(s) would be put behind keepgate; run this again with --write. Each file is backed up first.
+Nothing was changed (a dry run). 2 server(s) would be put behind keepgate; run this again with --write, with the client closed. Each file is backed up first.
+--write starts no server by itself. With --probe it runs the 2 command(s) marked above, once each, to ask for their tools; at a terminal without --probe it asks about each first. Only allow commands you would run yourself: a project's configuration comes with the project. Arguments that could hold a secret are shown as …; --show-args shows every command in full.
 ```
 
-With `--write` it copies each file to `<file>.keepgate-backup-<time>`, starts each stdio server once to write it a starter policy like the one above (`--no-probe` skips that and writes a policy that asks about everything), and replaces the `command` and `args` of each entry, leaving every other byte of the file as it was. Each name in an entry's `env` is passed on with `--inherit-env`. A server already behind keepgate is left alone. Values of `env` and `headers` are never printed, and command lines are printed without the secrets in them.
+With `--write` it copies each file to `<file>.keepgate-backup-<time>`, writes a policy for each stdio server, and replaces the `command` and `args` of each entry, leaving every other byte of the file as it was. Each name in an entry's `env` is passed on with `--inherit-env`. A server already behind keepgate is left alone. Close the client first.
 
-`keepgate init --client <name> --undo --write` puts the original entries back. The original command is what follows `--` in the entry, so this needs neither the backup nor anything keepgate stored.
+**A configuration is not trusted, and `--write` runs nothing in it unless you say so.** A project's `.mcp.json` comes with the repository, and writing a policy from a server's tool list means starting the server. So: `--probe` starts each server once (the dry run shows the commands); at a terminal without it you are asked about each, with the command in front of you; anywhere else, or with `--no-probe`, nothing is started and the server gets a policy that asks a person about every call. A server the client has disabled is never started, and one that belongs to another project (Claude Code's local scope) is started in that project's directory or not at all.
 
-`keepgate doctor --client <name>` reports each server as routed through keepgate or not, and for the ones that are, checks that the policy exists and compiles, that the server's command can be found and that nothing in the entry's `env` is withheld. A stdio server that is not routed is a failure (exit 1); a missing or invalid policy exits 3; a remote server is a warning.
+**What is printed.** Values of `env` and `headers` never. A server's arguments only where they read as harmless (the program, option names, packages, versions, plain paths, the scheme and host of a URL): the value of any option, `NAME=value`, the user, query and fragment of a URL, and anything that reads as a made-up value are shown as `…`. `--show-args` shows the lines in full.
+
+`keepgate init --client <name> --undo --write` puts the original entries back. The original command is what follows `--` in the entry, so this needs neither the backup nor anything keepgate stored. Only entries with exactly the arguments `init` writes are undone; a `keepgate run` line you wrote yourself, with options of your own, is left for you to edit.
+
+`keepgate doctor --client <name>` reports each server as routed through keepgate or not, and for the ones that are, checks that the policy exists and compiles, that the server's command can be found and that nothing in the entry's `env` is withheld. It reads the entry with `run`'s own argument parser. A stdio server that is not routed is a failure (exit 1); a missing or invalid policy exits 3; a remote server, or one the client has disabled, is a warning.
 
 ```console
 $ keepgate doctor --client claude-code

@@ -20,7 +20,7 @@ How to put keepgate in front of the MCP servers a client already has, and what h
 
 ### The Claude Code test, check by check
 
-Claude Code 2.1.339 on Linux, model Haiku, the repository's demo notes server (`crates/keepgate/examples/demo-server.rs`) wrapped by `keepgate init --client-config mcp.json --write`, started with `claude --mcp-config mcp.json --strict-mcp-config` and `--allowedTools` for the three notes tools. The policy had one rule of each kind: `allow` for `list_notes` and `read_note`, `deny` for any `path` matching `**/.env*`, `ask` for `write_note`; the default was `deny`. Three `claude -p` runs and one interactive session.
+Claude Code 2.1.339 on Linux, model Haiku, the repository's demo notes server (`crates/keepgate/examples/demo-server.rs`) wrapped by `keepgate init --client-config mcp.json --write` (which then started the server without being asked to; it now needs `--probe`), started with `claude --mcp-config mcp.json --strict-mcp-config` and `--allowedTools` for the three notes tools. The policy had one rule of each kind: `allow` for `list_notes` and `read_note`, `deny` for any `path` matching `**/.env*`, `ask` for `write_note`; the default was `deny`. Three `claude -p` runs and one interactive session.
 
 Claude Code spoke protocol revision `2026-07-28` to keepgate (a `server/discover` request, then requests that each carry the version and the client's capabilities), and declared `elicitation: {form, url}` in both modes.
 
@@ -46,8 +46,8 @@ Not tried in Claude Code: the handshake-era (`2025-11-25` and older) elicitation
 In every case:
 
 1. Install keepgate where the client can find it. A client started from a desktop launcher does not have your shell's `PATH`; give `--keepgate-command /full/path/to/keepgate` then.
-2. Quit the client (some rewrite their configuration while running), and run `keepgate init --client <name>` to see what would change.
-3. Run it again with `--write`. keepgate starts each stdio server once to ask for its tools, writes a starter policy for it in `~/.config/keepgate/policies/<server>.toml`, pins the tool definitions, backs the configuration file up beside it (`<file>.keepgate-backup-<time>`) and rewrites the entries.
+2. Quit the client (some rewrite their configuration while running), and run `keepgate init --client <name>` to see what would change, and which commands `--probe` would run.
+3. Run it again with `--write --probe`, if every command listed is one you would run yourself. keepgate starts each stdio server once to ask for its tools, writes a starter policy for it in `~/.config/keepgate/policies/<server>.toml`, pins the tool definitions, backs the configuration file up beside it (`<file>.keepgate-backup-<time>`) and rewrites the entries. Without `--probe` see below.
 4. Read the policies. They are made from what each server says about itself.
 5. Start the client and run `keepgate doctor --client <name>`.
 
@@ -75,14 +75,40 @@ becomes
 
 - Only the `command` and `args` values are replaced in the file's text. Every other member of the entry, every other entry and the rest of the file stay byte for byte as they were.
 - Each name in the entry's `env` is passed on with `--inherit-env`, because a server behind keepgate otherwise gets only `PATH`, `HOME` and a few others ([the server's environment](../README.md#the-servers-environment)). A variable the server reads from your shell and the entry does not name will be withheld; keepgate prints the withheld names when it starts, and `--inherit-env NAME` on the `init` command line adds one for every server.
-- Values of `env` and `headers` are never printed. Command lines are printed with the values of options named like secrets, the user and query parts of URLs, and anything the secret detectors recognise, removed.
-- A server that is already behind keepgate is left alone, so running `--write` twice is the same as running it once.
+- A server that is already behind keepgate is left alone, so running `--write` twice is the same as running it once. An entry `init` wrote is known by its arguments (`run --config … --server … [--inherit-env …] --`), so this holds whatever `--keepgate-command` was.
 - HTTP, SSE and WebSocket servers are reported as **not covered**. keepgate cannot stand in front of them until gateway mode, and their calls do not pass through it.
-- A server that cannot be started to list its tools is not wrapped, and the command exits 1. `--no-probe` wraps it anyway, with a policy that asks about every tool.
-- `--undo` reads the original command back out of the `keepgate run` arguments (what follows `--`), so it needs neither the backup nor the state directory. Where the original was written by a JSON serialiser, wrap followed by undo gives the same bytes. Policies and pins are left in place.
+- `--undo` reads the original command back out of the `keepgate run` arguments (what follows `--`), so it needs neither the backup nor the state directory. Where the original was written by a JSON serialiser, wrap followed by undo gives the same bytes. Policies and pins are left in place. Only entries with exactly the arguments `init` writes are undone: a `keepgate run` line written by hand, with `--observe` or `--state-dir` or anything else, is reported and left for you to edit.
 - A policy file that already exists is kept, not rewritten. A server name is one policy and one set of pins: two entries with the same name share them when they start the same command, and get `name-2`, `name-3` when they do not. Across separate runs keepgate cannot tell, so give `--policy-dir` if two projects use one name for different servers.
 - A file with comments in it is not JSON and is refused, unchanged.
 - The backup of a project file is written in the project. Keep it out of version control if the file holds anything you would not commit.
+- The new file is written beside the old one, readable by its owner alone until it has the original's permissions, flushed, and renamed into place; if the original changed in the meantime (a client was running), nothing is written and the command fails.
+- `--only NAME` limits everything to the servers with that name, and fails if no server has it.
+
+### Starting servers: `--probe`
+
+A starter policy that allows the read-only tools and pins every definition can only be written from the server's tool list, and getting that means starting the server: running the command the configuration names, as you. A configuration is not always yours. A project's `.mcp.json` comes with the repository, and Claude Code itself asks before starting a project's servers. So `init --client --write` starts nothing unless told to:
+
+| How it is run | What happens |
+|---|---|
+| `--write --probe` | Each stdio server is started once, in turn (up to `--timeout` seconds each, 30 by default), and its policy is written from its tools. One that does not answer is not wrapped, and the command exits 1. |
+| `--write` at a terminal | For each server, the command and the directory are shown and you are asked `[y/N]`. |
+| `--write` with no terminal (a script, CI) | Nothing is started. Each server is wrapped with a policy that asks a person about every call, and nothing is pinned until the first session. |
+| `--write --no-probe` | The same, without asking. |
+
+The dry run marks each command `--probe` would run. Whatever is asked for:
+
+- a server whose entry says `"disabled": true` is never started. It is still wrapped, so that turning it on later does not put it outside keepgate;
+- a server in the local scope of another project (`projects.<path>` in `~/.claude.json`) is started in that project's directory, as Claude Code would, and not started if the directory is gone;
+- on Unix a server is started in a process group of its own and the whole group is killed when keepgate is done with it, so a server behind `sh -c`, `npx`, `uvx` or `docker` does not outlive a probe that timed out. On Windows only the process keepgate started is stopped.
+
+A server wrapped without being started works, and asks about everything. To give it a policy from its tools later: `keepgate init --server <name> --output ~/.config/keepgate/policies/<name>.toml --force -- <command>`.
+
+### What is printed
+
+- Values of `env` and `headers`: never. Names only.
+- A server's command line: by default only what reads as harmless. The program, option names, package names and versions, paths made of plain names, and the scheme, host and plain path of a URL are shown. Shown as `…`: the word after any option that is not a known switch (`-y`, `--rm`, …), what follows `=` or `:` in an option, `-pVALUE` forms, `NAME=value`, the user, query and fragment of a URL, a URL path with a made-up-looking segment, anything with characters a name does not have (`user:pw@host`, `Authorization: Bearer …`), anything with a long mixed run of letters and digits, and whatever the secret detectors recognise. This hides harmless things too (`--directory …`).
+- `--show-args` prints the command lines in full.
+- An error about a `${VAR:-default}` reference names the variable and not the default.
 
 ### Claude Code
 
@@ -99,8 +125,8 @@ An entry with no `type` is a stdio server; `type` is otherwise `http`, `sse` or 
 
 ```bash
 cd my-project
-keepgate init --client claude-code            # what would change
-keepgate init --client claude-code --write
+keepgate init --client claude-code                    # what would change, and what --probe would run
+keepgate init --client claude-code --write --probe
 keepgate doctor --client claude-code
 ```
 
@@ -120,7 +146,7 @@ Configuration ([documentation](https://modelcontextprotocol.io/docs/develop/conn
 
 ```bash
 keepgate init --client claude-desktop --keepgate-command "$(command -v keepgate)"
-keepgate init --client claude-desktop --keepgate-command "$(command -v keepgate)" --write
+keepgate init --client claude-desktop --keepgate-command "$(command -v keepgate)" --write --probe
 keepgate doctor --client claude-desktop
 ```
 
@@ -134,11 +160,11 @@ Configuration ([documentation](https://cursor.com/docs/context/mcp); when it was
 
 ```bash
 keepgate init --client cursor
-keepgate init --client cursor --write
+keepgate init --client cursor --write --probe
 keepgate doctor --client cursor
 ```
 
-Variables an `envFile` sets are not named in the entry, so keepgate cannot pass them on by itself: add `--inherit-env NAME` for each. An entry whose command uses `${workspaceFolder}` or another reference only Cursor can fill in cannot be started by `init`; wrap it with `--no-probe`.
+Variables an `envFile` sets are not named in the entry, so keepgate cannot pass them on by itself: add `--inherit-env NAME` for each. An entry whose command uses `${workspaceFolder}` or another reference only Cursor can fill in cannot be started by `init`; wrap it without `--probe`.
 
 ### VS Code
 
@@ -148,11 +174,11 @@ Configuration ([documentation](https://code.visualstudio.com/docs/copilot/refere
 
 ```bash
 keepgate init --client vscode
-keepgate init --client vscode --write
+keepgate init --client vscode --write --probe
 keepgate doctor --client vscode
 ```
 
-The documentation gives no path for the user profile's `mcp.json`; pass it with `--client-config FILE`. The same page says this `servers` format is on its way out in favour of `mcpServers` in a workspace `.mcp.json` or `~/.copilot/mcp-config.json`; those are in the format `--client-config FILE` reads. An entry that takes a value from `${input:…}` cannot be started by `init`; wrap it with `--no-probe`. A file with comments is refused.
+The documentation gives no path for the user profile's `mcp.json`; pass it with `--client-config FILE`. The same page says this `servers` format is on its way out in favour of `mcpServers` in a workspace `.mcp.json` or `~/.copilot/mcp-config.json`; those are in the format `--client-config FILE` reads. An entry that takes a value from `${input:…}` cannot be started by `init`; wrap it without `--probe`. A file with comments is refused.
 
 ### Claude Agent SDK and anything else
 
@@ -166,8 +192,8 @@ Any other client that keeps its servers in a JSON file under `mcpServers` or `se
 
 For every server in the client's files:
 
-- a stdio server that does not run through keepgate is a failure;
+- a stdio server that does not run through keepgate is a failure (a warning if the client has it disabled);
 - a remote server is a warning, "not covered";
-- for a server that runs through keepgate: that the `keepgate` command the entry names exists, that `keepgate run` would accept its arguments, that the policy file exists and compiles and has rules for the server name, that the server's own command can be found, whether a runner such as `npx` names an exact version, and whether any variable in the entry's `env` would be withheld from the server.
+- for a server that runs through keepgate: that the `keepgate` command the entry names exists, that `keepgate run` would accept its arguments (they are read with `run`'s own parser, and `KEEPGATE_CONFIG` is taken from the entry's `env`), that the policy file exists and compiles and has rules for the server name, that the server's own command can be found, whether a runner such as `npx` names an exact version, and whether any variable in the entry's `env` would be withheld from the server.
 
 It exits 0 when nothing failed, 1 when a stdio server is not routed or could not start, and 3 when a policy is missing or invalid, as in [the README's table](../README.md#exit-codes). It starts nothing and changes nothing.
