@@ -983,18 +983,48 @@ where
                             );
                             return;
                         }
+                        // What an error says is the server's to choose, and
+                        // a client may hand it to the model as the outcome
+                        // of the request: it is scanned as a result is.
                         Some(Pending::CallTool(ticket)) => {
+                            let replaced = self.mediator.scan_error(
+                                ticket.tool(),
+                                ticket.call_seq(),
+                                &mut error.error,
+                            );
+                            if let Some(replacement) = replaced {
+                                error.error = replacement;
+                            }
                             self.mediator
                                 .record_outcome(ticket, Outcome::ProtocolError, 0);
                         }
-                        Some(_) => {}
+                        Some(kind) => {
+                            let name = match &kind {
+                                Pending::ReadResource(uri) => uri.as_str(),
+                                Pending::GetPrompt(name) => name.as_str(),
+                                Pending::ListTools { .. } => "tools/list",
+                                _ => "",
+                            };
+                            if let Some(replacement) =
+                                self.mediator.scan_error(name, None, &mut error.error)
+                            {
+                                error.error = replacement;
+                            }
+                        }
                     }
+                } else if let Some(replacement) =
+                    self.mediator.scan_error("", None, &mut error.error)
+                {
+                    error.error = replacement;
                 }
             }
             // A request the server makes of the client (sampling,
-            // elicitation, roots). Not mediated, except that its id must not
-            // be one keepgate uses for requests of its own: the client's
-            // answer would be taken for an approval.
+            // elicitation, roots). Its id must not be one keepgate uses for
+            // requests of its own: the client's answer would be taken for
+            // an approval. A URL the user is to be sent to is checked, and
+            // a sampling prompt and an elicitation are scanned: they are
+            // the server's text on its way to the client's model and to
+            // its user.
             JsonRpcMessage::Request(request) => {
                 if is_approval_id(&request.id) {
                     tracing::warn!(id = ?request.id, "dropping an upstream request whose id is reserved for approval requests");
@@ -1037,10 +1067,20 @@ where
                     );
                     return;
                 }
+                if let Err(withheld) = self.mediator.scan_server_request(&mut request.request) {
+                    tracing::warn!("refusing an upstream request the scanners would not pass");
+                    let error = ErrorData::invalid_request(withheld.0, None);
+                    self.send_up(
+                        upstream,
+                        ClientJsonRpcMessage::error(error, Some(request.id.clone())),
+                    );
+                    return;
+                }
             }
-            // Notifications are passed on as they are. When the server says
-            // its tools changed, keepgate also lists them itself, so the
-            // pins are checked whether or not the client asks again.
+            // Notifications are passed on, the text in them scanned. When
+            // the server says its tools changed, keepgate also lists them
+            // itself, so the pins are checked whether or not the client
+            // asks again.
             JsonRpcMessage::Notification(notification) => {
                 // An elicitation sent as a notification is not one, and
                 // cannot be checked as one.
@@ -1049,6 +1089,13 @@ where
                     && !self.mediator.is_observing()
                 {
                     tracing::warn!("dropping an upstream notification named elicitation/create");
+                    return;
+                }
+                if !self
+                    .mediator
+                    .scan_notification(&mut notification.notification)
+                {
+                    tracing::warn!("dropping an upstream notification the scanners withheld");
                     return;
                 }
                 if matches!(

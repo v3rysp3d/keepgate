@@ -1,9 +1,17 @@
 //! The scanners applied to what passes through: secrets in arguments,
-//! injection and secrets in results, injection in tool definitions.
+//! injection and secrets in results, injection in tool definitions, and
+//! both in the other things a server sends that a model or a person reads
+//! (its errors, its notifications, and the requests it makes of the
+//! client).
 //!
 //! This module turns rmcp's message types into lists of text and applies
 //! `keepgate-detect` to them. The detectors themselves, and what they miss,
 //! are documented there.
+
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use keepgate_audit::Finding;
 use keepgate_detect::{
@@ -15,7 +23,8 @@ use keepgate_policy::{
     ScanSettings,
 };
 use rmcp::model::{
-    CallToolResult, ContentBlock, GetPromptResult, ReadResourceResult, ResourceContents, Tool,
+    CallToolResult, ContentBlock, ErrorData, GetPromptResult, JsonObject, MetaObject,
+    ReadResourceResult, ResourceContents, ServerNotification, Tool,
 };
 use serde_json::Value;
 
@@ -61,6 +70,11 @@ impl Report {
     pub(crate) fn score_milli(&self) -> Option<u32> {
         self.score.map(|score| (score * 1000.0).round() as u32)
     }
+
+    /// Whether secrets were replaced in what was scanned.
+    pub(crate) fn redacted(&self) -> bool {
+        self.actions.contains(&"redact")
+    }
 }
 
 /// What the argument scan says to do with a call.
@@ -74,6 +88,75 @@ pub(crate) enum ArgumentVerdict {
     Ask,
     /// The arguments were rewritten with placeholders.
     Redacted,
+}
+
+/// What to do with text that reads as instructions where the policy says
+/// to wrap or strip it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rewrite {
+    /// Mark it or cut it out where it stands: it is data a model will read.
+    InPlace,
+    /// Say it must not be passed on. For a request the server makes of the
+    /// client: a sampling prompt is instructions to a model by its nature
+    /// and an elicitation is read by a person, so neither can be marked as
+    /// data that is not to be acted on.
+    Refuse,
+}
+
+/// How the parts of a message that are not prose are looked at.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// Whether to look for secrets at all.
+    secrets: bool,
+    /// Whether the generic detector (a high-entropy value beside a word
+    /// such as `password`) applies: for arguments only.
+    generic: bool,
+    /// Whether to replace the secrets found.
+    redact: bool,
+    /// Whether member names count as text a model reads.
+    prose: bool,
+}
+
+impl Look {
+    /// The same, for a part only a program reads.
+    fn opaque(self) -> Self {
+        Look {
+            prose: false,
+            ..self
+        }
+    }
+}
+
+/// A member name shorter than this is not read as prose: it cannot hold an
+/// instruction, and nearly every name is one.
+const MIN_PROSE_NAME: usize = 16;
+
+/// Where the injection findings in member names are said to be.
+const NAMES_PLACE: &str = "(member names)";
+
+/// What stands in a finding's place for a member name that holds a secret.
+const SECRET_NAME: &str = "[a name holding a secret]";
+
+/// What was found, and done, outside the texts of a message that are read
+/// as prose: in the member names of its JSON objects, and in the values
+/// only a program reads (`_meta`, a URI).
+///
+/// These are dealt with before the texts are, since a name cannot be
+/// borrowed for rewriting beside its value; [`Scanner::scan_leaves`] then
+/// counts them in.
+#[derive(Debug, Default)]
+struct Aside {
+    /// Member names long enough to be read as prose, each once, a line
+    /// each. Scored for injection with the texts, and never rewritten: a
+    /// message whose names read as instructions is not passed on.
+    names: String,
+    /// Every name looked at, and what it becomes if it held a secret.
+    seen: HashMap<String, Option<String>>,
+    /// The names that hold a secret, which no finding's place may quote.
+    secret_names: HashSet<String>,
+    findings: Vec<Finding>,
+    redacted: bool,
+    redactor: Redactor,
 }
 
 /// The scanners, configured from the policy's `[scan]` section.
@@ -99,19 +182,66 @@ fn push_finding(findings: &mut Vec<Finding>, kind: &str, what: &str, place: &str
     }
 }
 
+/// `path` with the member `name` added, as in a JSON Pointer. A name that
+/// holds a secret is not written out: places go to the audit log.
+fn member_place(path: &str, name: &str, secret_names: &HashSet<String>) -> String {
+    if secret_names.contains(name) {
+        return format!("{path}/{SECRET_NAME}");
+    }
+    let name = name.replace('~', "~0").replace('/', "~1");
+    format!("{path}/{name}")
+}
+
 /// Every string in a JSON value, with its JSON Pointer.
-fn value_leaves<'a>(value: &'a mut Value, path: String, out: &mut Vec<Leaf<'a>>) {
+fn value_leaves<'a>(
+    value: &'a mut Value,
+    path: String,
+    secret_names: &HashSet<String>,
+    out: &mut Vec<Leaf<'a>>,
+) {
     match value {
         Value::String(text) => out.push((path, text)),
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
-                value_leaves(item, format!("{path}/{index}"), out);
+                value_leaves(item, format!("{path}/{index}"), secret_names, out);
             }
         }
         Value::Object(members) => {
             for (key, member) in members.iter_mut() {
-                let key = key.replace('~', "~0").replace('/', "~1");
-                value_leaves(member, format!("{path}/{key}"), out);
+                let place = member_place(&path, key, secret_names);
+                value_leaves(member, place, secret_names, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every string in the parameters of a request the server makes of the
+/// client, apart from image and audio data, which no scanner reads.
+fn request_leaves<'a>(
+    value: &'a mut Value,
+    path: String,
+    secret_names: &HashSet<String>,
+    out: &mut Vec<Leaf<'a>>,
+) {
+    match value {
+        Value::String(text) => out.push((path, text)),
+        Value::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                request_leaves(item, format!("{path}/{index}"), secret_names, out);
+            }
+        }
+        Value::Object(members) => {
+            let media = matches!(
+                members.get("type").and_then(Value::as_str),
+                Some("image" | "audio")
+            );
+            for (key, member) in members.iter_mut() {
+                if media && key == "data" {
+                    continue;
+                }
+                let place = member_place(&path, key, secret_names);
+                request_leaves(member, place, secret_names, out);
             }
         }
         _ => {}
@@ -126,7 +256,20 @@ fn content_leaves<'a>(content: &'a mut ContentBlock, place: String, out: &mut Ve
                 out.push((place, text));
             }
         }
-        // Images and audio are not scanned. Resource links carry no content.
+        // A link carries no content, but what it says of itself (its name,
+        // title and description) is what a client shows a model in place
+        // of the content, and the server wrote all three. The URI is
+        // looked at apart, for secrets only (see `aside_content`).
+        ContentBlock::ResourceLink(link) => {
+            out.push((format!("{place}/name"), &mut link.name));
+            if let Some(title) = &mut link.title {
+                out.push((format!("{place}/title"), title));
+            }
+            if let Some(description) = &mut link.description {
+                out.push((format!("{place}/description"), description));
+            }
+        }
+        // Images and audio are not scanned.
         _ => {}
     }
 }
@@ -196,29 +339,228 @@ impl Scanner {
             || self.settings.secrets.results != ResultSecretAction::Off
     }
 
-    /// Look for secrets in a call's arguments, and replace them when the
-    /// policy says to redact.
+    /// How the parts that are not prose are looked at in what a server
+    /// sends.
+    fn result_look(&self) -> Look {
+        let secrets = self.settings.secrets.results;
+        Look {
+            secrets: secrets != ResultSecretAction::Off,
+            generic: false,
+            redact: secrets == ResultSecretAction::Redact,
+            prose: self.settings.injection.results != ResultAction::Off,
+        }
+    }
+
+    fn max_scan_bytes(&self) -> usize {
+        usize::try_from(self.settings.injection.max_scan_bytes).unwrap_or(usize::MAX)
+    }
+
+    /// Look at the member names of every object in `value`: for secrets,
+    /// which are replaced in the name when `look` says to redact, and, when
+    /// names count as prose, to gather the long ones for the injection
+    /// rules.
+    ///
+    /// A model reads a result's JSON whole, names and all, and a secret is
+    /// as much disclosed in a name as in a value (`{"<token>": true}`).
+    fn aside_names(&self, value: &mut Value, place: &str, look: Look, aside: &mut Aside) {
+        match value {
+            Value::Array(items) => {
+                for (index, item) in items.iter_mut().enumerate() {
+                    self.aside_names(item, &format!("{place}/{index}"), look, aside);
+                }
+            }
+            Value::Object(members) => self.aside_member_names(members, place, look, aside),
+            _ => {}
+        }
+    }
+
+    fn aside_member_names(
+        &self,
+        members: &mut JsonObject,
+        place: &str,
+        look: Look,
+        aside: &mut Aside,
+    ) {
+        let mut renamed = false;
+        for (name, member) in members.iter_mut() {
+            if !aside.seen.contains_key(name) {
+                let found = if look.secrets {
+                    self.secrets.find(name, look.generic)
+                } else {
+                    Vec::new()
+                };
+                for secret in &found {
+                    push_finding(
+                        &mut aside.findings,
+                        "secret",
+                        &secret.kind,
+                        &format!("{place}/{SECRET_NAME}"),
+                    );
+                }
+                if !found.is_empty() {
+                    aside.secret_names.insert(name.clone());
+                }
+                let replacement = (look.redact && !found.is_empty())
+                    .then(|| aside.redactor.redact(&self.secrets, name, look.generic))
+                    .flatten();
+                if look.prose
+                    && name.len() >= MIN_PROSE_NAME
+                    && aside.names.len() + name.len() < self.max_scan_bytes()
+                {
+                    aside.names.push_str(name);
+                    aside.names.push('\n');
+                }
+                aside.seen.insert(name.clone(), replacement);
+            }
+            renamed |= aside.seen.get(name).is_some_and(Option::is_some);
+            let place = member_place(place, name, &aside.secret_names);
+            self.aside_names(member, &place, look, aside);
+        }
+        if renamed {
+            // In the order they were in, under their new names. Two names
+            // can only come out the same if one was already written as a
+            // placeholder; the later one is then told apart.
+            let old = std::mem::take(members);
+            for (name, member) in old {
+                let mut name = aside.seen.get(&name).cloned().flatten().unwrap_or(name);
+                while members.contains_key(&name) {
+                    name.push('\'');
+                }
+                members.insert(name, member);
+            }
+            aside.redacted = true;
+        }
+    }
+
+    /// Look for secrets in a text only a program reads, and replace them
+    /// when `look` says to.
+    fn aside_text(&self, text: &mut String, place: &str, look: Look, aside: &mut Aside) {
+        if !look.secrets {
+            return;
+        }
+        let found = self.secrets.find(text, look.generic);
+        for secret in &found {
+            push_finding(&mut aside.findings, "secret", &secret.kind, place);
+        }
+        if look.redact
+            && !found.is_empty()
+            && let Some(clean) = aside.redactor.redact(&self.secrets, text, look.generic)
+        {
+            *text = clean;
+            aside.redacted = true;
+        }
+    }
+
+    /// Look for secrets in a `_meta` object: its member names and every
+    /// string in it.
+    ///
+    /// `_meta` is for the client program and not for the model (the
+    /// specification reserves it for "additional metadata", and no client
+    /// known to us puts it in a model's context), so it is not scored for
+    /// injection and never wrapped: its values are read by programs, which
+    /// a marker would break. A secret in it has still left the server and
+    /// reached the client, which is what redaction is there to prevent.
+    fn aside_meta(
+        &self,
+        meta: &mut Option<MetaObject>,
+        place: &str,
+        look: Look,
+        aside: &mut Aside,
+    ) {
+        if let Some(meta) = meta {
+            self.aside_meta_members(&mut meta.0, place, look, aside);
+        }
+    }
+
+    fn aside_meta_members(
+        &self,
+        members: &mut JsonObject,
+        place: &str,
+        look: Look,
+        aside: &mut Aside,
+    ) {
+        let look = look.opaque();
+        if !look.secrets {
+            return;
+        }
+        self.aside_member_names(members, place, look, aside);
+        let mut leaves = Vec::new();
+        for (name, member) in members.iter_mut() {
+            let place = member_place(place, name, &aside.secret_names);
+            value_leaves(member, place, &aside.secret_names, &mut leaves);
+        }
+        for (place, text) in leaves {
+            self.aside_text(text, &place, look, aside);
+        }
+    }
+
+    /// The parts of a content block that only a program reads.
+    fn aside_content(
+        &self,
+        content: &mut ContentBlock,
+        place: &str,
+        look: Look,
+        aside: &mut Aside,
+    ) {
+        let meta_place = format!("{place}/_meta");
+        match content {
+            ContentBlock::Text(text) => self.aside_meta(&mut text.meta, &meta_place, look, aside),
+            ContentBlock::Resource(embedded) => {
+                self.aside_meta(&mut embedded.meta, &meta_place, look, aside);
+                self.aside_contents(
+                    &mut embedded.resource,
+                    &format!("{place}/resource"),
+                    look,
+                    aside,
+                );
+            }
+            ContentBlock::ResourceLink(link) => {
+                self.aside_meta(&mut link.meta, &meta_place, look, aside);
+                // A marker would make the URI no URI; a secret in it is
+                // replaced all the same.
+                self.aside_text(&mut link.uri, &format!("{place}/uri"), look.opaque(), aside);
+            }
+            _ => {}
+        }
+    }
+
+    fn aside_contents(
+        &self,
+        contents: &mut ResourceContents,
+        place: &str,
+        look: Look,
+        aside: &mut Aside,
+    ) {
+        match contents {
+            ResourceContents::TextResourceContents { meta, .. }
+            | ResourceContents::BlobResourceContents { meta, .. } => {
+                self.aside_meta(meta, &format!("{place}/_meta"), look, aside);
+            }
+            _ => {}
+        }
+    }
+
+    /// Look for secrets in a call's arguments, member names included, and
+    /// replace them when the policy says to redact.
     pub(crate) fn scan_arguments(&self, arguments: &mut Value) -> (ArgumentVerdict, Vec<Finding>) {
         let action = self.settings.secrets.arguments;
-        let mut findings = Vec::new();
         if action == ArgumentSecretAction::Off {
-            return (ArgumentVerdict::Pass, findings);
+            return (ArgumentVerdict::Pass, Vec::new());
         }
+        let look = Look {
+            secrets: true,
+            generic: true,
+            redact: action == ArgumentSecretAction::Redact,
+            prose: false,
+        };
+        let mut aside = Aside::default();
+        self.aside_names(arguments, "", look, &mut aside);
         let mut leaves = Vec::new();
-        value_leaves(arguments, String::new(), &mut leaves);
-        let mut redactor = Redactor::new();
+        value_leaves(arguments, String::new(), &aside.secret_names, &mut leaves);
         for (place, text) in leaves {
-            let found = self.secrets.find(text, true);
-            for secret in &found {
-                push_finding(&mut findings, "secret", &secret.kind, &place);
-            }
-            if action == ArgumentSecretAction::Redact
-                && !found.is_empty()
-                && let Some(redacted) = redactor.redact(&self.secrets, text, true)
-            {
-                *text = redacted;
-            }
+            self.aside_text(text, &place, look, &mut aside);
         }
+        let findings = aside.findings;
         let verdict = match (findings.is_empty(), action) {
             (true, _) | (_, ArgumentSecretAction::Flag) => ArgumentVerdict::Pass,
             (_, ArgumentSecretAction::Deny) => ArgumentVerdict::Deny,
@@ -233,24 +575,36 @@ impl Scanner {
     /// person. Independent of what the policy does with the call.
     pub(crate) fn redacted_for_display(&self, arguments: &Value) -> Value {
         let mut copy = arguments.clone();
+        let look = Look {
+            secrets: true,
+            generic: true,
+            redact: true,
+            prose: false,
+        };
+        let mut aside = Aside::default();
+        self.aside_names(&mut copy, "", look, &mut aside);
         let mut leaves = Vec::new();
-        value_leaves(&mut copy, String::new(), &mut leaves);
-        let mut redactor = Redactor::new();
-        for (_, text) in leaves {
-            if let Some(redacted) = redactor.redact(&self.secrets, text, true) {
-                *text = redacted;
-            }
+        value_leaves(&mut copy, String::new(), &aside.secret_names, &mut leaves);
+        for (place, text) in leaves {
+            self.aside_text(text, &place, look, &mut aside);
         }
         copy
     }
 
-    /// Scan and, as configured, rewrite a set of texts from one message.
-    /// `source` says where they came from, for the wrap notice.
-    fn scan_leaves(&mut self, mut leaves: Vec<Leaf<'_>>, source: &str) -> Report {
+    /// Scan and, as configured, rewrite a set of texts from one message,
+    /// counting in what was found beside them. `source` says where they
+    /// came from, for the wrap notice.
+    fn scan_leaves(
+        &mut self,
+        mut leaves: Vec<Leaf<'_>>,
+        aside: Aside,
+        source: &str,
+        rewrite: Rewrite,
+    ) -> Report {
         let mut report = Report::default();
         let injection = self.settings.injection;
         if injection.results != ResultAction::Off {
-            let max = usize::try_from(injection.max_scan_bytes).unwrap_or(usize::MAX);
+            let max = self.max_scan_bytes();
             let mut scans: Vec<Option<TextScan>> = Vec::with_capacity(leaves.len());
             let mut oversize_block = false;
             for (place, text) in &mut leaves {
@@ -274,11 +628,20 @@ impl Scanner {
                 let scan = injection::scan_text(prefix(text, max), &self.tools);
                 scans.push((!scan.findings.is_empty()).then_some(scan));
             }
+            // The member names, as one more text that cannot be rewritten.
+            let names = (!aside.names.is_empty())
+                .then(|| injection::scan_text(&aside.names, &self.tools))
+                .filter(|scan| !scan.findings.is_empty());
             let across = {
-                let texts: Vec<&str> = leaves.iter().map(|(_, text)| prefix(text, max)).collect();
+                let mut texts: Vec<&str> =
+                    leaves.iter().map(|(_, text)| prefix(text, max)).collect();
+                if !aside.names.is_empty() {
+                    texts.push(&aside.names);
+                }
                 let alone: Vec<&injection::Finding> = scans
                     .iter()
                     .flatten()
+                    .chain(&names)
                     .flat_map(|scan| &scan.findings)
                     .collect();
                 across_texts(&texts, &alone, &self.tools, max)
@@ -287,6 +650,7 @@ impl Scanner {
                 scans
                     .iter()
                     .flatten()
+                    .chain(&names)
                     .flat_map(|scan| &scan.findings)
                     .chain(&across)
             };
@@ -309,18 +673,37 @@ impl Scanner {
                         push_finding(&mut report.findings, "injection", family.as_str(), place);
                     }
                 }
+                for family in names
+                    .iter()
+                    .flat_map(|scan| injection::families(&scan.findings))
+                {
+                    push_finding(
+                        &mut report.findings,
+                        "injection",
+                        family.as_str(),
+                        NAMES_PLACE,
+                    );
+                }
             }
+            // What cannot be marked or cut where it stands is not passed
+            // on: a request of the server's, and member names that are
+            // part of what was found (alone, or read with the texts).
+            let unrewritable = rewrite == Rewrite::Refuse
+                || names.is_some()
+                || (!across.is_empty() && !aside.names.is_empty());
             if oversize_block {
                 report.blocked = Some(vec!["over-scan-limit"]);
             } else if score >= injection.block_threshold {
+                let families = || -> Vec<&'static str> {
+                    injection::families(all())
+                        .into_iter()
+                        .map(Family::as_str)
+                        .collect()
+                };
                 match injection.results {
-                    ResultAction::Block => {
-                        report.blocked = Some(
-                            injection::families(all())
-                                .into_iter()
-                                .map(Family::as_str)
-                                .collect(),
-                        );
+                    ResultAction::Block => report.blocked = Some(families()),
+                    ResultAction::Strip | ResultAction::Wrap if unrewritable => {
+                        report.blocked = Some(families());
                     }
                     ResultAction::Strip => {
                         for ((_, text), scan) in leaves.iter_mut().zip(&scans) {
@@ -359,10 +742,22 @@ impl Scanner {
             }
         }
 
+        let Aside {
+            findings: aside_findings,
+            mut redacted,
+            mut redactor,
+            ..
+        } = aside;
         let secrets = self.settings.secrets.results;
         if secrets != ResultSecretAction::Off {
-            let mut redactor = Redactor::new();
-            let mut redacted = false;
+            for finding in aside_findings {
+                push_finding(
+                    &mut report.findings,
+                    &finding.kind,
+                    &finding.what,
+                    &finding.place,
+                );
+            }
             for (place, text) in &mut leaves {
                 let found = self.secrets.find(text, false);
                 for secret in &found {
@@ -388,25 +783,41 @@ impl Scanner {
         if !self.scans_results() {
             return Report::default();
         }
+        let look = self.result_look();
+        let mut aside = Aside::default();
+        for (index, content) in result.content.iter_mut().enumerate() {
+            self.aside_content(content, &format!("content/{index}"), look, &mut aside);
+        }
+        if let Some(structured) = &mut result.structured_content {
+            self.aside_names(structured, "structuredContent", look, &mut aside);
+        }
+        self.aside_meta(&mut result.meta, "_meta", look, &mut aside);
         let mut leaves = Vec::new();
         for (index, content) in result.content.iter_mut().enumerate() {
             content_leaves(content, format!("content/{index}"), &mut leaves);
         }
         if let Some(structured) = &mut result.structured_content {
-            value_leaves(structured, "structuredContent".to_owned(), &mut leaves);
+            value_leaves(
+                structured,
+                "structuredContent".to_owned(),
+                &aside.secret_names,
+                &mut leaves,
+            );
         }
-        self.scan_leaves(leaves, source)
+        self.scan_leaves(leaves, aside, source, Rewrite::InPlace)
     }
 
     /// Scan a result that could not be read as any known type: every string
-    /// in it.
+    /// in it, and every member name.
     pub(crate) fn scan_unrecognised(&mut self, result: &mut Value, source: &str) -> Report {
         if !self.scans_results() {
             return Report::default();
         }
+        let mut aside = Aside::default();
+        self.aside_names(result, "", self.result_look(), &mut aside);
         let mut leaves = Vec::new();
-        value_leaves(result, String::new(), &mut leaves);
-        self.scan_leaves(leaves, source)
+        value_leaves(result, String::new(), &aside.secret_names, &mut leaves);
+        self.scan_leaves(leaves, aside, source, Rewrite::InPlace)
     }
 
     /// Scan the contents of a resource in place.
@@ -418,21 +829,41 @@ impl Scanner {
         if !self.scans_results() {
             return Report::default();
         }
+        let look = self.result_look();
+        let mut aside = Aside::default();
+        for (index, contents) in result.contents.iter_mut().enumerate() {
+            self.aside_contents(contents, &format!("contents/{index}"), look, &mut aside);
+        }
+        self.aside_meta(&mut result.meta, "_meta", look, &mut aside);
         let mut leaves = Vec::new();
         for (index, contents) in result.contents.iter_mut().enumerate() {
             if let ResourceContents::TextResourceContents { text, .. } = contents {
                 leaves.push((format!("contents/{index}"), text));
             }
         }
-        self.scan_leaves(leaves, source)
+        self.scan_leaves(leaves, aside, source, Rewrite::InPlace)
     }
 
-    /// Scan a prompt's messages in place.
+    /// Scan a prompt's description and messages in place.
     pub(crate) fn scan_prompt(&mut self, result: &mut GetPromptResult, source: &str) -> Report {
         if !self.scans_results() {
             return Report::default();
         }
+        let look = self.result_look();
+        let mut aside = Aside::default();
+        for (index, message) in result.messages.iter_mut().enumerate() {
+            self.aside_content(
+                &mut message.content,
+                &format!("messages/{index}"),
+                look,
+                &mut aside,
+            );
+        }
+        self.aside_meta(&mut result.meta, "_meta", look, &mut aside);
         let mut leaves = Vec::new();
+        if let Some(description) = &mut result.description {
+            leaves.push(("description".to_owned(), description));
+        }
         for (index, message) in result.messages.iter_mut().enumerate() {
             content_leaves(
                 &mut message.content,
@@ -440,7 +871,128 @@ impl Scanner {
                 &mut leaves,
             );
         }
-        self.scan_leaves(leaves, source)
+        self.scan_leaves(leaves, aside, source, Rewrite::InPlace)
+    }
+
+    /// Scan a JSON-RPC error from the server in place: its message, and
+    /// every string and member name in its `data`.
+    ///
+    /// The specification lets a client give a protocol error to the model
+    /// ("Clients MAY provide protocol errors to language models"), and the
+    /// clients we have looked at do, as the outcome of the call. So an
+    /// error's text is a result by another name, and the server writes it.
+    pub(crate) fn scan_error(&mut self, error: &mut ErrorData, source: &str) -> Report {
+        if !self.scans_results() {
+            return Report::default();
+        }
+        let mut aside = Aside::default();
+        if let Some(data) = &mut error.data {
+            self.aside_names(data, "data", self.result_look(), &mut aside);
+        }
+        let mut message = error.message.to_string();
+        let mut leaves = vec![("message".to_owned(), &mut message)];
+        if let Some(data) = &mut error.data {
+            value_leaves(data, "data".to_owned(), &aside.secret_names, &mut leaves);
+        }
+        let report = self.scan_leaves(leaves, aside, source, Rewrite::InPlace);
+        if *error.message != *message {
+            error.message = Cow::Owned(message);
+        }
+        report
+    }
+
+    /// Scan, in place, the text of a notification from the server that a
+    /// client shows a person or keeps: a log message, the message of a
+    /// progress report, the reason for a cancellation, the status message
+    /// of a task. `None` for a notification that carries no such text.
+    #[expect(
+        deprecated,
+        reason = "logging is deprecated from protocol 2026-07-28 and still sent by every server \
+                  of the eras before it"
+    )]
+    pub(crate) fn scan_notification(
+        &mut self,
+        notification: &mut ServerNotification,
+        source: &str,
+    ) -> Option<Report> {
+        if !self.scans_results() {
+            return None;
+        }
+        let mut aside = Aside::default();
+        let mut leaves = Vec::new();
+        match notification {
+            ServerNotification::LoggingMessageNotification(log) => {
+                let params = &mut log.params;
+                self.aside_names(&mut params.data, "data", self.result_look(), &mut aside);
+                if let Some(logger) = &mut params.logger {
+                    leaves.push(("logger".to_owned(), logger));
+                }
+                value_leaves(
+                    &mut params.data,
+                    "data".to_owned(),
+                    &aside.secret_names,
+                    &mut leaves,
+                );
+            }
+            ServerNotification::ProgressNotification(progress) => {
+                leaves.push(("message".to_owned(), progress.params.message.as_mut()?));
+            }
+            ServerNotification::CancelledNotification(cancelled) => {
+                leaves.push(("reason".to_owned(), cancelled.params.reason.as_mut()?));
+            }
+            ServerNotification::TaskStatusNotification(status) => {
+                leaves.push((
+                    "statusMessage".to_owned(),
+                    status.params.task.task.status_message.as_mut()?,
+                ));
+            }
+            _ => return None,
+        }
+        Some(self.scan_leaves(leaves, aside, source, Rewrite::InPlace))
+    }
+
+    /// Scan the parameters of requests the server makes of the client (a
+    /// sampling prompt, an elicitation), each as JSON: every string and
+    /// member name, apart from image and audio data, with `_meta` looked at
+    /// for secrets only. Secrets are replaced in place; text over the
+    /// injection threshold is never marked or cut, the report says it must
+    /// not be passed on (see [`Rewrite::Refuse`]). `meta` is the `_meta` of
+    /// the result that carries the requests, when one does.
+    pub(crate) fn scan_requests(
+        &mut self,
+        requests: &mut [(String, Value)],
+        meta: &mut Option<MetaObject>,
+        source: &str,
+    ) -> Report {
+        if !self.scans_results() {
+            return Report::default();
+        }
+        let look = self.result_look();
+        let mut aside = Aside::default();
+        self.aside_meta(meta, "_meta", look, &mut aside);
+        // `_meta` is taken out while the rest is read as prose.
+        let mut metas = Vec::with_capacity(requests.len());
+        for (place, params) in requests.iter_mut() {
+            let mut meta = params
+                .as_object_mut()
+                .and_then(|params| params.shift_remove("_meta"));
+            if let Some(Value::Object(members)) = &mut meta {
+                self.aside_meta_members(members, &format!("{place}/_meta"), look, &mut aside);
+            }
+            metas.push(meta);
+            self.aside_names(params, place, look, &mut aside);
+        }
+        let mut leaves = Vec::new();
+        for (place, params) in requests.iter_mut() {
+            request_leaves(params, place.clone(), &aside.secret_names, &mut leaves);
+        }
+        let report = self.scan_leaves(leaves, aside, source, Rewrite::Refuse);
+        for ((_, params), meta) in requests.iter_mut().zip(metas) {
+            if let (Some(params), Some(meta)) = (params.as_object_mut(), meta) {
+                params.insert("_meta".to_owned(), meta);
+            }
+        }
+        report
     }
 
     /// Whether tool definitions are scanned at all.
@@ -463,9 +1015,10 @@ impl Scanner {
         if let Some(output) = &tool.output_schema {
             schemas.push(("outputSchema", Value::Object((**output).clone())));
         }
+        let no_names = HashSet::new();
         for (name, mut schema) in schemas {
             let mut leaves = Vec::new();
-            value_leaves(&mut schema, name.to_owned(), &mut leaves);
+            value_leaves(&mut schema, name.to_owned(), &no_names, &mut leaves);
             texts.extend(
                 leaves
                     .into_iter()

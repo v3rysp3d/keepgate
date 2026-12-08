@@ -40,7 +40,12 @@ Only the latest release is supported until 1.0.
   without a person having answered.
 - A secret in a named `known_env` variable, or one in a documented provider
   format, reaching the client in a result that was scanned with
-  `results = "redact"`.
+  `results = "redact"`, or in any other place the README says is scanned
+  for secrets: a member name, `_meta`, a JSON-RPC error, a log or progress
+  notification, a sampling prompt or an elicitation.
+- A server's answer to one request being treated as the answer to another:
+  passed on unscanned, or scanned as something it is not, because of the
+  ids the client or the server chose.
 - A tool being listed or called under `[pins] mode = "enforce"` when one
   of its pinned members (name, title, description, input or output schema,
   annotations) is not as approved and no person accepted the change; two
@@ -162,6 +167,26 @@ can disagree with them.
   lock, and `keepgate run` does not start if it cannot be read or written.
   A damaged file is an error, never an empty store: an empty store would
   turn the next listing into a first sight.
+- **A request under an id in use is refused, not renumbered.** An answer
+  is matched to its request by id, so two requests in flight under one id
+  let the answer to a mediated request be taken for the answer to another.
+  Both protocol revisions forbid the reuse, so the second request gets
+  `-32600`. Giving the server ids of keepgate's own would also have closed
+  this, at the price of rewriting every forwarded request and every
+  cancellation that names one. `1` and `"1"` are one id, because the SDK's
+  client matches them as one. A cancelled request keeps its id until the
+  late answer has come and been dropped; only the last 1024 cancellations
+  are remembered, so that a server which never answers cannot make the
+  table grow for a whole session.
+- **A sampling prompt or an elicitation that scans as an injection is
+  refused, whatever `results` says to do with a result.** A marker turns
+  a tool result into data a model is told not to act on. A sampling
+  prompt is instructions by its nature, and an elicitation is read by a
+  person, so there is nothing a marker could mean in either.
+- **Member names are scanned and never rewritten for injection.** A secret
+  in a name is replaced, since the placeholder is still a name. A name
+  inside a marker would not be the name the client's schema expects, so a
+  result whose member names read as instructions is withheld.
 - **A rate refusal is a tool result, not a JSON-RPC error.** It is marked
   `isError`, like every other refusal, so the model reads the wait and
   backs off; clients show JSON-RPC errors to models inconsistently.

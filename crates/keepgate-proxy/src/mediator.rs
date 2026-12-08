@@ -14,9 +14,9 @@ use keepgate_policy::{
     SchemaMode, Verdict,
 };
 use rmcp::model::{
-    CallToolResult, ContentBlock, ElicitRequestParams, GetPromptResult, InputRequest,
-    InputRequiredResult, JsonObject, ListToolsResult, MetaObject, ReadResourceResult, ServerResult,
-    Tool,
+    CallToolResult, ContentBlock, ElicitRequestParams, ErrorData, GetPromptResult, InputRequest,
+    InputRequiredResult, JsonObject, ListToolsResult, MetaObject, ReadResourceResult,
+    ServerNotification, ServerRequest, ServerResult, Tool,
 };
 use serde_json::{Value, json};
 
@@ -139,6 +139,18 @@ pub(crate) struct CallTicket {
     raw_tool: String,
     args_digest: String,
     rules: Vec<String>,
+}
+
+impl CallTicket {
+    /// The tool's name, made printable.
+    pub(crate) fn tool(&self) -> &str {
+        &self.tool
+    }
+
+    /// `seq` of the call's audit record.
+    pub(crate) fn call_seq(&self) -> Option<u64> {
+        self.call_seq
+    }
 }
 
 /// A call waiting for a human, held by the relay.
@@ -1040,7 +1052,31 @@ impl Mediator {
                 }
             }
             ServerResult::InputRequiredResult(input_required) => {
-                if input_required
+                let refused = self.scan_input_requests(
+                    &ticket.tool,
+                    ticket.call_seq,
+                    input_required,
+                    self.observe,
+                );
+                if let Some(families) = refused {
+                    // Not passed on: what the server wants the client's
+                    // model or its user to be shown reads as an injection.
+                    replacement = Some(blocked_result(
+                        format!(
+                            "keepgate withheld a request from {}.{}: {}. The request was not \
+                             passed on.",
+                            self.server,
+                            ticket.tool,
+                            explain_refused_request(&families)
+                        ),
+                        json!({
+                            "action": "blocked",
+                            "cause": "request_scan",
+                            "families": families,
+                            "policy": self.policy.hash(),
+                        }),
+                    ));
+                } else if input_required
                     .input_requests
                     .iter()
                     .flat_map(|requests| requests.values())
@@ -1066,8 +1102,6 @@ impl Mediator {
                 }
                 Outcome::InputRequired
             }
-            // A task handle carries no content.
-            ServerResult::CreateTaskResult(_) => Outcome::Unrecognised,
             ServerResult::CustomResult(custom) => {
                 // Not a tool result the SDK knows. It is forwarded as it
                 // came, so every string in it is scanned.
@@ -1315,13 +1349,19 @@ impl Mediator {
             self.server
         );
         match result {
-            // No content: nothing asked for, or a task handle.
-            ServerResult::EmptyResult(_)
-            | ServerResult::CreateTaskResult(_)
-            | ServerResult::TaskAckResult(_) => Ok(()),
             // The server wants input before it answers. As for a tool call,
             // the user is not sent to a URL that is not https.
             ServerResult::InputRequiredResult(input_required) => {
+                let observe = self.observe;
+                if let Some(families) =
+                    self.scan_input_requests(&name, None, input_required, observe)
+                {
+                    return Err(Withheld(format!(
+                        "keepgate withheld a request from {} about the {kind} \"{name}\": {}",
+                        self.server,
+                        explain_refused_request(&families)
+                    )));
+                }
                 let refused = input_required
                     .input_requests
                     .iter()
@@ -1374,6 +1414,205 @@ impl Mediator {
                 }
             }
         }
+    }
+
+    /// Scan the requests a server makes of the client inside an
+    /// `input_required` result (protocol 2026-07-28, where that is the only
+    /// way it can make them): sampling prompts and elicitations. Secrets
+    /// are replaced in place. `Some`, with the rule families, when the
+    /// result must not be passed on. With `shadow` (observing) the result
+    /// is left as it came and only the record is written.
+    fn scan_input_requests(
+        &mut self,
+        name: &str,
+        call_seq: Option<u64>,
+        result: &mut InputRequiredResult,
+        shadow: bool,
+    ) -> Option<Vec<&'static str>> {
+        // Each request as JSON, with its parameters apart for the scanner.
+        let mut whole = Vec::new();
+        let mut params = Vec::new();
+        for (index, (key, request)) in result.input_requests.iter().flatten().enumerate() {
+            if matches!(request, InputRequest::ListRoots(_)) {
+                continue;
+            }
+            let Ok(mut value) = serde_json::to_value(request) else {
+                continue;
+            };
+            let taken = value.get_mut("params").map(Value::take).unwrap_or_default();
+            params.push((format!("inputRequests/{index}/params"), taken));
+            whole.push((key.clone(), value));
+        }
+        if params.is_empty() && result.meta.is_none() {
+            return None;
+        }
+        let source = format!("a request from the MCP server \"{}\"", self.server);
+        let report = if shadow {
+            self.scanner
+                .scan_requests(&mut params, &mut result.meta.clone(), &source)
+        } else {
+            self.scanner
+                .scan_requests(&mut params, &mut result.meta, &source)
+        };
+        self.record_scan("server_request", name, call_seq, &report);
+        if shadow {
+            return None;
+        }
+        if let Some(families) = &report.blocked {
+            return Some(families.clone());
+        }
+        if let (true, Some(requests)) = (report.redacted(), result.input_requests.as_mut()) {
+            for ((key, mut value), (_, params)) in whole.into_iter().zip(params) {
+                value["params"] = params;
+                match serde_json::from_value::<InputRequest>(value) {
+                    Ok(request) => {
+                        requests.insert(key, request);
+                    }
+                    // What cannot be put back cannot be passed on redacted.
+                    Err(_) => return Some(Vec::new()),
+                }
+            }
+        }
+        None
+    }
+
+    /// Scan a request the server makes of the client directly (the
+    /// handshake era): a sampling prompt, which goes to the client's model,
+    /// or an elicitation, which is shown to its user. Secrets are replaced
+    /// in place. `Err` if it must not be passed on.
+    ///
+    /// Both are text the server wrote, delivered to exactly the readers the
+    /// result scanners exist to protect, with nothing else in between. A
+    /// sampling prompt is instructions to a model by design, so most of
+    /// what one says is not a finding; what the rules look for (an
+    /// override of earlier instructions, a demand for secrecy, data to be
+    /// sent somewhere) has no more business in one than in a tool result.
+    pub(crate) fn scan_server_request(
+        &mut self,
+        request: &mut ServerRequest,
+    ) -> Result<(), Withheld> {
+        match request {
+            ServerRequest::CreateMessageRequest(sampling) => {
+                self.scan_request_params("sampling/createMessage", &mut sampling.params)
+            }
+            ServerRequest::ElicitRequest(elicit) => {
+                self.scan_request_params("elicitation/create", &mut elicit.params)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn scan_request_params<P>(&mut self, method: &str, params: &mut P) -> Result<(), Withheld>
+    where
+        P: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let unreadable = || {
+            Withheld(format!(
+                "keepgate: this `{method}` request could not be rewritten with its secrets \
+                 removed, so it was not passed to the client"
+            ))
+        };
+        let Ok(value) = serde_json::to_value(&*params) else {
+            return if self.observe {
+                Ok(())
+            } else {
+                Err(unreadable())
+            };
+        };
+        let mut requests = [("params".to_owned(), value)];
+        let source = format!("a request from the MCP server \"{}\"", self.server);
+        // The request's own `_meta` is among its parameters.
+        let report = self
+            .scanner
+            .scan_requests(&mut requests, &mut None, &source);
+        self.record_scan("server_request", method, None, &report);
+        if self.observe {
+            return Ok(());
+        }
+        if let Some(families) = &report.blocked {
+            return Err(Withheld(format!(
+                "keepgate: this `{method}` request was not passed to the client: {}",
+                explain_refused_request(families)
+            )));
+        }
+        if report.redacted() {
+            let [(_, value)] = requests;
+            *params = serde_json::from_value(value).map_err(|_| unreadable())?;
+        }
+        Ok(())
+    }
+
+    /// Scan a JSON-RPC error the server answered a request with. `name`
+    /// says what the request was for (a tool, a resource, a prompt). The
+    /// error may be rewritten; `Some` is the error to send in its place
+    /// when it must not be passed on.
+    pub(crate) fn scan_error(
+        &mut self,
+        name: &str,
+        call_seq: Option<u64>,
+        error: &mut ErrorData,
+    ) -> Option<ErrorData> {
+        let name = printable(name);
+        let source = format!("an error from the MCP server \"{}\"", self.server);
+        if self.observe {
+            let report = self.scanner.scan_error(&mut error.clone(), &source);
+            self.record_scan("error", &name, call_seq, &report);
+            return None;
+        }
+        let report = self.scanner.scan_error(error, &source);
+        self.record_scan("error", &name, call_seq, &report);
+        let families = report.blocked?;
+        let why = if families == ["over-scan-limit"] {
+            "it was too large to scan".to_owned()
+        } else {
+            format!(
+                "it reads as instructions to the model ({})",
+                families.join(", ")
+            )
+        };
+        Some(ErrorData::internal_error(
+            format!(
+                "keepgate withheld an error from {}: {why}. The request failed; the server's \
+                 account of why was not passed on.",
+                self.server
+            ),
+            Some(json!({
+                DECISION_META_KEY: {
+                    "action": "blocked",
+                    "cause": "error_scan",
+                    "families": families,
+                    "policy": self.policy.hash(),
+                }
+            })),
+        ))
+    }
+
+    /// Scan a notification from the server that carries text for a person
+    /// or a log (see [`Scanner::scan_notification`]). The text may be
+    /// rewritten. Returns whether the notification is to be passed on.
+    pub(crate) fn scan_notification(&mut self, notification: &mut ServerNotification) -> bool {
+        let method = match notification {
+            ServerNotification::LoggingMessageNotification(_) => "notifications/message",
+            ServerNotification::ProgressNotification(_) => "notifications/progress",
+            ServerNotification::CancelledNotification(_) => "notifications/cancelled",
+            ServerNotification::TaskStatusNotification(_) => "notifications/tasks/status",
+            _ => return true,
+        };
+        let source = format!("a notification from the MCP server \"{}\"", self.server);
+        if self.observe {
+            if let Some(report) = self
+                .scanner
+                .scan_notification(&mut notification.clone(), &source)
+            {
+                self.record_scan("notification", method, None, &report);
+            }
+            return true;
+        }
+        let Some(report) = self.scanner.scan_notification(notification, &source) else {
+            return true;
+        };
+        self.record_scan("notification", method, None, &report);
+        report.blocked.is_none()
     }
 
     fn withheld_if_blocked(&self, kind: &str, name: &str, report: &Report) -> Result<(), Withheld> {
@@ -1752,6 +1991,22 @@ pub(crate) fn elicitation_allowed(params: &ElicitRequestParams) -> bool {
             approval::elicitation_url_allowed(url)
         }
         _ => true,
+    }
+}
+
+/// Why a request of the server's was not passed on, for the text that says
+/// so. No families: it held a secret and could not be rewritten without.
+fn explain_refused_request(families: &[&'static str]) -> String {
+    if families.is_empty() {
+        "it held a secret and could not be rewritten without it".to_owned()
+    } else if families == ["over-scan-limit"] {
+        "what the server asked the client to show was too large to scan".to_owned()
+    } else {
+        format!(
+            "what the server asked the client's model or user to be shown reads as an \
+             injection ({})",
+            families.join(", ")
+        )
     }
 }
 

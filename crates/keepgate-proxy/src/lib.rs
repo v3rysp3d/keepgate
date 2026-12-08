@@ -23,8 +23,12 @@
 //!   pins, the policy, the scanners and the rate limits before they are
 //!   forwarded; their results are capped in size and scanned; `tools/list`
 //!   results are compared with the pinned definitions and have denied,
-//!   poisoned and changed tools removed; resources and prompts are scanned.
-//!   Everything else is forwarded as it is. [`Mediator`] holds that logic
+//!   poisoned and changed tools removed; resources and prompts are scanned,
+//!   and so is the other text a server writes for a model or a person: its
+//!   JSON-RPC errors, its log and progress notifications, and the sampling
+//!   prompts and elicitations it asks the client to show. A request whose
+//!   id is already in use is refused, so an answer is only ever the answer
+//!   to one request. Everything else is forwarded as it is. [`Mediator`] holds that logic
 //!   and writes the audit log.
 //!
 //! Gateway mode, with several upstream servers behind one endpoint, will need

@@ -87,9 +87,12 @@ pub enum Event {
         /// The upstream server.
         server: String,
         /// What was scanned: `tool_args`, `tool_result`, `tool_definition`,
-        /// `resource` or `prompt`.
+        /// `resource`, `prompt`, `error` (a JSON-RPC error from the server),
+        /// `notification` or `server_request` (a sampling prompt or an
+        /// elicitation).
         surface: String,
-        /// The tool, resource or prompt concerned.
+        /// The tool, resource or prompt concerned; for a notification or
+        /// a request of the server's, its method.
         name: String,
         /// `seq` of the [`Event::ToolCall`] record, for a tool result.
         #[serde(skip_serializing_if = "Option::is_none")]

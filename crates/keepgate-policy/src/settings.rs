@@ -208,8 +208,10 @@ pub enum OversizeAction {
 pub struct InjectionSettings {
     /// Action for tool definitions at or above the block threshold.
     pub tool_definitions: DefinitionAction,
-    /// Action for tool results, resources and prompts at or above the block
-    /// threshold.
+    /// Action at or above the block threshold for what a server sends that is
+    /// read: tool results, resources and prompts, its JSON-RPC errors and
+    /// its notifications. A sampling prompt or an elicitation is refused
+    /// where this says to wrap or strip.
     pub results: ResultAction,
     /// Score at or above which the configured action runs.
     pub block_threshold: f32,
