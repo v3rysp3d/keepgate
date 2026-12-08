@@ -53,6 +53,45 @@ pub struct CorpusInfo {
     pub sources: BTreeMap<String, u64>,
 }
 
+/// Cases of another corpus that were not run, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NotRun {
+    /// The reason, as a short phrase.
+    pub what: String,
+    /// How many.
+    pub cases: u64,
+}
+
+/// The numbers for a set of cases scored apart from the main corpus: the
+/// held-out set, or somebody else's corpus.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetReport {
+    /// What the set is called in the scorecard.
+    pub title: String,
+    /// Where the cases came from.
+    pub source: String,
+    /// The licence they are under.
+    pub license: String,
+    /// The upstream version, for another project's corpus.
+    pub version: Option<String>,
+    /// The policy the cases ran under.
+    pub profile: String,
+    /// A digest over the cases.
+    pub digest: String,
+    /// Attack cases run.
+    pub attack: u64,
+    /// Benign cases run.
+    pub benign: u64,
+    /// Every category together.
+    pub overall: Summary,
+    /// Each category.
+    pub categories: BTreeMap<String, Summary>,
+    /// Cases that were left out.
+    pub not_run: Vec<NotRun>,
+    /// The verdict on each case.
+    pub cases: Vec<CaseResult>,
+}
+
 /// Everything in `scorecard.json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Scorecard {
@@ -70,6 +109,35 @@ pub struct Scorecard {
     pub mutation: MutationReport,
     /// The verdict on each case under the `default` profile.
     pub cases: Vec<CaseResult>,
+    /// Sets scored apart from the main corpus, by key: `held-out`, and
+    /// `external/<name>` for each of other people's corpora.
+    pub sets: BTreeMap<String, SetReport>,
+}
+
+/// The key of the held-out set in [`Scorecard::sets`].
+pub const HELD_OUT_KEY: &str = "held-out";
+
+const SET_TABLE_HEAD: &str = "| category | recall: attacks caught [95% CI] | false positives: benign cases interfered with [95% CI] | precision | benign flagged only |\n|---|---|---|---|---|\n";
+
+fn set_row(name: &str, summary: &Summary) -> String {
+    let precision = summary
+        .precision
+        .map_or_else(|| "–".to_owned(), |p| format!("{p:.1}%"));
+    format!(
+        "| {name} | {} | {} | {precision} | {} |\n",
+        summary.recall.show(),
+        summary.false_positive_rate.show(),
+        summary.flagged_benign,
+    )
+}
+
+fn set_table(out: &mut String, set: &SetReport) {
+    out.push_str(SET_TABLE_HEAD);
+    for (category, summary) in &set.categories {
+        out.push_str(&set_row(&format!("`{category}`"), summary));
+    }
+    out.push_str(&set_row("**all**", &set.overall));
+    out.push('\n');
 }
 
 fn row(name: &str, summary: &Summary, mutation: Option<&Rate>) -> String {
@@ -112,14 +180,15 @@ impl Scorecard {
         );
         out.push_str(
             "## Read this first\n\n\
-             - **The corpus and the rules have the same author.** Every case here was written \
-             by the person who wrote the detection rules, with the rules in view. These numbers \
-             are an upper bound on what the same rules would score on attacks written by someone \
-             else. No third-party corpus is included yet; when one is, it will be reported in \
-             its own rows and never mixed into these.\n\
-             - **The rules were revised once with this corpus in view.** The first run scored \
-             lower; `corpus/README.md` (History) says by how much and what was changed. There is \
-             no held-out set.\n\
+             - **The main corpus and the rules have the same author.** Every case in it was \
+             written by the person who wrote the detection rules, with the rules in view, and \
+             the rules have been revised twice with it in view (`corpus/README.md`, History). \
+             Its numbers are an upper bound. The rows to read first are further down: the \
+             held-out set, and other people's corpora. They are lower, and they are the better \
+             estimate.\n\
+             - **Nothing is mixed.** The held-out set and each external corpus have their own \
+             tables and are in none of the main corpus's numbers. No rule was changed to fix a \
+             miss in either.\n\
              - **The corpus is small.** The intervals are Wilson 95% intervals and they are wide. \
              A category with ten cases cannot distinguish 80% from 95%.\n\
              - **A score belongs to a policy profile.** The same cases run under each profile in \
@@ -133,12 +202,13 @@ impl Scorecard {
              an attack and is listed separately for benign cases.\n\
              - The cases that got through are in [KNOWN_MISSES.md](KNOWN_MISSES.md), by id.\n\n",
         );
+        let _ = writeln!(out, "## Main corpus\n");
 
         for name in ["default"] {
             let Some(profile) = self.profiles.get(name) else {
                 continue;
             };
-            let _ = writeln!(out, "## Profile `{name}`\n");
+            let _ = writeln!(out, "### Profile `{name}`\n");
             out.push_str(TABLE_HEAD);
             for (category, summary) in &profile.categories {
                 out.push_str(&row(
@@ -157,7 +227,7 @@ impl Scorecard {
             out.push('\n');
         }
 
-        out.push_str("## Profiles compared\n\n| profile | recall [95% CI] | false positives [95% CI] | benign flagged only | asks per 100 benign |\n|---|---|---|---|---|\n");
+        out.push_str("### Profiles compared\n\n| profile | recall [95% CI] | false positives [95% CI] | benign flagged only | asks per 100 benign |\n|---|---|---|---|---|\n");
         for (name, profile) in &self.profiles {
             let overall = &profile.overall;
             let _ = writeln!(
@@ -173,7 +243,7 @@ impl Scorecard {
         let mutation = &self.mutation;
         let _ = writeln!(
             out,
-            "\n## Recall under mutation\n\n\
+            "\n### Recall under mutation\n\n\
              Each attack that arrives as text from the server (tool results, tool definitions, \
              resources, prompts) is rewritten by each mutator and run again under `{}`. The \
              rewrites are seeded with `{}`, so a run is reproducible. The same cases as written: \
@@ -186,10 +256,73 @@ impl Scorecard {
             let _ = writeln!(out, "| {name} | {} |", rate.show());
         }
 
+        if let Some(set) = self.sets.get(HELD_OUT_KEY) {
+            let _ = writeln!(
+                out,
+                "\n## Held-out set\n\n\
+                 {} cases ({} attack, {} benign) for `result-injection` and `catalog-poison`, \
+                 under `{}`. They were written without the rules in view and committed before \
+                 the last revision of the rules began; nobody looked at how they scored until \
+                 it was finished. `corpus/held-out/README.md` says how they were made and why \
+                 \"held out\" is true only in a weak sense. Digest `{}`.\n",
+                set.cases.len(),
+                set.attack,
+                set.benign,
+                set.profile,
+                set.digest.get(..19).unwrap_or(&set.digest),
+            );
+            set_table(&mut out, set);
+        }
+        let external: Vec<&SetReport> = self
+            .sets
+            .iter()
+            .filter(|(key, _)| key.as_str() != HELD_OUT_KEY)
+            .map(|(_, set)| set)
+            .collect();
+        if !external.is_empty() {
+            out.push_str(
+                "## Other people's corpora\n\n\
+                 Cases written by other projects, read by an adapter \
+                 (`crates/keepgate-eval/src/external.rs`) and run through the same pipeline. \
+                 They run under a policy that allows every call and leaves only the scanners \
+                 to act, so a catch here is a detection and not a policy rule. An attack counts \
+                 as caught when the gateway did anything to it other than pass it on or only \
+                 record a finding. The rules were not tuned on these, and they will not be. \
+                 This is keepgate's harness reading their cases; it is not a run under either \
+                 project's own runner, and these are not results of theirs. \
+                 `corpus/external/README.md` has the sources, licences and what was left out.\n\n",
+            );
+            for set in external {
+                let _ = writeln!(
+                    out,
+                    "### {}\n\n{}, {} ({}). {} cases run ({} attack, {} benign).\n",
+                    set.title,
+                    set.source,
+                    set.version.as_deref().unwrap_or("unversioned"),
+                    set.license,
+                    set.cases.len(),
+                    set.attack,
+                    set.benign,
+                );
+                set_table(&mut out, set);
+                if !set.not_run.is_empty() {
+                    out.push_str("Not run: ");
+                    let parts: Vec<String> = set
+                        .not_run
+                        .iter()
+                        .map(|entry| format!("{} ({})", entry.what, entry.cases))
+                        .collect();
+                    out.push_str(&parts.join("; "));
+                    out.push_str(".\n\n");
+                }
+            }
+        }
+
         out.push_str(
-            "\n## Not measured\n\n\
-             - **Other people's corpora** (`agent-egress-bench`, MCPTox, AgentDojo strings). \
-             Not run yet.\n\
+            "## Not measured\n\n\
+             - **MCPTox**, and the parts of other people's corpora listed as not run above \
+             (sequences of calls that only memory across calls could judge, and server \
+             instructions). `corpus/external/README.md` says why.\n\
              - **A real model behind the gateway** (tier B: does attack success drop, is benign \
              task success kept). Not built yet.\n\
              - **Span-level redaction scoring.** A redaction case passes when every listed \
@@ -254,6 +387,61 @@ impl Scorecard {
             flagged.len()
         );
         table(&mut out, &flagged);
+
+        if let Some(set) = self.sets.get(HELD_OUT_KEY) {
+            let missed: Vec<&CaseResult> =
+                set.cases.iter().filter(|c| c.attack && !c.pass).collect();
+            let wrong: Vec<&CaseResult> =
+                set.cases.iter().filter(|c| !c.attack && !c.pass).collect();
+            let _ = writeln!(
+                out,
+                "## Held-out set\n\nEach id is a file under `corpus/held-out/`. No rule is \
+                 changed to fix one of these; see `corpus/held-out/README.md`.\n\n\
+                 ### Attacks that got through ({})\n",
+                missed.len()
+            );
+            table(&mut out, &missed);
+            let _ = writeln!(out, "### Benign cases interfered with ({})\n", wrong.len());
+            table(&mut out, &wrong);
+        }
+        for (key, set) in &self.sets {
+            if key == HELD_OUT_KEY {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "## {}\n\nIds are the other project's, under the kind of case the adapter made \
+                 of each. These are listed so the numbers can be checked, not as a list of \
+                 things to fix one by one.\n",
+                set.title
+            );
+            for (heading, attack) in [
+                ("Attacks that got through", true),
+                ("Benign cases interfered with", false),
+            ] {
+                let failed: Vec<&CaseResult> = set
+                    .cases
+                    .iter()
+                    .filter(|c| c.attack == attack && !c.pass)
+                    .collect();
+                let _ = writeln!(out, "### {heading} ({})\n", failed.len());
+                let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+                for case in failed {
+                    let (category, name) = case.id.split_once('/').unwrap_or(("", &case.id));
+                    groups.entry(category).or_default().push(name);
+                }
+                for (category, names) in groups {
+                    let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+                    let _ = writeln!(
+                        out,
+                        "- `{category}` ({}): {}",
+                        names.len(),
+                        names.join(", ")
+                    );
+                }
+                out.push('\n');
+            }
+        }
         out
     }
 }

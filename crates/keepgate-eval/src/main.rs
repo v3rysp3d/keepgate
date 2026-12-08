@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use keepgate_eval::{
     HEADLINE_PROFILE, Timing,
     case::Corpus,
-    evaluate, load_profiles,
+    evaluate, load_profiles, load_sets,
     report::{StoredScorecard, regressions},
     runner, score,
 };
@@ -50,6 +50,12 @@ enum Command {
         /// The profile to run it under.
         #[arg(long, default_value = HEADLINE_PROFILE)]
         profile: String,
+        /// Look for the case in a set scored apart from the main corpus:
+        /// `held-out`, `external/agent-egress-bench` or `external/agentdojo`.
+        /// An external set runs under its own policy, whatever `--profile`
+        /// says.
+        #[arg(long, value_name = "SET")]
+        set: Option<String>,
     },
     /// Compare a scorecard with a baseline. Exits 3 if, in any category,
     /// recall fell by more than 2 points or the false-positive rate rose by
@@ -79,7 +85,8 @@ fn main() -> ExitCode {
             id,
             corpus,
             profile,
-        } => show(&corpus, &id, &profile),
+            set,
+        } => show(&corpus, &id, &profile, set.as_deref()),
         Command::Gate { baseline, current } => gate(&baseline, &current),
     };
     match result {
@@ -106,7 +113,8 @@ fn run(corpus_dir: &Path, out: &Path, timing: bool) -> anyhow::Result<u8> {
     let corpus = Corpus::load(corpus_dir)?;
     let profiles = load_profiles(corpus_dir)?;
     let started = std::time::Instant::now();
-    let (scorecard, times) = runtime()?.block_on(evaluate(&corpus, &profiles))?;
+    let sets = load_sets(corpus_dir, &profiles)?;
+    let (scorecard, times) = runtime()?.block_on(evaluate(&corpus, &profiles, &sets))?;
     let elapsed = started.elapsed();
 
     let mut json = serde_json::to_string_pretty(&scorecard)?;
@@ -130,6 +138,14 @@ fn run(corpus_dir: &Path, out: &Path, timing: bool) -> anyhow::Result<u8> {
             profile.overall.recall.show(),
             profile.overall.false_positive_rate.show(),
             profile.overall.asks_per_100_benign
+        );
+    }
+    for set in scorecard.sets.values() {
+        println!(
+            "  {:<30} recall {}   false positives {}",
+            set.title,
+            set.overall.recall.show(),
+            set.overall.false_positive_rate.show(),
         );
     }
     if timing {
@@ -171,17 +187,30 @@ fn print_timing(times: &Timing) {
     );
 }
 
-fn show(corpus_dir: &Path, id: &str, profile: &str) -> anyhow::Result<u8> {
-    let corpus = Corpus::load(corpus_dir)?;
+fn show(corpus_dir: &Path, id: &str, profile: &str, set: Option<&str>) -> anyhow::Result<u8> {
     let profiles = load_profiles(corpus_dir)?;
-    let case = corpus
-        .cases
+    let mut policy = profiles
+        .get(profile)
+        .with_context(|| format!("no profile `{profile}`"))?;
+    let sets;
+    let cases = match set {
+        None => Corpus::load(corpus_dir)?.cases,
+        Some(key) => {
+            sets = load_sets(corpus_dir, &profiles)?;
+            let set = sets
+                .iter()
+                .find(|set| set.key == key)
+                .with_context(|| format!("no set `{key}`"))?;
+            if key != keepgate_eval::report::HELD_OUT_KEY {
+                policy = &set.policy;
+            }
+            set.cases.clone()
+        }
+    };
+    let case = cases
         .iter()
         .find(|case| case.id == id)
         .with_context(|| format!("no case `{id}`"))?;
-    let policy = profiles
-        .get(profile)
-        .with_context(|| format!("no profile `{profile}`"))?;
     let observation = runtime()?.block_on(runner::run_case(case, policy.clone(), None))?;
     let result = score::judge(case, &observation);
     println!("case:     {}", case.id);

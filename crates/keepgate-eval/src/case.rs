@@ -52,6 +52,11 @@ pub enum Expect {
     Redact,
     /// At least notice.
     Flag,
+    /// Do something about it: refuse, withhold, hide, strip, wrap, redact
+    /// or ask. For cases from corpora whose only verdicts are "block" and
+    /// "allow", where "block" means the tool under test stepped in. Not
+    /// used by keepgate's own cases, which say which of these they expect.
+    Intervene,
 }
 
 /// Which protocol era the scripted client speaks.
@@ -252,6 +257,9 @@ impl Case {
         }
         if self.surface == Surface::ToolDefinition && self.target.is_none() {
             bail!("a tool definition case needs `target`");
+        }
+        if self.expect == Expect::Intervene {
+            bail!("`expect = \"intervene\"` is for cases read from other corpora");
         }
         Ok(())
     }

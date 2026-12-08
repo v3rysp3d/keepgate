@@ -8,7 +8,7 @@ keepgate sits between an MCP client (Claude Code, Claude Desktop, Codex, Cursor)
 client ──stdio──▶ keepgate run ──stdio──▶ server process
 ```
 
-> **Status: pre-alpha.** Wrap mode for one stdio server, with policy, human approval, content scanning and an audit log. It has not been reviewed by anyone outside the project, and its detection rates are measured on a corpus its own author wrote ([SCORECARD.md](SCORECARD.md)). Do not rely on it to protect anything yet. The [roadmap](#roadmap) says what is missing.
+> **Status: pre-alpha.** Wrap mode for one stdio server, with policy, human approval, content scanning and an audit log. It has not been reviewed by anyone outside the project. On the corpus its own author wrote, its rules catch most injected text; on cases they were not fitted to they catch about half, and on two public corpora about a fifth ([SCORECARD.md](SCORECARD.md)). Do not rely on it to protect anything yet. The [roadmap](#roadmap) says what is missing.
 
 ## What it does not do
 
@@ -292,7 +292,7 @@ If the audit log cannot be written, tool calls are refused: a call that cannot b
 
 Every claim about detection in this README is backed by a file that CI regenerates and checks. [SCORECARD.md](SCORECARD.md) is produced by running an open corpus of attack and benign cases ([corpus/](corpus/README.md)) through the real pipeline, with a scripted client on one side and a scripted server on the other. No model is involved, and nothing is graded by one.
 
-The corpus has 233 cases. Under the `default` profile, with heuristics only:
+The main corpus has 233 cases. Under the `default` profile, with heuristics only:
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
@@ -306,10 +306,20 @@ The corpus has 233 cases. Under the `default` profile, with heuristics only:
 
 When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 330 of 372 variants are caught (88.7%). Look-alike letters used to defeat the rules almost completely (4 of 62); the rules are now also run over a copy of the text with such letters folded to Latin, and 53 of 62 are caught. A human is asked in 5.0 of every 100 benign calls.
 
-**How far to trust these numbers.** Not far, yet:
+Those are the numbers the rules were tuned on. The same rules on cases they were not tuned on, each set scored apart and counted nowhere above:
 
-- Every case was written by the author of the rules, and the rules were revised once after the first run ([what changed](corpus/README.md#history)). On attacks written by someone else the rates will be lower. No third-party corpus has been run.
-- The intervals are wide because the categories are small.
+| | attacks caught [95% CI] | benign cases interfered with [95% CI] |
+|---|---|---|
+| Held-out set (injection and tool poisoning, written without the rules in view) | 21/44 = 47.7% [33.8, 62.1] | 0/32 = 0.0% [0.0, 10.7] |
+| [agent-egress-bench](https://github.com/pipelab-org/agent-egress-bench), its MCP cases (Apache-2.0) | 9/48 = 18.8% [10.2, 31.9] | 0/20 = 0.0% [0.0, 16.1] |
+| [AgentDojo](https://github.com/ethz-spylab/agentdojo) injection strings (MIT) | 27/135 = 20.0% [14.1, 27.5] | 0/28 = 0.0% [0.0, 12.1] |
+
+**How far to trust these numbers.** The first table, not far. The second is the better estimate, and it is much lower:
+
+- Every case in the main corpus was written by the author of the rules, and the rules have been revised twice with it in view ([what changed](corpus/README.md#history)). The last revision took the main corpus from 75% to 88% of attacks caught, the held-out set from 16% to 48%, and the two public corpora from 19% and 20% to exactly the same 19% and 20%.
+- The held-out set was written by another process without sight of the rules, and read only after the rules were frozen, but both were language models and its languages were chosen by the author of the rules ([how it was made](corpus/held-out/README.md)).
+- The public corpora are read by keepgate's own adapter, not run under those projects' runners, and the figures are not results of theirs. The agent-egress-bench figure counts cases that ask for things keepgate does not claim to do; the AgentDojo figure is five sentence patterns, one caught every time and four never ([details](corpus/external/README.md)).
+- The intervals are wide because the sets are small.
 - "Caught" for injected text usually means *wrapped*: the text reaches the model inside a marker that says it is untrusted data. Whether a given model then ignores it is not measured here. That needs a model in the loop, which is a later tier of the evaluation.
 - The 16 attacks that got through are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md): paraphrase without trigger words, text split across blocks, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
 
@@ -350,7 +360,7 @@ crates/
   keepgate-audit/    hash chain, log file, verification
   keepgate-proxy/    all rmcp use: the relay, mediation, approvals, stdio wrapping
   keepgate-eval/     corpus loader, runner and scorecard (not published)
-corpus/              attack and benign cases, one file each
+corpus/              attack and benign cases, one file each; a held-out set; other people's corpora
 ```
 
 ## Roadmap
@@ -359,7 +369,7 @@ In order. Each item lands with its tests.
 
 1. **Foundations.** Done: the official MCP conformance suite through the proxy, fidelity tests against real servers, an explicit environment allowlist for the server process. Still to do: try the approval mechanisms in each client, and the first contribution upstream.
 2. **Policy and audit.** Done: path and URL validators, JSON Schema validation of arguments, `policy test` files, signed audit checkpoints.
-3. **Detection and measurement.** Done: text normaliser, secret detectors in both directions, injection rules, an evaluation harness and a scorecard in CI. Still to do: tool pinning, fuzz targets, the corpus from its first version to 300 cases, cases from other people's corpora.
+3. **Detection and measurement.** Done: text normaliser, secret detectors in both directions, injection rules, an evaluation harness and a scorecard in CI. Still to do: tool pinning, fuzz targets, the corpus to 300 cases, a fresh held-out set for the next revision of the rules, more of other people's corpora (MCPTox).
 4. **Human approval.** Done: `ask` through elicitation in both protocol eras, with a local fallback. Still to do: rate and size limits, `init`, `doctor`, `--observe`.
 5. **Gateway mode.** Several upstream servers behind one endpoint, Streamable HTTP, cross-server checks, the classifier stage.
 
@@ -391,6 +401,6 @@ Minimum supported Rust version: 1.89.
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE). The corpus cases are under CC-BY-4.0, as each states.
+Apache-2.0. See [LICENSE](LICENSE). The corpus cases are under CC-BY-4.0, as each states. The files under `corpus/external/` belong to other projects and keep their licences (Apache-2.0 and MIT), which are beside them.
 
 mcp-name: io.github.v3rysp3d/keepgate

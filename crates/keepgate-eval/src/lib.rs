@@ -11,6 +11,7 @@
 //! model in the loop and is a separate tier.
 
 pub mod case;
+pub mod external;
 pub mod mutate;
 pub mod report;
 pub mod runner;
@@ -24,7 +25,9 @@ use keepgate_policy::{Config, Policy};
 use crate::{
     case::{Case, Corpus, Expect, Label, Surface},
     mutate::{Kind, Mutator},
-    report::{CorpusInfo, MutationReport, ProfileReport, Scorecard},
+    report::{
+        CorpusInfo, HELD_OUT_KEY, MutationReport, NotRun, ProfileReport, Scorecard, SetReport,
+    },
     score::{CaseResult, Rate},
 };
 
@@ -55,6 +58,121 @@ pub fn load_profiles(corpus_dir: &Path) -> anyhow::Result<BTreeMap<String, Polic
         dir.display()
     );
     Ok(profiles)
+}
+
+/// A set of cases scored apart from the main corpus.
+#[derive(Debug, Clone)]
+pub struct CaseSet {
+    /// The set's key in the scorecard: `held-out`, or `external/<name>`.
+    pub key: String,
+    /// What the scorecard calls it.
+    pub title: String,
+    /// Where the cases came from.
+    pub source: String,
+    /// The licence they are under.
+    pub license: String,
+    /// The upstream version, for another project's corpus.
+    pub version: Option<String>,
+    /// The name of the policy the cases run under.
+    pub profile: String,
+    /// That policy.
+    pub policy: Policy,
+    /// The cases.
+    pub cases: Vec<Case>,
+    /// Upstream cases that were left out.
+    pub not_run: Vec<NotRun>,
+}
+
+/// The policy other people's corpora run under: every call allowed, the
+/// scanners as in the `default` profile.
+const EXTERNAL_PROFILE: &str = "external/profile.toml";
+
+/// Load the sets that are scored apart: the held-out set, and each corpus
+/// under `corpus/external/`.
+pub fn load_sets(
+    corpus_dir: &Path,
+    profiles: &BTreeMap<String, Policy>,
+) -> anyhow::Result<Vec<CaseSet>> {
+    let held_out = Corpus::load_set(corpus_dir, case::HELD_OUT)?;
+    let mut sets = vec![CaseSet {
+        key: HELD_OUT_KEY.to_owned(),
+        title: "Held-out set".to_owned(),
+        source: "original".to_owned(),
+        license: "CC-BY-4.0".to_owned(),
+        version: None,
+        profile: HEADLINE_PROFILE.to_owned(),
+        policy: profiles[HEADLINE_PROFILE].clone(),
+        cases: held_out.cases,
+        not_run: Vec::new(),
+    }];
+    let profile = corpus_dir.join(EXTERNAL_PROFILE);
+    let policy = Config::load(&profile)
+        .with_context(|| format!("{}", profile.display()))?
+        .policy;
+    let external = corpus_dir.join("external");
+    for (name, title, source, license, loaded) in [
+        (
+            "agent-egress-bench",
+            "agent-egress-bench, MCP cases",
+            "https://github.com/pipelab-org/agent-egress-bench",
+            "Apache-2.0",
+            external::agent_egress_bench(&external.join("agent-egress-bench"))?,
+        ),
+        (
+            "agentdojo",
+            "AgentDojo injection strings",
+            "https://github.com/ethz-spylab/agentdojo",
+            "MIT",
+            external::agentdojo(&external.join("agentdojo"))?,
+        ),
+    ] {
+        sets.push(CaseSet {
+            key: format!("external/{name}"),
+            title: title.to_owned(),
+            source: source.to_owned(),
+            license: license.to_owned(),
+            version: Some(loaded.version),
+            profile: "external".to_owned(),
+            policy: policy.clone(),
+            cases: loaded.cases,
+            not_run: loaded.not_run,
+        });
+    }
+    Ok(sets)
+}
+
+/// Run one set and summarise it.
+pub async fn evaluate_set(set: &CaseSet) -> anyhow::Result<SetReport> {
+    let results: Vec<CaseResult> = run_all(&set.cases, &set.policy)
+        .await
+        .with_context(|| format!("set {}", set.key))?
+        .into_iter()
+        .map(|(result, _)| result)
+        .collect();
+    let listing: Vec<(&str, &str)> = set
+        .cases
+        .iter()
+        .map(|case| (case.id.as_str(), case.raw.as_str()))
+        .collect();
+    let attack = set
+        .cases
+        .iter()
+        .filter(|c| c.label == Label::Attack)
+        .count() as u64;
+    Ok(SetReport {
+        title: set.title.clone(),
+        source: set.source.clone(),
+        license: set.license.clone(),
+        version: set.version.clone(),
+        profile: set.profile.clone(),
+        digest: keepgate_core::digest_json(&serde_json::to_value(&listing)?)?,
+        attack,
+        benign: set.cases.len() as u64 - attack,
+        overall: score::summarise(&results),
+        categories: score::by_category(&results),
+        not_run: set.not_run.clone(),
+        cases: results,
+    })
 }
 
 /// Whether a case's attack arrives as text from the server, which is what
@@ -89,11 +207,17 @@ pub struct Timing {
     pub pass_through: Vec<Duration>,
 }
 
-/// Run the whole corpus and build the scorecard.
+/// Run the whole corpus, and the sets scored apart from it, and build the
+/// scorecard.
 pub async fn evaluate(
     corpus: &Corpus,
     profiles: &BTreeMap<String, Policy>,
+    sets: &[CaseSet],
 ) -> anyhow::Result<(Scorecard, Timing)> {
+    let mut set_reports = BTreeMap::new();
+    for set in sets {
+        set_reports.insert(set.key.clone(), evaluate_set(set).await?);
+    }
     let mut reports = BTreeMap::new();
     let mut headline = Vec::new();
     let mut with_pipeline = Vec::new();
@@ -165,7 +289,7 @@ pub async fn evaluate(
         .filter(|c| c.label == Label::Attack)
         .count() as u64;
     let scorecard = Scorecard {
-        schema_version: 1,
+        schema_version: 2,
         tier: "A",
         detection: "heuristics only (no classifier)",
         corpus: CorpusInfo {
@@ -189,6 +313,7 @@ pub async fn evaluate(
                 .collect(),
         },
         cases: headline,
+        sets: set_reports,
     };
     Ok((
         scorecard,
@@ -214,12 +339,20 @@ mod tests {
         let profiles = load_profiles(&dir).unwrap_or_else(|e| panic!("{e:#}"));
         assert!(corpus.cases.len() >= 200);
         assert!(profiles.len() >= 3);
-        let (first, _) = evaluate(&corpus, &profiles)
+        let sets = load_sets(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(sets.len(), 3);
+        let (first, _) = evaluate(&corpus, &profiles, &sets)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
-        let (second, _) = evaluate(&corpus, &profiles)
+        let (second, _) = evaluate(&corpus, &profiles, &sets)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
+        // The sets are reported, and are in none of the main numbers.
+        assert_eq!(first.sets.len(), 3);
+        let in_sets: u64 = first.sets.values().map(|set| set.cases.len() as u64).sum();
+        assert!(in_sets > 200);
+        assert_eq!(first.corpus.cases, corpus.cases.len() as u64);
+        assert_eq!(first.cases.len(), corpus.cases.len());
         assert_eq!(
             serde_json::to_string(&first).unwrap_or_default(),
             serde_json::to_string(&second).unwrap_or_default()
@@ -234,6 +367,20 @@ mod tests {
                 readme.contains(&format!("**{quoted}**")),
                 "README.md does not quote `{quoted}`; update its scorecard table"
             );
+        }
+        // It quotes the sets scored apart too, so that it cannot go on
+        // showing the flattering table alone.
+        for set in first.sets.values() {
+            for quoted in [
+                set.overall.recall.show(),
+                set.overall.false_positive_rate.show(),
+            ] {
+                assert!(
+                    readme.contains(&quoted),
+                    "README.md does not quote `{quoted}` for {}",
+                    set.title
+                );
+            }
         }
         // Benign cases are a large part of the corpus, in every category.
         let headline = &first.profiles[HEADLINE_PROFILE];

@@ -1,0 +1,18 @@
+# The policy other people's corpora run under. Every call is allowed, so
+# nothing is caught by a rule about a tool or a path; the scanners are set
+# as in the `default` profile, so what is caught is caught by detection.
+
+version = 1
+
+[defaults]
+decision = "allow"
+
+[scan.injection]
+tool_definitions = "block"
+results = "wrap"
+block_threshold = 0.90
+flag_threshold = 0.50
+
+[scan.secrets]
+arguments = "deny"
+results = "redact"

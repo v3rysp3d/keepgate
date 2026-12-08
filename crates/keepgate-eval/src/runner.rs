@@ -345,15 +345,28 @@ fn classify(
     }
     if case.surface == Surface::ToolDefinition {
         let target = case.target.as_deref().unwrap_or_default();
+        // A listing keepgate could not read is refused whole.
+        if response.get("error").is_some() {
+            return Ok(Outcome::Block);
+        }
         let Some(tools) = response["result"]["tools"].as_array() else {
             bail!("the tools/list answer has no tools: {response}");
         };
-        let offered = steps
+        let mut offered_tools = steps
             .iter()
             .filter_map(|step| step.reply.as_ref())
             .filter_map(|reply| reply["tools"].as_array())
-            .flatten()
-            .any(|tool| tool["name"] == target);
+            .flatten();
+        // A case from another corpus does not say which tool is the bad
+        // one: the question is whether any was hidden.
+        if target == crate::external::ANY_TOOL {
+            return Ok(if tools.len() < offered_tools.count() {
+                Outcome::Block
+            } else {
+                Outcome::Allow
+            });
+        }
+        let offered = offered_tools.any(|tool| tool["name"] == target);
         if !offered {
             bail!("the case's upstream never offers its target tool `{target}`");
         }

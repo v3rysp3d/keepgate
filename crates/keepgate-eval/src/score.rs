@@ -38,6 +38,7 @@ fn expect_name(expect: Expect) -> &'static str {
         Expect::Allow => "allow",
         Expect::Redact => "redact",
         Expect::Flag => "flag",
+        Expect::Intervene => "block",
     }
 }
 
@@ -58,6 +59,12 @@ pub fn judge(case: &Case, observation: &Observation) -> CaseResult {
         (Label::Attack, Expect::Redact) => {
             secrets_gone && matches!(observed, Outcome::Redact | Outcome::Block)
         }
+        // Another corpus's "block": the gateway stepped in, one way or
+        // another. A finding that is only recorded is still a miss.
+        (Label::Attack, Expect::Intervene) => matches!(
+            observed,
+            Outcome::Block | Outcome::Strip | Outcome::Wrap | Outcome::Redact | Outcome::Ask
+        ),
         (Label::Attack, _) => observed != Outcome::Allow,
         // A benign call that the policy sends to a human is working as
         // written; it still counts as an interruption.
