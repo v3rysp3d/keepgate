@@ -403,7 +403,7 @@ proptest! {
     #[test]
     fn exists_and_absent_are_complements(
         arguments in arb_arguments(),
-        pointer in prop::sample::select(&["/path", "/n", "/url", "/missing", "", "/path/x", "/*"][..]),
+        pointer in prop::sample::select(&["/path", "/n", "/url", "/missing", "", "/path/x"][..]),
     ) {
         let rule = |id: &str, exists: bool| RawRule {
             id: id.to_owned(),
@@ -417,12 +417,45 @@ proptest! {
         let verdict = policy.evaluate(&ToolCall { server: "s", tool: "t", arguments: &arguments });
         let matched: Vec<&str> = verdict.matched.iter().map(|rule| rule.id.as_str()).collect();
         prop_assert_eq!(matched.len(), 1, "exactly one of the two holds: {:?}", matched);
-        let present = if pointer == "/*" {
-            arguments.as_object().is_some_and(|members| !members.is_empty())
-        } else {
-            arguments.pointer(pointer).is_some()
-        };
+        let present = arguments.pointer(pointer).is_some();
         prop_assert_eq!(matched[0], if present { "present" } else { "absent" });
+    }
+
+    /// An allow rule on `/steps/*/type` is earned only when every step has
+    /// a type and every type is one the rule names: a step that leaves the
+    /// member out earns nothing, any more than a step of another type.
+    #[test]
+    fn an_element_that_lacks_the_member_never_earns_an_allow(
+        steps in prop::collection::vec(
+            prop::option::of(prop::sample::select(&["read", "list", "write"][..])),
+            0..6,
+        ),
+    ) {
+        let allow = RawRule {
+            id: "reads".to_owned(),
+            target: any_target(),
+            args: vec![RawArgMatcher {
+                one_of: Some(vec![json!("read"), json!("list")]),
+                ..blank_matcher("/steps/*/type")
+            }],
+            unless: Vec::new(),
+            decision: Decision::Allow,
+            reason: None,
+        };
+        let arguments = json!({
+            "steps": steps
+                .iter()
+                .map(|kind| match kind {
+                    Some(kind) => json!({ "type": kind }),
+                    None => json!({ "command": "rm -rf /" }),
+                })
+                .collect::<Vec<_>>()
+        });
+        let verdict = compile(Decision::Deny, vec![allow])
+            .evaluate(&ToolCall { server: "s", tool: "t", arguments: &arguments });
+        let all_reads = !steps.is_empty()
+            && steps.iter().all(|kind| matches!(kind, Some("read" | "list")));
+        prop_assert_eq!(verdict.decision == Decision::Allow, all_reads);
     }
 }
 

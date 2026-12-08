@@ -64,40 +64,61 @@ pub(crate) struct ArgMatcher {
     op: Op,
 }
 
-/// The values a pointer with wildcards names in `root`, each with the
-/// plain pointer that leads to it, in document order.
-fn resolve<'a>(root: &'a Value, tokens: &[Option<String>]) -> Vec<(String, &'a Value)> {
+/// What a pointer names in a document.
+#[derive(Debug, Default)]
+struct Resolved<'a> {
+    /// The values it names, each with the plain pointer that leads to it,
+    /// in document order.
+    values: Vec<(String, &'a Value)>,
+    /// How many elements a `*` ran over that do not have the rest of the
+    /// path: a step without a `type`, for `/steps/*/type`.
+    lacking: usize,
+}
+
+/// The values a pointer with wildcards names in `root`.
+fn resolve<'a>(root: &'a Value, tokens: &[Option<String>]) -> Resolved<'a> {
     fn walk<'a>(
         value: &'a Value,
         tokens: &[Option<String>],
         path: &mut String,
-        out: &mut Vec<(String, &'a Value)>,
+        under_wildcard: bool,
+        out: &mut Resolved<'a>,
     ) {
         let Some((token, rest)) = tokens.split_first() else {
-            out.push((path.clone(), value));
+            out.values.push((path.clone(), value));
             return;
         };
-        let mut step = |key: &str, child: &'a Value, path: &mut String| {
+        let before = out.values.len() + out.lacking;
+        let mut reached = false;
+        let mut step = |key: &str,
+                        child: &'a Value,
+                        path: &mut String,
+                        under: bool,
+                        out: &mut Resolved<'a>| {
+            reached = true;
             let length = path.len();
             path.push('/');
             path.push_str(&key.replace('~', "~0").replace('/', "~1"));
-            walk(child, rest, path, out);
+            walk(child, rest, path, under, out);
             path.truncate(length);
         };
         match (value, token) {
             (Value::Object(members), None) => {
                 for (key, child) in members {
-                    step(key, child, path);
+                    step(key, child, path, true, out);
                 }
+                // An empty collection has no elements to lack anything.
+                reached = true;
             }
             (Value::Array(items), None) => {
                 for (index, child) in items.iter().enumerate() {
-                    step(&index.to_string(), child, path);
+                    step(&index.to_string(), child, path, true, out);
                 }
+                reached = true;
             }
             (Value::Object(members), Some(key)) => {
                 if let Some(child) = members.get(key) {
-                    step(key, child, path);
+                    step(key, child, path, under_wildcard, out);
                 }
             }
             (Value::Array(items), Some(key)) => {
@@ -111,15 +132,20 @@ fn resolve<'a>(root: &'a Value, tokens: &[Option<String>]) -> Vec<(String, &'a V
                     .flatten()
                     .and_then(|index| items.get(index))
                 {
-                    step(key, child, path);
+                    step(key, child, path, under_wildcard, out);
                 }
             }
             // A scalar has nothing below it.
             _ => {}
         }
+        // An element a wildcard ran over, from which the path goes no
+        // further.
+        if under_wildcard && !reached && out.values.len() + out.lacking == before {
+            out.lacking += 1;
+        }
     }
-    let mut out = Vec::new();
-    walk(root, tokens, &mut String::new(), &mut out);
+    let mut out = Resolved::default();
+    walk(root, tokens, &mut String::new(), false, &mut out);
     out
 }
 
@@ -257,25 +283,40 @@ impl ArgMatcher {
     /// `Unclear`, including for a value that is not a string; the caller
     /// resolves that against the rule's decision (see `Rule::applies`).
     ///
-    /// A pointer with a wildcard may name several values. `restricting`
+    /// A pointer with a wildcard runs over several elements. `restricting`
     /// says which way a match cuts for the rule: where a match restricts
     /// (the `args` of an `ask` or `deny` rule, the `unless` of an `allow`
-    /// rule) one value that satisfies the operator is enough; where a match
-    /// permits, every value must. So one bad element always meets a
-    /// restriction and one good element never earns an allow.
+    /// rule) one element that satisfies the operator is enough; where a
+    /// match permits, every element must, and an element that lacks the
+    /// member does not. So one bad element always meets a restriction and
+    /// one good element never earns an allow. `exists` follows the same
+    /// rule, element by element: `true` is "has the member" and `false` is
+    /// "lacks it".
     pub(crate) fn judge(&self, arguments: &Value, restricting: bool) -> Judgement {
-        let values = resolve(arguments, &self.tokens);
-        if let Op::Exists(wanted) = self.op {
-            return Judgement::of(values.is_empty() != wanted);
+        let Resolved { values, lacking } = resolve(arguments, &self.tokens);
+        if !self.is_wildcard() {
+            return match (&self.op, values.first()) {
+                (Op::Exists(wanted), found) => Judgement::of(found.is_some() == *wanted),
+                (_, Some((_, value))) => self.judge_value(value),
+                (_, None) => Judgement::No,
+            };
         }
-        if values.is_empty() {
+        // With no elements at all there is nothing to match.
+        let (have, lack) = (values.len(), lacking);
+        if have + lack == 0 {
             return Judgement::No;
         }
-        let each = values.into_iter().map(|(_, value)| self.judge_value(value));
-        if restricting {
-            Judgement::any(each)
-        } else {
-            Judgement::all(each)
+        match self.op {
+            Op::Exists(true) if restricting => Judgement::of(have > 0),
+            Op::Exists(true) => Judgement::of(lack == 0),
+            Op::Exists(false) if restricting => Judgement::of(lack > 0),
+            Op::Exists(false) => Judgement::of(have == 0),
+            _ if restricting => {
+                Judgement::any(values.into_iter().map(|(_, value)| self.judge_value(value)))
+            }
+            // An element without the member cannot satisfy the operator.
+            _ if lack > 0 => Judgement::No,
+            _ => Judgement::all(values.into_iter().map(|(_, value)| self.judge_value(value))),
         }
     }
 
@@ -283,6 +324,7 @@ impl ArgMatcher {
     /// (or that no one can be sure about), as plain pointers.
     pub(crate) fn satisfied_at(&self, arguments: &Value) -> Vec<String> {
         resolve(arguments, &self.tokens)
+            .values
             .into_iter()
             .filter(|(_, value)| {
                 matches!(self.op, Op::Exists(true)) || self.judge_value(value) != Judgement::No
@@ -645,13 +687,21 @@ mod tests {
             (chat, json!({"steps": []}), false, false),
             (chat, json!({}), false, false),
             (chat, json!({"steps": "chat"}), false, false),
-            // An element without the member is simply not among the values.
+            // An element without the member cannot satisfy the operator: it
+            // does not stop a restriction and it does spoil a permission.
             (
                 chat,
                 json!({"steps": [{"type": "chat"}, {"other": 1}]}),
                 true,
-                true,
+                false,
             ),
+            (
+                chat,
+                json!({"steps": [{"type": "chat"}, "chat"]}),
+                true,
+                false,
+            ),
+            (chat, json!({"steps": [{"other": 1}]}), false, false),
             // `*` also runs over an object's members.
             (
                 r#"pointer = "/env/*"
@@ -660,7 +710,22 @@ mod tests {
                 true,
                 false,
             ),
-            // More than one wildcard.
+            // More than one wildcard. A job with no steps has no element
+            // to fall short; a job with no `steps` at all falls short.
+            (
+                r#"pointer = "/jobs/*/steps/*/run"
+                regex = "^ls""#,
+                json!({"jobs": [{"steps": [{"run": "ls"}]}, {"steps": []}]}),
+                true,
+                true,
+            ),
+            (
+                r#"pointer = "/jobs/*/steps/*/run"
+                regex = "^ls""#,
+                json!({"jobs": [{"steps": [{"run": "ls"}]}, {"name": "no steps"}]}),
+                true,
+                false,
+            ),
             (
                 r#"pointer = "/jobs/*/steps/*/run"
                 regex = "curl""#,
@@ -801,31 +866,6 @@ mod tests {
             (r#"pointer = "/config/online-mode""#, false, json!({}), true),
             // The arguments object itself always exists.
             ("pointer = ''", true, json!({}), true),
-            // With a wildcard: whether any element has it at all.
-            (
-                r#"pointer = "/steps/*/command""#,
-                true,
-                json!({"steps": [{"type": "wait"}, {"command": "op me"}]}),
-                true,
-            ),
-            (
-                r#"pointer = "/steps/*/command""#,
-                true,
-                json!({"steps": [{"type": "wait"}]}),
-                false,
-            ),
-            (
-                r#"pointer = "/steps/*/command""#,
-                false,
-                json!({"steps": [{"type": "wait"}]}),
-                true,
-            ),
-            (
-                r#"pointer = "/steps/*/command""#,
-                false,
-                json!({"steps": [{"type": "wait"}, {"command": "x"}]}),
-                false,
-            ),
         ];
         for (pointer, exists, arguments, expected) in cases {
             let matcher = super::matcher_for_tests(pointer, exists);
@@ -838,6 +878,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn exists_with_a_wildcard_is_asked_of_each_element() {
+        let has = super::matcher_for_tests(r#"pointer = "/steps/*/command""#, true);
+        let lacks = super::matcher_for_tests(r#"pointer = "/steps/*/command""#, false);
+        // (steps, has: restricting, permitting; lacks: restricting, permitting)
+        let cases = [
+            // Some have it and some do not.
+            (
+                json!([{"type": "wait"}, {"command": "op me"}]),
+                (true, false),
+                (true, false),
+            ),
+            // All have it.
+            (
+                json!([{"command": "a"}, {"command": null}]),
+                (true, true),
+                (false, false),
+            ),
+            // None has it.
+            (
+                json!([{"type": "wait"}, {"type": "move"}]),
+                (false, false),
+                (true, true),
+            ),
+            // No steps: nothing to ask it of.
+            (json!([]), (false, false), (false, false)),
+        ];
+        for (steps, expect_has, expect_lacks) in cases {
+            let arguments = json!({ "steps": steps });
+            let seen = |matcher: &ArgMatcher| {
+                (
+                    matcher.matches_or(&arguments, true),
+                    matcher.matches_or(&arguments, false),
+                )
+            };
+            assert_eq!(seen(&has), expect_has, "exists = true on {arguments}");
+            assert_eq!(seen(&lacks), expect_lacks, "exists = false on {arguments}");
+        }
+        // No `steps` at all: nothing to ask it of either.
+        assert!(!has.matches_or(&json!({}), true));
+        assert!(!lacks.matches_or(&json!({}), true));
     }
 
     #[test]
