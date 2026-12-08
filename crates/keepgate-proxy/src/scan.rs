@@ -159,6 +159,9 @@ pub(crate) struct Report {
     /// Set for a tool definition the classifier was to read and was not
     /// shown any of, whatever is done about that.
     pub(crate) not_read: bool,
+    /// Set for a tool definition that is hidden on the classifier's word:
+    /// the rules alone would have listed it.
+    pub(crate) by_classifier: bool,
 }
 
 impl Report {
@@ -1721,6 +1724,11 @@ impl Scanner {
         }
         report.unread_only = hide && level != Level::Act;
         report.not_read = second.as_ref().is_some_and(|second| second.not_read);
+        report.by_classifier = hide
+            && level == Level::Act
+            && second
+                .as_ref()
+                .is_some_and(|second| second.verdict.basis == Basis::Classifier);
         (hide, report)
     }
 

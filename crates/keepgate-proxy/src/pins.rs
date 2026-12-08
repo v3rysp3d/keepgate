@@ -126,6 +126,13 @@ pub struct Recorded {
     /// too large to keep.
     #[serde(default)]
     pub definition: Value,
+    /// Set on a pin that was made on trust while the classifier stage had
+    /// not been shown the definition (a listing's budget did not reach
+    /// it). Such a pin, and no other, is withdrawn if a later reading
+    /// finds that same definition to be an injection. Never set on a
+    /// definition a person approved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 /// What is known about one tool.
@@ -441,6 +448,7 @@ impl PinStore {
                     hash: hash.clone(),
                     at: now,
                     definition: kept(definition, kept_bytes),
+                    unread: false,
                 };
                 let state = match entries.get_mut(name) {
                     None if full => SightingState::New { first_time: true },
@@ -590,6 +598,63 @@ impl PinStore {
             (Err(error), _) | (Ok(_), Some(error)) => Err(error),
             (Ok(approved), None) => Ok(approved),
         }
+    }
+
+    /// Note that the pin of `tool`, if it is of the definition `hash`, was
+    /// made while the classifier stage had not read that definition.
+    pub fn mark_unread(&mut self, server: &str, tool: &str, hash: &str) -> Option<PinError> {
+        self.update(|file| {
+            let pinned = file
+                .servers
+                .get_mut(server)
+                .and_then(|tools| tools.get_mut(tool))
+                .and_then(|entry| entry.pinned.as_mut())
+                .filter(|pinned| pinned.hash == hash && !pinned.unread);
+            let altered = pinned.map(|pinned| pinned.unread = true).is_some();
+            ((), altered)
+        })
+        .1
+    }
+
+    /// Withdraw the pin of `tool` because the definition `hash` has been
+    /// read and found to be an injection. Only a pin of exactly that
+    /// definition that was made while it was unread
+    /// ([`PinStore::mark_unread`]) is withdrawn: a pin made after a
+    /// reading, or approved by a person, is left alone whatever is
+    /// offered under its name. The definition stays on record as one the
+    /// server offered and nobody approved, so the server is still one
+    /// with pins and the name is never trusted on first sight again.
+    /// Returns whether a pin was withdrawn.
+    pub fn withdraw_unread(
+        &mut self,
+        server: &str,
+        tool: &str,
+        hash: &str,
+    ) -> (bool, Option<PinError>) {
+        self.update(|file| {
+            let Some(entry) = file
+                .servers
+                .get_mut(server)
+                .and_then(|tools| tools.get_mut(tool))
+            else {
+                return (false, false);
+            };
+            if !entry
+                .pinned
+                .as_ref()
+                .is_some_and(|pinned| pinned.unread && pinned.hash == hash)
+            {
+                return (false, false);
+            }
+            let mut record = entry.pinned.take();
+            if let Some(record) = record.as_mut() {
+                record.unread = false;
+            }
+            if entry.pending.is_none() {
+                entry.pending = record;
+            }
+            (true, true)
+        })
     }
 
     /// Forget every pin of `server`, or one tool's. The next time the

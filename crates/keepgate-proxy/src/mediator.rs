@@ -45,6 +45,11 @@ const SECRET_RULE: &str = "scan.secrets";
 /// The pseudo-rule recorded when a tool's pin decides a call.
 const PIN_RULE: &str = "pins";
 
+/// Most definitions the classifier has condemned that are remembered in
+/// one session: more than any honest server offers, and a bound on what a
+/// hostile one can make the session keep. The oldest is forgotten first.
+const MAX_CONDEMNED: usize = 4096;
+
 /// Most pin findings remembered as already reported in one session.
 const MAX_REPORTED_PINS: usize = 8192;
 
@@ -101,6 +106,13 @@ pub struct Mediator {
     /// whenever it is offered again: a later listing whose budget did not
     /// reach it, or reached less of it, does not clear it.
     poisoned_definitions: HashSet<String>,
+    /// The same digests, oldest first, for forgetting the oldest when the
+    /// memory is full.
+    poisoned_order: VecDeque<String>,
+    /// The names in the listing being filtered whose definition the
+    /// classifier was to read and was not shown: a pin made of one of
+    /// them is marked as made unread.
+    not_read: HashSet<String>,
     /// The calls that were answered with a task handle, by the task's id:
     /// the result of the task is the result of the call, whenever and by
     /// whatever request it is fetched.
@@ -268,6 +280,8 @@ impl Mediator {
             withheld: HashSet::new(),
             unread: HashSet::new(),
             poisoned_definitions: HashSet::new(),
+            poisoned_order: VecDeque::new(),
+            not_read: HashSet::new(),
             tasks: HashMap::new(),
             task_order: VecDeque::new(),
             buckets: Buckets::default(),
@@ -2138,24 +2152,33 @@ impl Mediator {
             // One listing, one budget of the classifier's time.
             let listed: Vec<&Tool> = result.tools.iter().collect();
             let scanned = self.scanner.scan_definitions(&listed);
+            // The definitions this listing's own scan condemned: these,
+            // and not everything offered under their names, may cost a
+            // pin that was made unread.
+            let mut condemned: Vec<&Tool> = Vec::new();
+            self.not_read.clear();
             for (tool, (hide, report)) in result.tools.iter().zip(scanned) {
                 if self.is_poisoned(tool, hide, &report) {
                     poisoned.insert(tool.name.as_ref());
+                    if hide && !report.unread_only {
+                        condemned.push(tool);
+                    }
                 } else if hide {
                     unread.insert(tool.name.as_ref());
+                }
+                if report.not_read {
+                    self.not_read.insert(tool.name.to_string());
                 }
                 self.record_scan("tool_definition", &printable(&tool.name), None, &report);
             }
             // A later page of the same listing cannot clear a name an
             // earlier page had withheld, for the same reason.
             let clears = !matches!(listing, Listing::Continued(_));
-            let mut dropped: Vec<&Tool> = Vec::new();
             for tool in &result.tools {
                 let name = tool.name.as_ref();
                 if poisoned.contains(name) {
                     self.withheld.insert(name.to_owned());
                     self.unread.remove(name);
-                    dropped.push(tool);
                 } else if unread.contains(name) {
                     // Withheld as poisoned by an earlier page: it stays so.
                     let was_poisoned = self.withheld.contains(name) && !self.unread.contains(name);
@@ -2168,7 +2191,7 @@ impl Mediator {
                     self.unread.remove(name);
                 }
             }
-            for tool in dropped {
+            for tool in condemned {
                 self.drop_poisoned_pin(tool);
             }
         }
@@ -2177,9 +2200,16 @@ impl Mediator {
         // One that is withheld only because the classifier has not read it
         // is pinned like any other the rules pass: left out, it would be "a
         // tool with no approved definition" at every later listing, and
-        // reading it would never release it. If the reading then finds it
-        // poisoned, that pin is dropped (`drop_poisoned_pin`), so "never
-        // pinned" holds of every definition the scanners have condemned.
+        // reading it would never release it. Such a pin is marked in the
+        // store as made unread, and if a reading then finds that very
+        // definition poisoned, that pin and no other is withdrawn
+        // (`drop_poisoned_pin`).
+        //
+        // A name offered more than once in a listing: it is withheld if
+        // any definition offered under it is condemned, and no pin is
+        // changed by that. If none is condemned, the pin store holds a
+        // name with two different definitions unapproved and never pins
+        // it on trust (`PinStore::sight`).
         let pinnable: Vec<&Tool> = result
             .tools
             .iter()
@@ -2189,6 +2219,7 @@ impl Mediator {
             })
             .collect();
         self.check_pins(&pinnable, listing, result.next_cursor.as_deref());
+        self.not_read.clear();
         let hide_unapproved = self.enforces_pins_by_hiding();
         let mut hidden = Vec::new();
         result.tools.retain(|tool| {
@@ -2214,45 +2245,54 @@ impl Mediator {
 
 impl Mediator {
     /// Whether a definition is withheld as poisoned: the scan of this
-    /// listing says so, or a scan earlier in the session said so of the
-    /// same definition. The second matters when a listing's budget for
-    /// the classifier did not reach a definition it had condemned before:
-    /// unread is not the same as cleared.
+    /// listing says so, or the classifier said so of the same definition
+    /// earlier in the session. The second matters when a listing's budget
+    /// for the classifier did not reach a definition it had condemned
+    /// before: unread is not the same as cleared.
+    ///
+    /// Only what the classifier condemned is remembered. The rules read
+    /// every definition whole at every listing and need no memory, and
+    /// remembering theirs would let a server fill the memory with
+    /// definitions that cost it nothing to make.
     fn is_poisoned(&mut self, tool: &Tool, hide: bool, report: &Report) -> bool {
-        // How many condemned definitions are remembered: more than any
-        // honest server offers, and a bound on what a hostile one can
-        // make the session keep.
-        const MOST: usize = 4096;
         let digest = pins::definition_digest(&pins::definition(tool));
         if hide && !report.unread_only {
-            if self.poisoned_definitions.len() < MOST {
-                self.poisoned_definitions.insert(digest);
+            if report.by_classifier && self.poisoned_definitions.insert(digest.clone()) {
+                self.poisoned_order.push_back(digest);
+                // Full: the oldest is forgotten, and not the newest
+                // refused, so that filling the memory first does not keep
+                // a later definition out of it.
+                if self.poisoned_order.len() > MAX_CONDEMNED
+                    && let Some(oldest) = self.poisoned_order.pop_front()
+                {
+                    self.poisoned_definitions.remove(&oldest);
+                }
             }
             return true;
         }
         self.poisoned_definitions.contains(&digest)
     }
 
-    /// Drop the pin of a definition that has scanned as an injection. A
-    /// definition is pinned unread where the classifier's budget did not
-    /// reach it at first sight; when a later listing reads it and finds
-    /// it poisoned, the poisoned text must not stay the approved one.
-    /// Only that definition's pin is dropped: an approved definition that
-    /// the server has since replaced with a poisoned one keeps its pin.
+    /// Withdraw the pin of a definition this listing's scan condemned, if
+    /// that pin was made while the definition was unread. A definition is
+    /// pinned unread where the classifier's budget did not reach it at
+    /// first sight; when a later listing reads it and finds it poisoned,
+    /// the poisoned text must not stay the approved one. No other pin is
+    /// touched: not one made after a reading, not one a person approved,
+    /// and not the pin of another definition offered under the same name
+    /// (which would turn a server's next change of that definition into a
+    /// first sight).
     fn drop_poisoned_pin(&mut self, tool: &Tool) {
         let Some(store) = self.pins.as_mut() else {
             return;
         };
         let digest = pins::definition_digest(&pins::definition(tool));
-        let pinned = store
-            .entry(&self.server, &tool.name)
-            .and_then(|entry| entry.pinned.as_ref())
-            .is_some_and(|pinned| pinned.hash == digest);
-        if !pinned {
-            return;
+        let (withdrawn, error) = store.withdraw_unread(&self.server, &tool.name, &digest);
+        if let Some(error) = error {
+            tracing::error!(%error, "the pin of a poisoned definition could not be withdrawn in the file");
         }
-        if let Err(error) = store.forget(&self.server, Some(&tool.name)) {
-            tracing::error!(%error, "the pin of a poisoned definition could not be removed from the file");
+        if !withdrawn {
+            return;
         }
         self.log_after(&Event::Pin {
             server: self.server.clone(),
@@ -2354,6 +2394,8 @@ impl Mediator {
             (PinMode::Enforce, PinChange::Ask) => "ask",
             _ => "warn",
         };
+        // Pins made of definitions the classifier has not read.
+        let mut made_unread: Vec<(String, String)> = Vec::new();
         for sighting in sightings {
             let shown = printable(&sighting.tool);
             let (event, pinned, new) = match sighting.state {
@@ -2362,6 +2404,9 @@ impl Mediator {
                     continue;
                 }
                 SightingState::Pinned => {
+                    if self.not_read.contains(&sighting.tool) {
+                        made_unread.push((sighting.tool.clone(), sighting.hash.clone()));
+                    }
                     self.log_after(&Event::Pin {
                         server: self.server.clone(),
                         tool: shown,
@@ -2436,6 +2481,13 @@ impl Mediator {
                 action: action.to_owned(),
                 policy: Some(self.policy.hash().to_owned()),
             });
+        }
+        if let Some(store) = self.pins.as_mut() {
+            for (tool, hash) in made_unread {
+                if let Some(error) = store.mark_unread(&self.server, &tool, &hash) {
+                    tracing::error!(%error, "a pin could not be marked as made unread");
+                }
+            }
         }
     }
 
