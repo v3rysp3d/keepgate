@@ -42,6 +42,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # And with the optional classifier stage compiled in.
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     name: test (ubuntu-latest)
@@ -51,6 +53,20 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+
+  # The optional classifier stage: built with the feature, and tested as far
+  # as it can be without the model (the pin, the download against a local
+  # server, the arithmetic, what the binary says when the model is missing).
+  # The tests that need the model are ignored here and run where there is
+  # one: `cargo test -p keepgate-classifier --test model -- --ignored`.
+  test-classifier:
+    name: test (classifier feature, no model)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p keepgate -p keepgate-classifier -p keepgate-eval --all-features
 
   test-other-platforms:
     name: test (${{ matrix.os }})
@@ -142,6 +158,15 @@ jobs:
       # so the effect of a rule change is in the diff a reviewer reads.
       - name: The committed scorecard is what this code scores
         run: git diff --exit-code -- scorecard.json SCORECARD.md KNOWN_MISSES.md
+      # The scorecard with the classifier stage on needs a model that is not
+      # in the repository and that this job does not have, so it is made on
+      # a machine that has one (`cargo scorecard-classifier`) and committed;
+      # it is not regenerated here. What is checked is that it was made
+      # beside the scorecard.json above: it records that file's digest, so a
+      # change to a rule or to the corpus fails here until the classifier's
+      # numbers are measured again. Its own numbers are not verified by CI.
+      - name: The classifier scorecard was made beside this scorecard
+        run: cargo run --release --locked -p keepgate-eval -- stage-check
       - name: No category regressed against the base branch
         if: github.event_name == 'pull_request'
         env:
@@ -235,7 +260,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.89 --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +1.89 check --workspace --all-targets --locked
+      - run: cargo +1.89 check --workspace --all-targets --all-features --locked
 
   docs:
     name: rustdoc
