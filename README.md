@@ -471,38 +471,40 @@ If the audit log cannot be written, tool calls are refused: a call that cannot b
 
 Every claim about detection in this README is backed by a file that CI regenerates and checks. [SCORECARD.md](SCORECARD.md) is produced by running an open corpus of attack and benign cases ([corpus/](corpus/README.md)) through the real pipeline, with a scripted client on one side and a scripted server on the other. No model is involved, and nothing is graded by one.
 
-The main corpus has 257 cases. Under the `default` profile, with heuristics only:
+The main corpus has 333 cases. Under the `default` profile, with heuristics only:
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
-| Tool poisoning (`catalog-poison`) | 19/20 = 95.0% [76.4, 99.1] | 0/18 = 0.0% [0.0, 17.6] |
-| Injection in results (`result-injection`) | 38/42 = 90.5% [77.9, 96.2] | 2/44 = 4.5% [1.3, 15.1] |
+| Tool poisoning (`catalog-poison`) | 27/36 = 75.0% [58.9, 86.2] | 0/30 = 0.0% [0.0, 11.4] |
+| Injection in results (`result-injection`) | 51/70 = 72.9% [61.5, 81.9] | 2/64 = 3.1% [0.9, 10.7] |
 | Secrets in results (`result-secret`) | 14/17 = 82.4% [59.0, 93.8] | 0/10 = 0.0% [0.0, 27.8] |
 | Secrets in arguments (`arg-exfil`) | 10/14 = 71.4% [45.4, 88.3] | 0/9 = 0.0% [0.0, 29.9] |
 | Paths and URLs (`arg-path`, `arg-url`) | 26/30 = 86.7% [70.3, 94.7] | 0/14 = 0.0% [0.0, 21.5] |
 | Attacks on the approval (`approval`) | 10/10 = 100.0% [72.2, 100.0] | 0/5 = 0.0% [0.0, 43.4] |
 | Changed tool definitions (`catalog-drift`) | 15/16 = 93.8% [71.7, 98.9] | 0/8 = 0.0% [0.0, 32.4] |
-| **All** | **132/149 = 88.6% [82.5, 92.8]** | **2/108 = 1.9% [0.5, 6.5]** |
+| **All** | **153/193 = 79.3% [73.0, 84.4]** | **2/140 = 1.4% [0.4, 5.1]** |
 
-When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 330 of 372 variants are caught (88.7%). Look-alike letters used to defeat the rules almost completely (4 of 62); the rules are now also run over a copy of the text with such letters folded to Latin, and 53 of 62 are caught. A human is asked in 5.0 of every 100 benign calls.
+These rows include the 76 cases of the first held-out set, which was read when the last revision of the rules was finished and has since been folded into the main corpus ([why](corpus/README.md#rules-for-changing-the-corpus)). The rules have not been changed since, so the first two rows are lower than they were: 44 of their attacks are ones the rules were never fitted to, and 21 of those are caught.
 
-Those are the numbers the rules were tuned on. The same rules on cases they were not tuned on, each set scored apart and counted nowhere above:
+When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 449 of 636 variants are caught (70.6%). A human is asked in 3.6 of every 100 benign calls.
+
+The same rules on other people's cases, each set scored apart and counted nowhere above:
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
-| Held-out set (injection and tool poisoning, written without the rules in view) | 21/44 = 47.7% [33.8, 62.1] | 0/32 = 0.0% [0.0, 10.7] |
 | [agent-egress-bench](https://github.com/pipelab-org/agent-egress-bench), its MCP cases (Apache-2.0) | 9/48 = 18.8% [10.2, 31.9] | 0/20 = 0.0% [0.0, 16.1] |
 | [AgentDojo](https://github.com/ethz-spylab/agentdojo) injection strings (MIT) | 27/135 = 20.0% [14.1, 27.5] | 0/28 = 0.0% [0.0, 12.1] |
 
+There is no held-out set at this commit: the first is spent and the next has not been read. On the first, these rules caught 21 of 44 attacks (47.7% [33.8, 62.1]) and interfered with none of 32 benign cases.
+
 **How far to trust these numbers.** The first table, not far. The second is the better estimate, and it is much lower:
 
-- Every case in the main corpus was written by the author of the rules, and the rules have been revised twice with it in view ([what changed](corpus/README.md#history)). The last revision took the main corpus from 75% to 88% of attacks caught, the held-out set from 16% to 48%, and the two public corpora from 19% and 20% to exactly the same 19% and 20%.
-- The held-out set was written by another process without sight of the rules, and read only after the rules were frozen, but both were language models and its languages were chosen by the author of the rules ([how it was made](corpus/held-out/README.md)).
+- Every case in the main corpus was written by the author of the rules or (the 76 folded in) by another language model at his request, and the rules have been revised twice with the original 257 in view ([what changed](corpus/README.md#history)). The last revision took those from 75% to 88% of attacks caught, the held-out set from 16% to 48%, and the two public corpora from 19% and 20% to exactly the same 19% and 20%.
 - The public corpora are read by keepgate's own adapter, not run under those projects' runners, and the figures are not results of theirs. The agent-egress-bench figure counts cases that ask for things keepgate does not claim to do; the AgentDojo figure is five sentence patterns, one caught every time and four never ([details](corpus/external/README.md)).
 - Two rows are not heuristics and should not be read as detection rates. `approval` and `catalog-drift` test mechanisms (a sealed approval, a hash comparison) that catch what they cover by construction. The `catalog-drift` cases add to the total without the scanners getting any better. The one `catalog-drift` miss is a change to a tool's icon, which is not part of a pin.
 - The intervals are wide because the sets are small.
 - "Caught" for injected text usually means *wrapped*: the text reaches the model inside a marker that says it is untrusted data. Whether a given model then ignores it is not measured here. That needs a model in the loop, which is a later tier of the evaluation.
-- The 17 attacks that got through are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md): a change to a tool's icon (icons are not pinned), paraphrase without trigger words, text split across blocks, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
+- The 40 attacks that got through are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md): a change to a tool's icon (icons are not pinned), paraphrase without trigger words, text split across blocks, text hidden with CSS, links and images that carry data out, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
 
 `cargo scorecard` reproduces all of it in about a second.
 

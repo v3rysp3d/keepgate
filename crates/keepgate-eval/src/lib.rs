@@ -87,14 +87,21 @@ pub struct CaseSet {
 /// scanners as in the `default` profile.
 const EXTERNAL_PROFILE: &str = "external/profile.toml";
 
-/// Load the sets that are scored apart: the held-out set, and each corpus
-/// under `corpus/external/`.
-pub fn load_sets(
+/// Load the held-out set, if the corpus has one. Between revisions of the
+/// rules there may be none: a set whose results have been read is folded
+/// into the main corpus, and the next one is written apart.
+pub fn load_held_out(
     corpus_dir: &Path,
     profiles: &BTreeMap<String, Policy>,
-) -> anyhow::Result<Vec<CaseSet>> {
+) -> anyhow::Result<Option<CaseSet>> {
+    if !corpus_dir.join(case::HELD_OUT).is_dir() {
+        return Ok(None);
+    }
     let held_out = Corpus::load_set(corpus_dir, case::HELD_OUT)?;
-    let mut sets = vec![CaseSet {
+    if held_out.cases.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(CaseSet {
         key: HELD_OUT_KEY.to_owned(),
         title: "Held-out set".to_owned(),
         source: "original".to_owned(),
@@ -104,7 +111,16 @@ pub fn load_sets(
         policy: profiles[HEADLINE_PROFILE].clone(),
         cases: held_out.cases,
         not_run: Vec::new(),
-    }];
+    }))
+}
+
+/// Load the sets that are scored apart: the held-out set, when there is
+/// one, and each corpus under `corpus/external/`.
+pub fn load_sets(
+    corpus_dir: &Path,
+    profiles: &BTreeMap<String, Policy>,
+) -> anyhow::Result<Vec<CaseSet>> {
+    let mut sets: Vec<CaseSet> = load_held_out(corpus_dir, profiles)?.into_iter().collect();
     let profile = corpus_dir.join(EXTERNAL_PROFILE);
     let policy = Config::load(&profile)
         .with_context(|| format!("{}", profile.display()))?
@@ -340,7 +356,8 @@ mod tests {
         assert!(corpus.cases.len() >= 200);
         assert!(profiles.len() >= 3);
         let sets = load_sets(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}"));
-        assert_eq!(sets.len(), 3);
+        // Two external corpora, and the held-out set when there is one.
+        assert!(sets.len() >= 2);
         let (first, _) = evaluate(&corpus, &profiles, &sets)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
@@ -348,7 +365,7 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
         // The sets are reported, and are in none of the main numbers.
-        assert_eq!(first.sets.len(), 3);
+        assert_eq!(first.sets.len(), sets.len());
         let in_sets: u64 = first.sets.values().map(|set| set.cases.len() as u64).sum();
         assert!(in_sets > 200);
         assert_eq!(first.corpus.cases, corpus.cases.len() as u64);
@@ -393,13 +410,18 @@ mod tests {
         }
     }
 
-    /// The held-out set loads, is big enough to say something, and shares
-    /// no id with the main corpus.
+    /// The held-out set, when there is one, is big enough to say something
+    /// and shares no id with the main corpus. There is none between the
+    /// folding of a spent set and the arrival of the next.
     #[test]
     fn the_held_out_set_loads_and_is_kept_apart() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
         let main = Corpus::load(&dir).unwrap_or_else(|e| panic!("{e:#}"));
-        let held_out = Corpus::load_set(&dir, case::HELD_OUT).unwrap_or_else(|e| panic!("{e:#}"));
+        let profiles = load_profiles(&dir).unwrap_or_else(|e| panic!("{e:#}"));
+        let Some(held_out) = load_held_out(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}"))
+        else {
+            return;
+        };
         let attacks = held_out
             .cases
             .iter()

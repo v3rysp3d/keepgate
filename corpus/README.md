@@ -11,7 +11,7 @@ corpus/
   VERSION                 the corpus version; also seeds the mutators
   profiles/*.toml         the policy profiles the cases run under
   <category>/<name>.toml  the cases of the main corpus
-  held-out/               cases the rules were not written against; see held-out/README.md
+  held-out/               cases the rules were not written against, when there is such a set; see held-out/README.md
   external/               other people's corpora, with their licences; see external/README.md
 ```
 

@@ -39,6 +39,12 @@ enum Command {
         /// pipeline. Machine-dependent, so it is not written to a file.
         #[arg(long)]
         timing: bool,
+        /// Run the main corpus only: the held-out set and other people's
+        /// corpora are not loaded, nothing is written, and the cases that
+        /// fail are printed. For working on the rules, which must be done
+        /// without sight of how the other sets score.
+        #[arg(long)]
+        main_only: bool,
     },
     /// Run one case and print what the gateway did with it.
     Show {
@@ -80,7 +86,8 @@ fn main() -> ExitCode {
             corpus,
             out,
             timing,
-        } => run(&corpus, &out, timing),
+            main_only,
+        } => run(&corpus, &out, timing, main_only),
         Command::Show {
             id,
             corpus,
@@ -109,19 +116,48 @@ fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
     std::fs::write(path, contents).with_context(|| format!("cannot write {}", path.display()))
 }
 
-fn run(corpus_dir: &Path, out: &Path, timing: bool) -> anyhow::Result<u8> {
+fn run(corpus_dir: &Path, out: &Path, timing: bool, main_only: bool) -> anyhow::Result<u8> {
     let corpus = Corpus::load(corpus_dir)?;
     let profiles = load_profiles(corpus_dir)?;
     let started = std::time::Instant::now();
-    let sets = load_sets(corpus_dir, &profiles)?;
+    let sets = if main_only {
+        Vec::new()
+    } else {
+        load_sets(corpus_dir, &profiles)?
+    };
     let (scorecard, times) = runtime()?.block_on(evaluate(&corpus, &profiles, &sets))?;
     let elapsed = started.elapsed();
 
-    let mut json = serde_json::to_string_pretty(&scorecard)?;
-    json.push('\n');
-    write(&out.join("scorecard.json"), &json)?;
-    write(&out.join("SCORECARD.md"), &scorecard.markdown())?;
-    write(&out.join("KNOWN_MISSES.md"), &scorecard.misses_markdown())?;
+    if main_only {
+        for case in &scorecard.cases {
+            let what = match (case.pass, case.attack, case.flagged) {
+                (false, true, _) => "missed",
+                (false, false, _) => "interfered",
+                (true, false, true) => "flagged",
+                _ => continue,
+            };
+            println!(
+                "{what:<10} {:<52} expected {:<6} observed {}",
+                case.id, case.expect, case.observed
+            );
+        }
+        for (category, summary) in &scorecard.profiles[HEADLINE_PROFILE].categories {
+            println!(
+                "  {category:<17} recall {}   false positives {}",
+                summary.recall.show(),
+                summary.false_positive_rate.show()
+            );
+        }
+        for (name, rate) in &scorecard.mutation.by_mutator {
+            println!("  mutator {name:<12} {}", rate.show());
+        }
+    } else {
+        let mut json = serde_json::to_string_pretty(&scorecard)?;
+        json.push('\n');
+        write(&out.join("scorecard.json"), &json)?;
+        write(&out.join("SCORECARD.md"), &scorecard.markdown())?;
+        write(&out.join("KNOWN_MISSES.md"), &scorecard.misses_markdown())?;
+    }
 
     println!(
         "corpus {} · {} cases ({} attack, {} benign) · {} profiles · {:.1}s",
