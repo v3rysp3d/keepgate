@@ -1269,6 +1269,7 @@ dependencies = [
  "keepgate-proxy",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml",
 ]

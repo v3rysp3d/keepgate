@@ -108,23 +108,19 @@ impl SettingsInfo {
     }
 }
 
-/// The same cases at the second operating point: rates only, without the
-/// verdict on each case.
+/// The same cases at the second operating point, with the verdict on
+/// each case, so that its rates can be held to them as the defaults' are.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecondPoint {
     /// Its settings.
     pub settings: SettingsInfo,
-    /// Its scorecard, with the lists of cases left out.
+    /// Its scorecard.
     pub scorecard: Scorecard,
 }
 
 impl SecondPoint {
     /// Keep the rates of a run at the second point.
-    pub fn new(settings: &ClassifierSettings, mut scorecard: Scorecard) -> Self {
-        scorecard.cases.clear();
-        for set in scorecard.sets.values_mut() {
-            set.cases.clear();
-        }
+    pub fn new(settings: &ClassifierSettings, scorecard: Scorecard) -> Self {
         SecondPoint {
             settings: SettingsInfo::of(settings),
             scorecard,
@@ -266,6 +262,22 @@ pub fn check(
         ));
     }
     adds_up(&stored.scorecard)?;
+    adds_up(&second.scorecard)?;
+    // The two points are of the same cases: the same corpus and the same
+    // sets, each with as many verdicts.
+    let same_cases = stored.scorecard.corpus.digest == second.scorecard.corpus.digest
+        && stored.scorecard.cases.len() == second.scorecard.cases.len()
+        && stored.scorecard.sets.len() == second.scorecard.sets.len()
+        && stored.scorecard.sets.iter().all(|(key, set)| {
+            second.scorecard.sets.get(key).is_some_and(|other| {
+                other.digest == set.digest && other.cases.len() == set.cases.len()
+            })
+        });
+    if !same_cases {
+        return Err(format!(
+            "{JSON_FILE}: the second operating point is not of the same cases as the first. {again}"
+        ));
+    }
     let rules: Scorecard = serde_json::from_str(scorecard_json)
         .map_err(|error| format!("scorecard.json is not a scorecard: {error}"))?;
     if markdown(&rules, &stored) != stage_markdown {
