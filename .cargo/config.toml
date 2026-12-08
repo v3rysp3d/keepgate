@@ -2,3 +2,7 @@
 # Run the corpus and rewrite scorecard.json, SCORECARD.md and
 # KNOWN_MISSES.md. `cargo scorecard --timing` also prints latency.
 scorecard = "run --release --locked -p keepgate-eval -- run"
+# The same corpus with the classifier stage on, beside the rules alone:
+# rewrites scorecard-classifier.json and SCORECARD-classifier.md. Needs
+# the model (`keepgate model fetch`). `--timing` prints latency.
+scorecard-classifier = "run --release --locked -p keepgate-eval --features classifier -- run --classifier"

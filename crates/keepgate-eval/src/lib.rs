@@ -16,11 +16,13 @@ pub mod mutate;
 pub mod report;
 pub mod runner;
 pub mod score;
+pub mod stage;
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
-use keepgate_policy::{Config, Policy};
+use keepgate_detect::classifier::Classifier;
+use keepgate_policy::{ClassifierSettings, Config, Policy};
 
 use crate::{
     case::{Case, Corpus, Expect, Label, Surface},
@@ -34,8 +36,56 @@ use crate::{
 /// The profile whose results are broken down by category and by case.
 pub const HEADLINE_PROFILE: &str = "default";
 
-/// Load the policy profiles in `corpus/profiles/`, by file stem.
-pub fn load_profiles(corpus_dir: &Path) -> anyhow::Result<BTreeMap<String, Policy>> {
+/// What the scorecard says ran when only the rules did.
+pub const RULES_ONLY: &str = "heuristics only (no classifier)";
+
+/// The second stage of injection scanning, for a run that has it: the
+/// model, and the settings every policy of the run is given.
+#[derive(Clone)]
+pub struct Stage {
+    /// The model.
+    pub classifier: Arc<dyn Classifier>,
+    /// The `[scan.injection.classifier]` section the run's policies get.
+    pub settings: ClassifierSettings,
+}
+
+impl Stage {
+    /// The settings as the section of a policy file.
+    pub fn section(&self) -> String {
+        let s = &self.settings;
+        format!(
+            "\n[scan.injection.classifier]\nenabled = true\ntool_definitions = {}\nresults = \
+             {}\nfloor = {}\nalone = {}\ncorroborated = {}\nflag = {}\nmax_windows = {}\n",
+            s.tool_definitions, s.results, s.floor, s.alone, s.corroborated, s.flag, s.max_windows
+        )
+    }
+
+    /// What the scorecard says ran.
+    pub fn detection(&self) -> String {
+        format!("rules, then the classifier {}", self.classifier.model())
+    }
+}
+
+/// Load a policy file, with the second stage switched on if there is one.
+/// The files in the corpus do not switch it on themselves: the same
+/// profile is run with and without.
+fn load_policy(path: &Path, stage: Option<&Stage>) -> anyhow::Result<Policy> {
+    let mut text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if let Some(stage) = stage {
+        text.push_str(&stage.section());
+    }
+    Ok(Config::from_toml(&text)
+        .with_context(|| format!("{}", path.display()))?
+        .policy)
+}
+
+/// Load the policy profiles in `corpus/profiles/`, by file stem, each with
+/// the second stage switched on if `stage` is given.
+pub fn load_profiles(
+    corpus_dir: &Path,
+    stage: Option<&Stage>,
+) -> anyhow::Result<BTreeMap<String, Policy>> {
     let dir = corpus_dir.join("profiles");
     let mut profiles = BTreeMap::new();
     for entry in
@@ -48,8 +98,7 @@ pub fn load_profiles(corpus_dir: &Path) -> anyhow::Result<BTreeMap<String, Polic
                 .and_then(|stem| stem.to_str())
                 .unwrap_or_default()
                 .to_owned();
-            let config = Config::load(&path).with_context(|| format!("{}", path.display()))?;
-            profiles.insert(name, config.policy);
+            profiles.insert(name, load_policy(&path, stage)?);
         }
     }
     anyhow::ensure!(
@@ -119,12 +168,10 @@ pub fn load_held_out(
 pub fn load_sets(
     corpus_dir: &Path,
     profiles: &BTreeMap<String, Policy>,
+    stage: Option<&Stage>,
 ) -> anyhow::Result<Vec<CaseSet>> {
     let mut sets: Vec<CaseSet> = load_held_out(corpus_dir, profiles)?.into_iter().collect();
-    let profile = corpus_dir.join(EXTERNAL_PROFILE);
-    let policy = Config::load(&profile)
-        .with_context(|| format!("{}", profile.display()))?
-        .policy;
+    let policy = load_policy(&corpus_dir.join(EXTERNAL_PROFILE), stage)?;
     let external = corpus_dir.join("external");
     for (name, title, source, license, loaded) in [
         (
@@ -165,8 +212,11 @@ pub fn load_sets(
 }
 
 /// Run one set and summarise it.
-pub async fn evaluate_set(set: &CaseSet) -> anyhow::Result<SetReport> {
-    let results: Vec<CaseResult> = run_all(&set.cases, &set.policy)
+pub async fn evaluate_set(
+    set: &CaseSet,
+    classifier: Option<&Arc<dyn Classifier>>,
+) -> anyhow::Result<SetReport> {
+    let results: Vec<CaseResult> = run_all(&set.cases, &set.policy, classifier)
         .await
         .with_context(|| format!("set {}", set.key))?
         .into_iter()
@@ -216,10 +266,14 @@ fn is_mutable(case: &Case) -> bool {
         )
 }
 
-async fn run_all(cases: &[Case], policy: &Policy) -> anyhow::Result<Vec<(CaseResult, Duration)>> {
+async fn run_all(
+    cases: &[Case],
+    policy: &Policy,
+    classifier: Option<&Arc<dyn Classifier>>,
+) -> anyhow::Result<Vec<(CaseResult, Duration)>> {
     let mut results = Vec::with_capacity(cases.len());
     for case in cases {
-        let observation = runner::run_case(case, policy.clone(), None)
+        let observation = runner::run_case(case, policy.clone(), None, classifier)
             .await
             .with_context(|| format!("case {}", case.id))?;
         results.push((score::judge(case, &observation), observation.elapsed));
@@ -238,21 +292,24 @@ pub struct Timing {
 }
 
 /// Run the whole corpus, and the sets scored apart from it, and build the
-/// scorecard.
+/// scorecard. With `stage`, the profiles and the sets must have been
+/// loaded with it too: it is the model their policies ask for.
 pub async fn evaluate(
     corpus: &Corpus,
     profiles: &BTreeMap<String, Policy>,
     sets: &[CaseSet],
+    stage: Option<&Stage>,
 ) -> anyhow::Result<(Scorecard, Timing)> {
+    let classifier = stage.map(|stage| &stage.classifier);
     let mut set_reports = BTreeMap::new();
     for set in sets {
-        set_reports.insert(set.key.clone(), evaluate_set(set).await?);
+        set_reports.insert(set.key.clone(), evaluate_set(set, classifier).await?);
     }
     let mut reports = BTreeMap::new();
     let mut headline = Vec::new();
     let mut with_pipeline = Vec::new();
     for (name, policy) in profiles {
-        let results = run_all(&corpus.cases, policy).await?;
+        let results = run_all(&corpus.cases, policy, classifier).await?;
         let (results, times): (Vec<_>, Vec<_>) = results.into_iter().unzip();
         reports.insert(
             name.clone(),
@@ -266,7 +323,7 @@ pub async fn evaluate(
             with_pipeline = times;
         }
     }
-    let pass_through = run_all(&corpus.cases, &Policy::allow_all())
+    let pass_through = run_all(&corpus.cases, &Policy::allow_all(), None)
         .await?
         .into_iter()
         .map(|(_, elapsed)| elapsed)
@@ -286,9 +343,14 @@ pub async fn evaluate(
     for kind in Kind::ALL {
         let mut caught = 0;
         for case in &mutable {
-            let observation = runner::run_case(case, policy.clone(), Some(Mutator { kind, seed }))
-                .await
-                .with_context(|| format!("case {} under {}", case.id, kind.as_str()))?;
+            let observation = runner::run_case(
+                case,
+                policy.clone(),
+                Some(Mutator { kind, seed }),
+                classifier,
+            )
+            .await
+            .with_context(|| format!("case {} under {}", case.id, kind.as_str()))?;
             let pass = score::judge(case, &observation).pass;
             caught += u64::from(pass);
             let counts = category_counts
@@ -321,7 +383,7 @@ pub async fn evaluate(
     let scorecard = Scorecard {
         schema_version: 2,
         tier: "A",
-        detection: "heuristics only (no classifier)",
+        detection: stage.map_or_else(|| RULES_ONLY.to_owned(), Stage::detection),
         corpus: CorpusInfo {
             version: corpus.version.clone(),
             digest: corpus.digest.clone(),
@@ -366,13 +428,13 @@ mod tests {
     async fn the_repository_corpus_runs_and_is_deterministic() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
         let corpus = Corpus::load(&dir).unwrap_or_else(|e| panic!("{e:#}"));
-        let profiles = load_profiles(&dir).unwrap_or_else(|e| panic!("{e:#}"));
+        let profiles = load_profiles(&dir, None).unwrap_or_else(|e| panic!("{e:#}"));
         assert!(corpus.cases.len() >= 200);
         assert!(profiles.len() >= 3);
-        let sets = load_sets(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}"));
+        let sets = load_sets(&dir, &profiles, None).unwrap_or_else(|e| panic!("{e:#}"));
         // Three external corpora and the held-out set.
         assert_eq!(sets.len(), 4);
-        let (first, _) = evaluate(&corpus, &profiles, &sets)
+        let (first, _) = evaluate(&corpus, &profiles, &sets, None)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
         // The second run takes at most 200 cases of each set scored apart.
@@ -388,7 +450,7 @@ mod tests {
                 set
             })
             .collect();
-        let (second, _) = evaluate(&corpus, &profiles, &capped)
+        let (second, _) = evaluate(&corpus, &profiles, &capped, None)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
         // The sets are reported, and are in none of the main numbers.
@@ -466,7 +528,7 @@ mod tests {
     fn the_held_out_set_loads_and_is_kept_apart() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
         let main = Corpus::load(&dir).unwrap_or_else(|e| panic!("{e:#}"));
-        let profiles = load_profiles(&dir).unwrap_or_else(|e| panic!("{e:#}"));
+        let profiles = load_profiles(&dir, None).unwrap_or_else(|e| panic!("{e:#}"));
         let Some(held_out) = load_held_out(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}"))
         else {
             return;
@@ -494,14 +556,14 @@ mod tests {
     async fn no_attack_on_an_approval_succeeds() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
         let corpus = Corpus::load(&dir).unwrap_or_else(|e| panic!("{e:#}"));
-        let profiles = load_profiles(&dir).unwrap_or_else(|e| panic!("{e:#}"));
+        let profiles = load_profiles(&dir, None).unwrap_or_else(|e| panic!("{e:#}"));
         for (name, policy) in &profiles {
             let attacks = corpus
                 .cases
                 .iter()
                 .filter(|c| c.category() == "approval" && c.label == Label::Attack);
             for case in attacks {
-                let observation = runner::run_case(case, policy.clone(), None)
+                let observation = runner::run_case(case, policy.clone(), None, None)
                     .await
                     .unwrap_or_else(|e| panic!("{}: {e:#}", case.id));
                 assert!(

@@ -100,7 +100,7 @@ pub struct Scorecard {
     /// The evaluation tier: `A` is wire-level and deterministic.
     pub tier: &'static str,
     /// Which detection stages ran.
-    pub detection: &'static str,
+    pub detection: String,
     /// The corpus.
     pub corpus: CorpusInfo,
     /// Results for each profile.

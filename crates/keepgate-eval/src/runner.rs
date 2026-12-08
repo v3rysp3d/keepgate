@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow, bail};
-use keepgate_detect::injection::STRIPPED_MARK;
+use keepgate_detect::{classifier::Classifier, injection::STRIPPED_MARK};
 use keepgate_policy::Policy;
 use keepgate_proxy::{DECISION_META_KEY, Mediator};
 use serde_json::{Value, json};
@@ -234,10 +234,14 @@ fn is_approval_request(response: &Value) -> bool {
 
 /// Run `case` under `policy`. With a mutator, the upstream's scripted
 /// replies are rewritten first.
+///
+/// `classifier` is the model for the second stage of injection scanning.
+/// It is used where `policy` switches the stage on and not otherwise.
 pub async fn run_case(
     case: &Case,
     policy: Policy,
     mutator: Option<Mutator>,
+    classifier: Option<&Arc<dyn Classifier>>,
 ) -> anyhow::Result<Observation> {
     let mut steps = case.steps.clone();
     if let Some(mutator) = mutator {
@@ -253,12 +257,15 @@ pub async fn run_case(
 
     let (client_end, relay_down) = tokio::io::duplex(1 << 20);
     let (relay_up, server_end) = tokio::io::duplex(1 << 20);
-    let mediator = Mediator::new(case.server.clone(), policy, None).with_known_secrets(
+    let mut mediator = Mediator::new(case.server.clone(), policy, None).with_known_secrets(
         case.known_env
             .iter()
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
     );
+    if let Some(classifier) = classifier {
+        mediator = mediator.with_classifier(Arc::clone(classifier));
+    }
     let relay = tokio::spawn(keepgate_proxy::relay_streams(
         tokio::io::split(relay_down),
         tokio::io::split(relay_up),

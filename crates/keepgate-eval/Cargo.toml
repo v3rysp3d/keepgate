@@ -15,8 +15,14 @@ publish = false
 name = "keepgate-eval"
 path = "src/main.rs"
 
+[features]
+# Score the corpus with the classifier stage as well (`cargo
+# scorecard-classifier`). Needs the model on disk.
+classifier = ["dep:keepgate-classifier"]
+
 [dependencies]
 keepgate-core = { workspace = true }
+keepgate-classifier = { workspace = true, optional = true }
 keepgate-detect = { workspace = true }
 keepgate-policy = { workspace = true }
 keepgate-proxy = { workspace = true }

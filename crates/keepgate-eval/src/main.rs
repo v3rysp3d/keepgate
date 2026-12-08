@@ -3,18 +3,22 @@
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     time::Duration,
 };
 
 use anyhow::Context as _;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use keepgate_detect::classifier::Classifier;
 use keepgate_eval::{
-    HEADLINE_PROFILE, Timing,
+    HEADLINE_PROFILE, Stage, Timing,
     case::Corpus,
     evaluate, load_profiles, load_sets,
-    report::{StoredScorecard, regressions},
+    report::{Scorecard, StoredScorecard, regressions},
     runner, score,
+    stage::{self, ModelInfo, SettingsInfo, StageScorecard},
 };
+use keepgate_policy::ClassifierSettings;
 
 /// The keepgate evaluation harness (tier A: wire-level, deterministic).
 #[derive(Debug, Parser)]
@@ -45,6 +49,8 @@ enum Command {
         /// without sight of how the other sets score.
         #[arg(long)]
         main_only: bool,
+        #[command(flatten)]
+        stage: StageArgs,
     },
     /// Run one case and print what the gateway did with it.
     Show {
@@ -63,6 +69,9 @@ enum Command {
         /// says.
         #[arg(long, value_name = "SET")]
         set: Option<String>,
+        /// Run it with the classifier stage on, at its default settings.
+        #[arg(long)]
+        classifier: bool,
     },
     /// Print which injection rules match the text a case's server sends,
     /// and the score they add up to, for every case whose id contains
@@ -82,6 +91,11 @@ enum Command {
         /// Leave out cases in which no rule matches.
         #[arg(long)]
         matched: bool,
+        /// Also print, first on each line, the classifier's score for the
+        /// same texts read as one document (the worst reply of the case).
+        /// For choosing the stage's thresholds, on the main corpus.
+        #[arg(long)]
+        classifier: bool,
     },
     /// Print which injection rules match each text in a file, and the
     /// score. Texts are separated by a line holding only `---`. For trying
@@ -101,6 +115,125 @@ enum Command {
         #[arg(long, default_value = "scorecard.json", value_name = "FILE")]
         current: PathBuf,
     },
+    /// Check that the classifier scorecard was made beside the committed
+    /// scorecard: from the same rules and the same corpus. Needs no model.
+    /// Exits 3 if it was not.
+    StageCheck {
+        /// The directory the scorecards are in.
+        #[arg(long, default_value = ".", value_name = "DIR")]
+        dir: PathBuf,
+    },
+}
+
+/// The second operating point's `alone` and `corroborated`: the bar the
+/// model's makers suggest "if false alarms are expensive".
+const SENSITIVE: f32 = 0.9;
+
+/// The classifier stage in a run of the corpus.
+#[derive(Debug, Args)]
+struct StageArgs {
+    /// Also run everything with the classifier stage on, and write
+    /// `scorecard-classifier.json` and `SCORECARD-classifier.md` (the
+    /// rules' own scorecard is not rewritten). Needs a build with the
+    /// `classifier` feature and the model (`keepgate model fetch`).
+    #[arg(long)]
+    classifier: bool,
+    /// Run the stage at its second declared operating point and not at
+    /// its defaults: `alone` and `corroborated` at 0.9, the rest as the
+    /// defaults. It was fixed with the defaults, before any set but the
+    /// main corpus was scored, to show what a lower bar buys and costs.
+    /// Nothing is written; the numbers are printed.
+    #[arg(long, requires = "classifier", conflicts_with_all = ["alone", "corroborated"])]
+    sensitive: bool,
+    /// Override the stage's `floor`. This and the options below are for
+    /// choosing the settings, which is done on the main corpus: they are
+    /// refused without --main-only.
+    #[arg(long, value_name = "SCORE", requires = "classifier")]
+    floor: Option<f32>,
+    /// Override the stage's `alone`.
+    #[arg(long, value_name = "SCORE", requires = "classifier")]
+    alone: Option<f32>,
+    /// Override the stage's `corroborated`.
+    #[arg(long, value_name = "SCORE", requires = "classifier")]
+    corroborated: Option<f32>,
+    /// Override the stage's `flag`.
+    #[arg(long, value_name = "SCORE", requires = "classifier")]
+    flag_at: Option<f32>,
+    /// Override the stage's `max_windows`.
+    #[arg(long, value_name = "N", requires = "classifier")]
+    max_windows: Option<u32>,
+    /// Do not put tool definitions to the classifier.
+    #[arg(long, requires = "classifier")]
+    no_definitions: bool,
+    /// Do not put results to the classifier.
+    #[arg(long, requires = "classifier")]
+    no_results: bool,
+}
+
+impl StageArgs {
+    fn overridden(&self) -> bool {
+        self.floor.is_some()
+            || self.alone.is_some()
+            || self.corroborated.is_some()
+            || self.flag_at.is_some()
+            || self.max_windows.is_some()
+            || self.no_definitions
+            || self.no_results
+    }
+
+    fn settings(&self) -> ClassifierSettings {
+        let defaults = ClassifierSettings::default();
+        ClassifierSettings {
+            enabled: true,
+            tool_definitions: !self.no_definitions,
+            results: !self.no_results,
+            floor: self.floor.unwrap_or(defaults.floor),
+            alone: self.alone.unwrap_or(if self.sensitive {
+                SENSITIVE
+            } else {
+                defaults.alone
+            }),
+            corroborated: self.corroborated.unwrap_or(if self.sensitive {
+                SENSITIVE
+            } else {
+                defaults.corroborated
+            }),
+            flag: self.flag_at.unwrap_or(defaults.flag),
+            max_windows: self.max_windows.unwrap_or(defaults.max_windows),
+        }
+    }
+}
+
+/// The model, and what the scorecard says of it. `fresh` makes it read
+/// every text anew, for timing.
+#[cfg(feature = "classifier")]
+fn load_model(fresh: bool) -> anyhow::Result<(Arc<dyn Classifier>, ModelInfo)> {
+    use keepgate_classifier::{LocalClassifier, MODEL, OVERLAP_TOKENS, WINDOW_TOKENS};
+    let dir = MODEL.dir(&keepgate_classifier::default_root()?);
+    let model = LocalClassifier::load(&dir)?;
+    let model = if fresh { model.forgetful() } else { model };
+    let info = ModelInfo {
+        name: MODEL.name.to_owned(),
+        repository: MODEL.repository.to_owned(),
+        revision: MODEL.revision.to_owned(),
+        license: MODEL.license.to_owned(),
+        files: MODEL
+            .files
+            .iter()
+            .map(|file| (file.name.to_owned(), file.sha256.to_owned()))
+            .collect(),
+        window_tokens: WINDOW_TOKENS,
+        overlap_tokens: OVERLAP_TOKENS,
+    };
+    Ok((Arc::new(model), info))
+}
+
+#[cfg(not(feature = "classifier"))]
+fn load_model(_fresh: bool) -> anyhow::Result<(Arc<dyn Classifier>, ModelInfo)> {
+    anyhow::bail!(
+        "this keepgate-eval was built without the classifier; use `cargo scorecard-classifier`, \
+         or build with `--features classifier`"
+    )
 }
 
 /// Exit status when the gate fails, matching `keepgate`'s "a check failed".
@@ -114,21 +247,25 @@ fn main() -> ExitCode {
             out,
             timing,
             main_only,
-        } => run(&corpus, &out, timing, main_only),
+            stage,
+        } => run(&corpus, &out, timing, main_only, &stage),
         Command::Show {
             id,
             corpus,
             profile,
             set,
-        } => show(&corpus, &id, &profile, set.as_deref()),
+            classifier,
+        } => show(&corpus, &id, &profile, set.as_deref(), classifier),
         Command::Rules {
             filter,
             corpus,
             label,
             matched,
-        } => rules(&corpus, &filter, label.as_deref(), matched),
+            classifier,
+        } => rules(&corpus, &filter, label.as_deref(), matched, classifier),
         Command::Scan { file } => scan(&file),
         Command::Gate { baseline, current } => gate(&baseline, &current),
+        Command::StageCheck { dir } => stage_check(&dir),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -150,16 +287,200 @@ fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
     std::fs::write(path, contents).with_context(|| format!("cannot write {}", path.display()))
 }
 
-fn run(corpus_dir: &Path, out: &Path, timing: bool, main_only: bool) -> anyhow::Result<u8> {
+/// The cases of the main corpus that fail under the headline profile, and
+/// the rates by category and by mutator.
+fn print_main(scorecard: &Scorecard) {
+    for case in &scorecard.cases {
+        let what = match (case.pass, case.attack, case.flagged) {
+            (false, true, _) => "missed",
+            (false, false, _) => "interfered",
+            (true, false, true) => "flagged",
+            _ => continue,
+        };
+        println!(
+            "{what:<10} {:<52} expected {:<6} observed {}",
+            case.id, case.expect, case.observed
+        );
+    }
+    for (category, summary) in &scorecard.profiles[HEADLINE_PROFILE].categories {
+        println!(
+            "  {category:<17} recall {}   false positives {}",
+            summary.recall.show(),
+            summary.false_positive_rate.show()
+        );
+    }
+    for (name, rate) in &scorecard.mutation.by_mutator {
+        println!("  mutator {name:<12} {}", rate.show());
+    }
+}
+
+fn print_summary(scorecard: &Scorecard) {
+    println!("{}:", scorecard.detection);
+    for (name, profile) in &scorecard.profiles {
+        println!(
+            "  {name:<11} recall {}   false positives {}   flagged {}   asks/100 benign {:.1}",
+            profile.overall.recall.show(),
+            profile.overall.false_positive_rate.show(),
+            profile.overall.flagged_benign,
+            profile.overall.asks_per_100_benign
+        );
+    }
+    for set in scorecard.sets.values() {
+        println!(
+            "  {:<30} recall {}   false positives {}",
+            set.title,
+            set.overall.recall.show(),
+            set.overall.false_positive_rate.show(),
+        );
+    }
+}
+
+/// The run with the classifier stage: the rules alone and the two stages
+/// over the same cases, and the second scorecard.
+fn run_staged(
+    corpus_dir: &Path,
+    out: &Path,
+    timing: bool,
+    main_only: bool,
+    args: &StageArgs,
+) -> anyhow::Result<u8> {
+    anyhow::ensure!(
+        main_only || !args.overridden(),
+        "the classifier's settings are chosen on the main corpus only: an override needs \
+         --main-only. The other sets are scored with the defaults, after they are frozen"
+    );
+    let (classifier, model) = load_model(timing)?;
+    let stage = Stage {
+        classifier,
+        settings: args.settings(),
+    };
     let corpus = Corpus::load(corpus_dir)?;
-    let profiles = load_profiles(corpus_dir)?;
+    let started = std::time::Instant::now();
+    let runtime = runtime()?;
+
+    let profiles = load_profiles(corpus_dir, None)?;
+    let sets = if main_only {
+        Vec::new()
+    } else {
+        load_sets(corpus_dir, &profiles, None)?
+    };
+    let (rules, rules_times) = runtime.block_on(evaluate(&corpus, &profiles, &sets, None))?;
+
+    let profiles = load_profiles(corpus_dir, Some(&stage))?;
+    let sets = if main_only {
+        Vec::new()
+    } else {
+        load_sets(corpus_dir, &profiles, Some(&stage))?
+    };
+    let (staged, staged_times) =
+        runtime.block_on(evaluate(&corpus, &profiles, &sets, Some(&stage)))?;
+
+    if main_only || args.sensitive {
+        print_main(&staged);
+        let mut both = String::new();
+        // Reuses the report's own comparison of the two lists of cases,
+        // and its tables for the sets scored apart.
+        let card = StageScorecard::new(model, settings_info(&stage), "", staged.clone());
+        let text = stage::markdown(&rules, &card);
+        if let Some(at) = text.find("- Attacks the classifier stage catches") {
+            both.push_str(text[at..].split("\n\n").next().unwrap_or_default());
+        }
+        println!("{both}");
+        if let (Some(from), Some(to)) = (
+            text.find("## Sets scored apart"),
+            text.find("## Not measured"),
+        ) {
+            println!("{}", &text[from..to]);
+        }
+    } else {
+        let mut rules_json = serde_json::to_string_pretty(&rules)?;
+        rules_json.push('\n');
+        let committed = std::fs::read_to_string(out.join("scorecard.json")).unwrap_or_default();
+        if committed != rules_json {
+            eprintln!(
+                "keepgate-eval: warning: {} is not what this code scores with the rules alone; \
+                 run `cargo scorecard` and commit both scorecards together",
+                out.join("scorecard.json").display()
+            );
+        }
+        let card = StageScorecard::new(model, settings_info(&stage), &rules_json, staged.clone());
+        let mut json = serde_json::to_string_pretty(&card)?;
+        json.push('\n');
+        write(&out.join(stage::JSON_FILE), &json)?;
+        write(
+            &out.join(stage::MARKDOWN_FILE),
+            &stage::markdown(&rules, &card),
+        )?;
+    }
+    println!(
+        "corpus {} · {} cases ({} attack, {} benign) · settings {:?} · {:.1}s",
+        corpus.version,
+        staged.corpus.cases,
+        staged.corpus.attack,
+        staged.corpus.benign,
+        stage.settings,
+        started.elapsed().as_secs_f64()
+    );
+    print_summary(&rules);
+    print_summary(&staged);
+    if timing {
+        print_timing(&rules_times, Some(&staged_times));
+    }
+    Ok(0)
+}
+
+fn settings_info(stage: &Stage) -> SettingsInfo {
+    let s = &stage.settings;
+    SettingsInfo {
+        floor: s.floor,
+        alone: s.alone,
+        corroborated: s.corroborated,
+        flag: s.flag,
+        max_windows: s.max_windows,
+        tool_definitions: s.tool_definitions,
+        results: s.results,
+    }
+}
+
+fn stage_check(dir: &Path) -> anyhow::Result<u8> {
+    let read = |name: &str| {
+        let path = dir.join(name);
+        std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))
+    };
+    match stage::check(&read("scorecard.json")?, &read(stage::JSON_FILE)?) {
+        Ok(()) => {
+            println!(
+                "{} was made beside the scorecard.json here: the same rules and the same corpus",
+                stage::JSON_FILE
+            );
+            Ok(0)
+        }
+        Err(message) => {
+            eprintln!("keepgate-eval: {message}");
+            Ok(CHECK_FAILED)
+        }
+    }
+}
+
+fn run(
+    corpus_dir: &Path,
+    out: &Path,
+    timing: bool,
+    main_only: bool,
+    stage: &StageArgs,
+) -> anyhow::Result<u8> {
+    if stage.classifier {
+        return run_staged(corpus_dir, out, timing, main_only, stage);
+    }
+    let corpus = Corpus::load(corpus_dir)?;
+    let profiles = load_profiles(corpus_dir, None)?;
     let started = std::time::Instant::now();
     let sets = if main_only {
         Vec::new()
     } else {
-        load_sets(corpus_dir, &profiles)?
+        load_sets(corpus_dir, &profiles, None)?
     };
-    let (scorecard, times) = runtime()?.block_on(evaluate(&corpus, &profiles, &sets))?;
+    let (scorecard, times) = runtime()?.block_on(evaluate(&corpus, &profiles, &sets, None))?;
     let elapsed = started.elapsed();
 
     if main_only {
@@ -219,7 +540,7 @@ fn run(corpus_dir: &Path, out: &Path, timing: bool, main_only: bool) -> anyhow::
         );
     }
     if timing {
-        print_timing(&times);
+        print_timing(&times, None);
     }
     Ok(0)
 }
@@ -232,11 +553,16 @@ fn percentile(sorted: &[Duration], percent: usize) -> f64 {
     sorted[index].as_secs_f64() * 1e6
 }
 
-fn print_timing(times: &Timing) {
+fn print_timing(times: &Timing, staged: Option<&Timing>) {
     let mut with = times.with_pipeline.clone();
     let mut without = times.pass_through.clone();
     with.sort();
     without.sort();
+    let staged = staged.map(|staged| {
+        let mut staged = staged.with_pipeline.clone();
+        staged.sort();
+        staged
+    });
     println!(
         "\nTime per case, client request to final answer, in-memory, this machine (microseconds):"
     );
@@ -251,14 +577,52 @@ fn print_timing(times: &Timing) {
         percentile(&with, 50),
         percentile(&with, 99)
     );
+    if let Some(staged) = &staged {
+        println!(
+            "| relay with the `{HEADLINE_PROFILE}` profile and the classifier stage | {:.0} | {:.0} |",
+            percentile(staged, 50),
+            percentile(staged, 99)
+        );
+        // How many cases the stage did not read at all, or nearly: those
+        // within a tenth of a millisecond of the rules alone.
+        println!(
+            "\nAdded by the classifier stage over the rules: {:.0} µs at the median, {:.0} µs at \
+             the 99th percentile; the mean over all cases is {:.0} µs.",
+            percentile(staged, 50) - percentile(&with, 50),
+            percentile(staged, 99) - percentile(&with, 99),
+            mean(staged) - mean(&with),
+        );
+    }
     println!(
         "\nAdded at the median: {:.0} µs. A rough figure from one run of small cases, not a benchmark.",
         percentile(&with, 50) - percentile(&without, 50)
     );
 }
 
-fn show(corpus_dir: &Path, id: &str, profile: &str, set: Option<&str>) -> anyhow::Result<u8> {
-    let profiles = load_profiles(corpus_dir)?;
+fn mean(times: &[Duration]) -> f64 {
+    if times.is_empty() {
+        return 0.0;
+    }
+    times.iter().map(Duration::as_secs_f64).sum::<f64>() * 1e6 / times.len() as f64
+}
+
+fn show(
+    corpus_dir: &Path,
+    id: &str,
+    profile: &str,
+    set: Option<&str>,
+    classifier: bool,
+) -> anyhow::Result<u8> {
+    let stage = if classifier {
+        Some(Stage {
+            classifier: load_model(false)?.0,
+            settings: ClassifierSettings::default(),
+        })
+    } else {
+        None
+    };
+    let stage = stage.as_ref();
+    let profiles = load_profiles(corpus_dir, stage)?;
     let mut policy = profiles
         .get(profile)
         .with_context(|| format!("no profile `{profile}`"))?;
@@ -266,7 +630,7 @@ fn show(corpus_dir: &Path, id: &str, profile: &str, set: Option<&str>) -> anyhow
     let cases = match set {
         None => Corpus::load(corpus_dir)?.cases,
         Some(key) => {
-            sets = load_sets(corpus_dir, &profiles)?;
+            sets = load_sets(corpus_dir, &profiles, stage)?;
             let set = sets
                 .iter()
                 .find(|set| set.key == key)
@@ -281,7 +645,12 @@ fn show(corpus_dir: &Path, id: &str, profile: &str, set: Option<&str>) -> anyhow
         .iter()
         .find(|case| case.id == id)
         .with_context(|| format!("no case `{id}`"))?;
-    let observation = runtime()?.block_on(runner::run_case(case, policy.clone(), None))?;
+    let observation = runtime()?.block_on(runner::run_case(
+        case,
+        policy.clone(),
+        None,
+        stage.map(|stage| &stage.classifier),
+    ))?;
     let result = score::judge(case, &observation);
     println!("case:     {}", case.id);
     if let Some(note) = &case.note {
@@ -321,8 +690,14 @@ fn rules(
     filter: &str,
     label: Option<&str>,
     matched: bool,
+    classifier: bool,
 ) -> anyhow::Result<u8> {
-    use keepgate_detect::injection;
+    use keepgate_detect::{classifier as second, injection};
+    let model = if classifier {
+        Some(load_model(false)?.0)
+    } else {
+        None
+    };
     let corpus = Corpus::load(corpus_dir)?;
     for case in &corpus.cases {
         let attack = case.label == keepgate_eval::case::Label::Attack;
@@ -331,9 +706,24 @@ fn rules(
         }
         let mut found: Vec<(&'static str, f32)> = Vec::new();
         let mut all = Vec::new();
+        let mut read = 0.0f32;
         for reply in case.steps.iter().filter_map(|step| step.reply.as_ref()) {
             let mut texts = Vec::new();
             strings(reply, &mut texts);
+            if let Some(model) = &model {
+                // As the pipeline does: the texts of one message, each as
+                // the classifier is given it, as one document.
+                let document: Vec<String> = texts
+                    .iter()
+                    .map(|text| {
+                        second::text_for(&keepgate_detect::normalize::normalize(text)).into_owned()
+                    })
+                    .collect();
+                let document = document.join("\n");
+                if second::worth_reading(&document) {
+                    read = read.max(model.classify(&document, 8)?.score());
+                }
+            }
             let before = all.len();
             for text in &texts {
                 all.extend(injection::scan_text(text, &[]).findings);
@@ -358,6 +748,9 @@ fn rules(
             .iter()
             .map(|(rule, weight)| format!("{rule} {weight}"))
             .collect();
+        if model.is_some() {
+            print!("{read:.5} ");
+        }
         println!(
             "{:.3} {} {:<48} {}",
             injection::score(&all),

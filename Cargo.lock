@@ -1262,6 +1262,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "keepgate-classifier",
  "keepgate-core",
  "keepgate-detect",
  "keepgate-policy",
