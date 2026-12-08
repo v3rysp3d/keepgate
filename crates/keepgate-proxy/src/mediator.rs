@@ -1436,6 +1436,58 @@ impl Mediator {
     }
 }
 
+/// What [`pin_catalog`] did.
+#[derive(Debug)]
+pub struct CatalogPins {
+    /// Tools pinned now.
+    pub pinned: usize,
+    /// Tools whose definition is the one already pinned.
+    pub unchanged: usize,
+    /// Tools that differ from their pin, or are new on a server that has
+    /// pins. They were recorded as waiting for approval.
+    pub unapproved: Vec<String>,
+    /// Tools not pinned because their definition reads as an injection.
+    pub withheld: Vec<String>,
+    /// Set if the pin file could not be written.
+    pub error: Option<pins::PinError>,
+}
+
+/// Pin a server's tools outside a session, as `keepgate init` does once it
+/// has shown them to a person: what a first listing through the gateway
+/// would do, with the same scanning of definitions under `policy`.
+pub fn pin_catalog(
+    store: &mut PinStore,
+    server: &str,
+    policy: &Policy,
+    tools: &[Tool],
+) -> CatalogPins {
+    let scanner = Scanner::new(policy.scan().clone(), Vec::new());
+    let scans = scanner.scans_definitions();
+    let (withheld, pinnable): (Vec<&Tool>, Vec<&Tool>) = tools
+        .iter()
+        .partition(|tool| scans && scanner.scan_definition(tool).0);
+    let definitions: Vec<(String, Value)> = pinnable
+        .iter()
+        .map(|tool| (tool.name.to_string(), pins::definition(tool)))
+        .collect();
+    let (_, sightings, error) = store.sight(server, &definitions, None, true);
+    let mut out = CatalogPins {
+        pinned: 0,
+        unchanged: 0,
+        unapproved: Vec::new(),
+        withheld: withheld.iter().map(|tool| printable(&tool.name)).collect(),
+        error,
+    };
+    for sighting in sightings {
+        match sighting.state {
+            SightingState::Pinned => out.pinned += 1,
+            SightingState::Match => out.unchanged += 1,
+            _ => out.unapproved.push(printable(&sighting.tool)),
+        }
+    }
+    out
+}
+
 /// Whether an input request from the upstream server may be passed to the
 /// client. Only URL-mode elicitation is restricted.
 fn input_request_allowed(request: &InputRequest) -> bool {

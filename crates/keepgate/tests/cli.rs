@@ -987,3 +987,265 @@ fn run_refuses_to_start_when_the_pins_cannot_be_kept() {
     assert!(!marker.exists());
     assert!(output.stdout.is_empty());
 }
+
+/// `keepgate init` against the demo server, then a session under the policy
+/// it wrote, then `keepgate doctor` over the result.
+#[tokio::test]
+async fn init_writes_a_policy_a_session_can_run_under_and_doctor_passes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("keepgate.toml");
+    let state = dir.path().join("state");
+    let server = demo_server();
+    let init = |extra: &[&str]| {
+        Command::new(KEEPGATE)
+            .args(["init", "--server", "notes", "--output"])
+            .arg(&policy)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(extra)
+            .arg("--")
+            .arg(&server)
+            .output()
+            .unwrap()
+    };
+
+    // A dry run prints the policy and leaves nothing behind.
+    let output = init(&["--dry-run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).starts_with("# A keepgate policy for the server \"notes\""));
+    assert!(stdout(&output).contains("[[limit]]"));
+    assert!(stderr(&output).contains("No file was written (--dry-run)"));
+    assert!(!policy.exists() && !state.exists());
+
+    let output = init(&[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("for the server `notes` (4 tools)"), "{out}");
+    let allowed = out
+        .lines()
+        .find(|line| line.contains("allowed without asking (2):"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(allowed.contains("list_notes") && allowed.contains("read_note"));
+    let asked = out
+        .lines()
+        .find(|line| line.contains("a person is asked first (2):"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(asked.contains("write_note") && asked.contains("delete_all_notes"));
+    assert!(out.contains("pinned 4 tool definition(s) in"), "{out}");
+    assert!(out.contains("\"command\": \"keepgate\""), "{out}");
+    assert!(out.contains("\"--server\",\"notes\",\"--\""), "{out}");
+
+    // What it wrote is a valid policy, and it is not overwritten by accident.
+    let output = keepgate(&["policy", "check", "--config", policy.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let written = std::fs::read_to_string(&policy).unwrap();
+    let output = init(&[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("exists and was left alone"));
+    assert_eq!(std::fs::read_to_string(&policy).unwrap(), written);
+    assert!(init(&["--force"]).status.success());
+
+    // A session under that policy.
+    let session = |server_args: &'static [&'static str]| {
+        let mut command = tokio::process::Command::new(KEEPGATE);
+        command
+            .args(["run", "--server", "notes", "--config"])
+            .arg(&policy)
+            .arg("--")
+            .arg(&server)
+            .args(server_args);
+        async move { ().serve(TokioChildProcess::new(command).unwrap()).await.expect("initialize") }
+    };
+    let client = session(&[]).await;
+    assert_eq!(listed(&client).await.len(), 4);
+    let result = client
+        .call_tool(call("read_note", json!({ "path": "notes/todo.md" })))
+        .await
+        .unwrap();
+    assert_eq!(text(&result), "- ship keepgate");
+    let result = client
+        .call_tool(call("read_note", json!({ "path": "notes/.env" })))
+        .await
+        .unwrap();
+    assert!(
+        text(&result).contains("(rule notes-never-credentials-path)"),
+        "{}",
+        text(&result)
+    );
+    let result = client
+        .call_tool(call("write_note", json!({ "path": "a", "content": "b" })))
+        .await
+        .unwrap();
+    assert!(
+        text(&result).contains("needs human approval"),
+        "{}",
+        text(&result)
+    );
+    client.cancel().await.unwrap();
+    // The audit log the policy names is the one in the state directory.
+    assert!(state.join("audit.jsonl").exists());
+
+    // The catalog was pinned by init, so a changed tool is withheld in the
+    // very first session that sees it.
+    let client = session(&["--rug-pull"]).await;
+    assert!(!listed(&client).await.contains(&"read_note".to_owned()));
+    client.cancel().await.unwrap();
+    let output = keepgate(&[
+        "pins",
+        "approve",
+        "notes",
+        "--state-dir",
+        state.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = keepgate(&[
+        "pins",
+        "forget",
+        "notes",
+        "--state-dir",
+        state.to_str().unwrap(),
+    ]);
+    assert!(output.status.success());
+    assert!(init(&["--force"]).status.success());
+
+    // doctor: nothing wrong.
+    let doctor = |extra: &[&str], server_args: &[&str]| {
+        Command::new(KEEPGATE)
+            .args(["doctor", "--server", "notes", "--config"])
+            .arg(&policy)
+            .args(extra)
+            .arg("--")
+            .arg(&server)
+            .args(server_args)
+            .output()
+            .unwrap()
+    };
+    let output = doctor(&[], &[]);
+    let out = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{out}\n{}", stderr(&output));
+    for expected in [
+        "policy\n  ok   the policy compiles: 2 rule(s), 1 limit(s)",
+        "2 rule(s) are addressed to the server name `notes`",
+        "audit log\n  ok   ",
+        "the chain verifies",
+        "4 tool(s) of `notes` are pinned",
+        "the server's environment is limited to",
+        "the server was not started; `--probe` starts it",
+        "0 failure(s)",
+    ] {
+        assert!(out.contains(expected), "no {expected:?} in:\n{out}");
+    }
+
+    // With --probe the server is asked, and compared with its pins.
+    let out = stdout(&doctor(&["--probe"], &[]));
+    assert!(
+        out.contains("the server answers `tools/list`: 4 tool(s)"),
+        "{out}"
+    );
+    assert!(out.contains("what it lists agrees with the pins"), "{out}");
+    let output = doctor(&["--probe"], &["--rug-pull"]);
+    let out = stdout(&output);
+    assert!(
+        out.contains("warn what it lists does not agree with the pins: read_note (changed)"),
+        "{out}"
+    );
+    assert_eq!(output.status.code(), Some(0), "a warning is not a failure");
+    // doctor wrote nothing: the change is not recorded as pending.
+    let output = keepgate(&["pins", "--state-dir", state.to_str().unwrap()]);
+    assert!(
+        stdout(&output).contains("4 pinned, 0 waiting"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn doctor_fails_on_what_would_stop_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("keepgate.toml");
+    let state = dir.path().join("state");
+    let audit = dir.path().join("audit.jsonl");
+    let doctor = |command: &[&str]| {
+        Command::new(KEEPGATE)
+            .args(["doctor", "--config"])
+            .arg(&policy)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--")
+            .args(command)
+            .env_remove("KEEPGATE_CONFIG")
+            .output()
+            .unwrap()
+    };
+
+    // An invalid policy.
+    std::fs::write(&policy, "version = 1\n[[rule]]\nid = \"x\"\n").unwrap();
+    let output = doctor(&[]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    assert!(stdout(&output).contains("FAIL"), "{}", stdout(&output));
+    assert!(stdout(&output).contains("refuses to start the server"));
+
+    // A damaged audit log, a damaged pin file and a command that is not
+    // there: each is a failure, and all are reported in one run.
+    std::fs::write(&policy, format!("version = 1\n[audit]\npath = {audit:?}\n")).unwrap();
+    std::fs::write(&audit, "{\"not\":\"a record\"}\n").unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("pins.json"), "[]").unwrap();
+    let output = doctor(&["keepgate-test-no-such-program"]);
+    let out = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{out}");
+    assert!(out.contains("the chain does not verify"), "{out}");
+    assert!(out.contains("not a pin file this version reads"), "{out}");
+    assert!(
+        out.contains("`keepgate-test-no-such-program` was not found"),
+        "{out}"
+    );
+    assert!(out.contains("3 failure(s)"), "{out}");
+
+    // With nothing to check, doctor says what is missing and does not fail.
+    let output = Command::new(KEEPGATE)
+        .arg("doctor")
+        .env_remove("KEEPGATE_CONFIG")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout(&output).contains("warn no policy file was given"));
+}
+
+#[test]
+fn init_writes_nothing_when_the_server_cannot_be_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("keepgate.toml");
+    let state = dir.path().join("state");
+    let init = |server: &str, command: &[&str]| {
+        Command::new(KEEPGATE)
+            .args(["init", "--timeout", "5", "--server", server, "--output"])
+            .arg(&policy)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--")
+            .args(command)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    // Not there at all.
+    let output = init("notes", &["keepgate-test-no-such-program"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("no policy was written"),
+        "{}",
+        stderr(&output)
+    );
+    // There, and not an MCP server.
+    let output = init("notes", &["true"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    // A server name that cannot be written into a policy is refused before
+    // anything is started.
+    let marker = dir.path().join("started");
+    let output = init("no*tes", &["touch", marker.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("cannot be used in a policy"));
+    assert!(!marker.exists());
+    assert!(!policy.exists() && !state.exists());
+}

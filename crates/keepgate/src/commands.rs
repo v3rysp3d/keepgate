@@ -19,8 +19,8 @@ use serde_json::Value;
 
 use crate::{
     cli::{
-        ApprovalsArgs, ApprovalsCommand, AuditCommand, Cli, Command, PinsArgs, PinsCommand,
-        PolicyCommand, RunArgs,
+        ApprovalsArgs, ApprovalsCommand, AuditCommand, Cli, Command, InitArgs, PinsArgs,
+        PinsCommand, PolicyCommand, RunArgs,
     },
     exit,
 };
@@ -28,6 +28,8 @@ use crate::{
 pub(crate) fn dispatch(cli: Cli) -> u8 {
     let result = match cli.command {
         Command::Run(args) => run(args),
+        Command::Init(args) => init(args),
+        Command::Doctor(args) => crate::doctor::doctor(args),
         Command::Policy(PolicyCommand::Check { config }) => policy_check(&config),
         Command::Policy(PolicyCommand::Explain { config, call }) => policy_explain(&config, &call),
         Command::Policy(PolicyCommand::Test { config, files }) => policy_test(&config, &files),
@@ -179,7 +181,7 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
 
 /// The state directory: the command line, then the policy file, then
 /// `~/.local/state/keepgate`.
-fn state_dir(flag: Option<PathBuf>, configured: Option<PathBuf>) -> PathBuf {
+pub(crate) fn state_dir(flag: Option<PathBuf>, configured: Option<PathBuf>) -> PathBuf {
     let dir = flag
         .or(configured)
         .unwrap_or_else(|| PathBuf::from("~/.local/state/keepgate"));
@@ -257,7 +259,7 @@ async fn shutdown_signal() {
 }
 
 /// Replace a leading `~/` with the user's home directory.
-fn expand_home(path: &Path) -> PathBuf {
+pub(crate) fn expand_home(path: &Path) -> PathBuf {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     match (path.strip_prefix("~"), home) {
         (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
@@ -340,6 +342,177 @@ fn approvals(args: ApprovalsArgs) -> anyhow::Result<u8> {
         }
         ApprovalsCommand::Deny { id } => answered(store.answer(&id, LocalAnswer::Deny), "denied"),
     }
+}
+
+fn init(args: InitArgs) -> anyhow::Result<u8> {
+    use crate::init::{is_plain_name, starter_policy};
+
+    // Everything that can be refused is refused before the server runs.
+    if !args.dry_run && !args.force && args.output.exists() {
+        eprintln!(
+            "keepgate: {} exists and was left alone. Use --force to replace it, --output to \
+             write elsewhere, or --dry-run to see the policy",
+            args.output.display()
+        );
+        return Ok(exit::FAILURE);
+    }
+    if !is_plain_name(&args.server) {
+        eprintln!(
+            "keepgate: --server {:?} cannot be used in a policy: use letters, digits, `_`, `-` \
+             and `.`",
+            args.server
+        );
+        return Ok(exit::FAILURE);
+    }
+    let allowlist = EnvAllowlist::default()
+        .with(args.inherit_env.clone())
+        .map_err(|message| anyhow::anyhow!("--inherit-env: {message}"))?;
+    let environment = allowlist.select(std::env::vars_os());
+    report_environment(&allowlist, &environment.withheld);
+    eprintln!("keepgate: starting the server to ask for its tools");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?;
+    let tools = runtime
+        .block_on(keepgate_proxy::list_server_tools(
+            &args.command,
+            environment.passed,
+            Duration::from_secs(args.timeout),
+        ))
+        .context("no policy was written")?;
+    let definitions: Vec<Value> = tools.iter().map(keepgate_proxy::definition).collect();
+
+    let state_is_default = args.state_dir.is_none();
+    // The policy will be read from wherever the client starts keepgate, so
+    // the paths in it must not depend on where `init` was run.
+    let state = state_dir(args.state_dir, None);
+    let state = std::path::absolute(&state).unwrap_or(state);
+    let starter = starter_policy(&args.server, &definitions, &state, state_is_default)
+        .map_err(anyhow::Error::msg)?;
+    // What is written must be a policy `run` accepts.
+    let config = Config::from_toml(&starter.text).context(
+        "keepgate wrote a policy it cannot read back; this is a bug, nothing was written",
+    )?;
+
+    let (allowed, asked): (Vec<_>, Vec<_>) = starter
+        .tools
+        .iter()
+        .partition(|tool| tool.why_not.is_none());
+    let names = |tools: &[&crate::init::Sorted]| {
+        if tools.is_empty() {
+            "none".to_owned()
+        } else {
+            tools
+                .iter()
+                .map(|tool| printable(&tool.name, 64))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    // In a dry run standard output is the policy and nothing else.
+    let say = |line: String| {
+        if args.dry_run {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
+    if args.dry_run {
+        print!("{}", starter.text);
+        say(format!(
+            "No file was written (--dry-run). The policy above is for {} tool(s) of `{}`.",
+            definitions.len(),
+            args.server
+        ));
+    } else {
+        if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        std::fs::write(&args.output, &starter.text)
+            .with_context(|| format!("cannot write {}", args.output.display()))?;
+        say(format!(
+            "wrote {} for the server `{}` ({} tools)",
+            args.output.display(),
+            args.server,
+            definitions.len()
+        ));
+    }
+    say(format!(
+        "  allowed without asking ({}): {}",
+        allowed.len(),
+        names(&allowed)
+    ));
+    say(format!(
+        "  a person is asked first ({}): {}",
+        asked.len(),
+        names(&asked)
+    ));
+    if args.dry_run {
+        return Ok(exit::SUCCESS);
+    }
+
+    // The catalog as it was just shown is the one that is pinned.
+    let mut store = PinStore::open(&state)?;
+    let pins = keepgate_proxy::pin_catalog(&mut store, &args.server, &config.policy, &tools);
+    if let Some(error) = &pins.error {
+        eprintln!(
+            "keepgate: the tool definitions could not be pinned ({error}); `keepgate run` will \
+             not start until the state directory can be written"
+        );
+        return Ok(exit::FAILURE);
+    }
+    say(format!(
+        "  pinned {} tool definition(s) in {}{}",
+        pins.pinned + pins.unchanged,
+        state.join(keepgate_proxy::PINS_FILE).display(),
+        if pins.unchanged > 0 {
+            format!(" ({} were pinned already)", pins.unchanged)
+        } else {
+            String::new()
+        }
+    ));
+    if !pins.withheld.is_empty() {
+        say(format!(
+            "  NOT pinned, because the definition reads as instructions to the model: {}. \
+             These tools will be hidden",
+            pins.withheld.join(", ")
+        ));
+    }
+    if !pins.unapproved.is_empty() {
+        say(format!(
+            "  {} tool(s) differ from definitions pinned earlier and are waiting for approval: \
+             {}. See `keepgate pins diff {}`",
+            pins.unapproved.len(),
+            pins.unapproved.join(", "),
+            args.server
+        ));
+    }
+
+    let config_path = std::path::absolute(&args.output).unwrap_or_else(|_| args.output.clone());
+    let mut run_args = vec![
+        "run".to_owned(),
+        "--config".to_owned(),
+        config_path.display().to_string(),
+        "--server".to_owned(),
+        args.server.clone(),
+    ];
+    for name in &args.inherit_env {
+        run_args.push("--inherit-env".to_owned());
+        run_args.push(name.clone());
+    }
+    run_args.push("--".to_owned());
+    run_args.extend(args.command.iter().cloned());
+    println!(
+        "\nRead the policy, then put keepgate in front of the server in your client's MCP \
+         configuration:\n\n  \"command\": \"keepgate\",\n  \"args\": {}\n\nCheck the setup with \
+         `keepgate doctor --config {} --server {} -- …`.",
+        serde_json::to_string(&run_args).unwrap_or_default(),
+        args.output.display(),
+        args.server
+    );
+    Ok(exit::SUCCESS)
 }
 
 /// Split `SERVER` or `SERVER/TOOL`.

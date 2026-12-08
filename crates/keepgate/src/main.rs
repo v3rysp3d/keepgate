@@ -5,6 +5,8 @@
 
 mod cli;
 mod commands;
+mod doctor;
+mod init;
 
 use clap::Parser;
 

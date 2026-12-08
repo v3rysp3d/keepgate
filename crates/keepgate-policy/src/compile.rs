@@ -286,6 +286,16 @@ impl Policy {
             .filter(move |limit| limit.applies(server, tool))
     }
 
+    /// How many rules are addressed to this server name, whatever tool
+    /// they name. Zero for a policy with rules usually means the name
+    /// given to `keepgate run --server` is not the one the rules use.
+    pub fn rules_naming(&self, server: &str) -> usize {
+        self.rules
+            .iter()
+            .filter(|rule| rule.servers.matches(server))
+            .count()
+    }
+
     /// Number of rules.
     pub fn rule_count(&self) -> usize {
         self.rules.len()

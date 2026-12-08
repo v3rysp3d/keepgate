@@ -33,16 +33,18 @@ mod limits;
 mod local;
 mod mediator;
 mod pins;
+mod probe;
 mod relay;
 mod scan;
 mod wrap;
 
 pub use approval::printable;
 pub use local::{LocalAnswer, LocalApprovals, LocalError, PendingApproval};
-pub use mediator::{DECISION_META_KEY, Mediator};
+pub use mediator::{CatalogPins, DECISION_META_KEY, Mediator, pin_catalog};
 pub use pins::{
     Approved, MAX_TOOLS_PER_SERVER, PINS_FILE, PinEntry, PinError, PinStore, Recorded, Sighting,
     SightingState, definition, definition_digest, describe_change,
 };
+pub use probe::{ProbeError, list_server_tools};
 pub use relay::{ClosedBy, Relay, RelayError};
 pub use wrap::{WrapError, relay_streams, run_wrapped};

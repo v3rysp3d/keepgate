@@ -18,6 +18,21 @@ pub(crate) enum Command {
     /// client that started keepgate, applies the policy to tool calls and
     /// tool listings, and writes the audit log.
     Run(RunArgs),
+    /// Write a starter policy for one server, from the tools it lists.
+    ///
+    /// keepgate starts the server, asks for its tools, and writes a policy
+    /// that allows the ones whose names say they only read, asks about the
+    /// rest, and pins every definition as it was seen. Read the file
+    /// before using it: the tool list is the server's word about itself.
+    Init(InitArgs),
+    /// Check an installation: the policy, the audit log, the state
+    /// directory and the server command.
+    ///
+    /// Exits 0 if nothing would stop `keepgate run` or make it do other
+    /// than the policy says, 1 if something would, 3 if the policy is
+    /// invalid. Nothing is changed, and the server is started only with
+    /// --probe.
+    Doctor(DoctorArgs),
     /// Check and explain policy files.
     #[command(subcommand)]
     Policy(PolicyCommand),
@@ -87,6 +102,80 @@ pub(crate) enum ApprovalsCommand {
         #[arg(value_name = "ID")]
         id: String,
     },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct InitArgs {
+    /// The name policy rules will know this server by. Give the same name
+    /// to `keepgate run --server`.
+    #[arg(long, default_value = "default", value_name = "NAME")]
+    pub(crate) server: String,
+
+    /// Where to write the policy.
+    #[arg(long, short, default_value = "keepgate.toml", value_name = "FILE")]
+    pub(crate) output: PathBuf,
+
+    /// Replace the file if it exists.
+    #[arg(long)]
+    pub(crate) force: bool,
+
+    /// Print the policy and write nothing: no file, no pins.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+
+    /// Where keepgate keeps files of its own. Written into the policy when
+    /// given.
+    #[arg(long, env = "KEEPGATE_STATE_DIR", value_name = "DIR")]
+    pub(crate) state_dir: Option<PathBuf>,
+
+    /// Pass this environment variable to the server, in addition to PATH,
+    /// HOME and a few others. Repeatable.
+    #[arg(long, value_name = "NAME", value_delimiter = ',')]
+    pub(crate) inherit_env: Vec<String>,
+
+    /// How long to wait for the server to start and answer, in seconds.
+    #[arg(long, default_value_t = 30, value_name = "SECONDS")]
+    pub(crate) timeout: u64,
+
+    /// The server command and its arguments, after `--`.
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    pub(crate) command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DoctorArgs {
+    /// Policy file.
+    #[arg(long, short, env = "KEEPGATE_CONFIG", value_name = "FILE")]
+    pub(crate) config: Option<PathBuf>,
+
+    /// The server name given to `keepgate run --server`.
+    #[arg(long, default_value = "default", value_name = "NAME")]
+    pub(crate) server: String,
+
+    /// The audit log, overriding `[audit] path` in the policy file.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) audit_log: Option<PathBuf>,
+
+    /// The state directory, overriding `[state] dir` in the policy file.
+    #[arg(long, env = "KEEPGATE_STATE_DIR", value_name = "DIR")]
+    pub(crate) state_dir: Option<PathBuf>,
+
+    /// Environment variables passed with `keepgate run --inherit-env`.
+    #[arg(long, value_name = "NAME", value_delimiter = ',')]
+    pub(crate) inherit_env: Vec<String>,
+
+    /// Start the server, ask for its tools and compare them with the pins.
+    /// Whatever the server does on start, it does.
+    #[arg(long)]
+    pub(crate) probe: bool,
+
+    /// With --probe: how long to wait for the server, in seconds.
+    #[arg(long, default_value_t = 30, value_name = "SECONDS")]
+    pub(crate) timeout: u64,
+
+    /// The server command and its arguments, after `--`.
+    #[arg(last = true, value_name = "COMMAND")]
+    pub(crate) command: Vec<String>,
 }
 
 #[derive(Debug, Args)]
