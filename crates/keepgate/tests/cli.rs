@@ -147,8 +147,17 @@ async fn wrap_mode_end_to_end() {
     // Closing the client ends keepgate, which ends the server.
     client.cancel().await.unwrap();
 
-    // The audit log verifies...
-    let output = keepgate(&["audit", "verify", audit.to_str().unwrap()]);
+    // The audit log verifies... `cancel` returns once the client side is
+    // closed, which can be before keepgate has written its last record, so
+    // give it a moment (a slow CI runner needed one).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let output = loop {
+        let output = keepgate(&["audit", "verify", audit.to_str().unwrap()]);
+        if stdout(&output).contains("records:  13") || std::time::Instant::now() > deadline {
+            break output;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         // Nine for the session, and one for each of the four tools pinned
