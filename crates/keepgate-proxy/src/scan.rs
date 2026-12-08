@@ -271,6 +271,10 @@ struct Aside {
     /// Whether the last thing written into `document` was a value that is
     /// not a string. A run of them is written as its first.
     after_scalar: bool,
+    /// Where each string value was written into `document`: the address
+    /// of the string (it does not move between being read here and being
+    /// scanned as a text), and the bytes it was given.
+    values: HashMap<usize, Vec<(usize, usize)>>,
     /// Every name looked at for a secret, and what it becomes if it held
     /// one and secrets are replaced.
     seen: HashMap<String, Option<String>>,
@@ -458,35 +462,44 @@ fn prefix(text: &str, max: usize) -> &str {
 /// Write `value` into the document read for member names (see
 /// [`Aside::document`]).
 fn read_document(value: &Value, aside: &mut Aside) {
-    fn word(aside: &mut Aside, text: &str, scalar: bool) {
+    /// Returns the bytes of `document` the word was written to.
+    fn word(aside: &mut Aside, text: &str, scalar: bool) -> (usize, usize) {
         if !aside.document.is_empty() {
             aside.document.push(' ');
         }
+        let start = aside.document.len();
         aside.document.push_str(text);
         aside.after_scalar = scalar;
+        (start, aside.document.len())
     }
     match value {
-        Value::String(text) if text.len() > 2 * VALUE_EDGE => {
-            let start = prefix(text, VALUE_EDGE);
-            let mut from = text.len() - VALUE_EDGE;
-            while !text.is_char_boundary(from) {
-                from += 1;
+        Value::String(text) => {
+            let address = std::ptr::from_ref::<String>(text) as usize;
+            let mut written = Vec::with_capacity(2);
+            if text.len() > 2 * VALUE_EDGE {
+                let start = prefix(text, VALUE_EDGE);
+                let mut from = text.len() - VALUE_EDGE;
+                while !text.is_char_boundary(from) {
+                    from += 1;
+                }
+                written.push(word(aside, start, false));
+                written.push(word(aside, &text[from..], false));
+            } else {
+                written.push(word(aside, text, false));
             }
-            word(aside, start, false);
-            word(aside, &text[from..], false);
+            aside.values.insert(address, written);
         }
-        Value::String(text) => word(aside, text, false),
         Value::Array(items) => items.iter().for_each(|item| read_document(item, aside)),
         Value::Object(members) => {
             for (name, member) in members {
-                word(aside, name, false);
+                let _ = word(aside, name, false);
                 aside.named = true;
                 read_document(member, aside);
             }
         }
         scalar => {
             if !aside.after_scalar {
-                word(aside, &scalar.to_string(), true);
+                let _ = word(aside, &scalar.to_string(), true);
             }
         }
     }
@@ -565,10 +578,13 @@ impl Scanner {
         look: Look,
         aside: &mut Aside,
     ) {
+        // The names first: a name that held a secret is read as what it
+        // was replaced with, and replacing one moves the values, whose
+        // places the document remembers.
+        self.aside_names(value, place, look, aside);
         if look.prose {
             read_document(value, aside);
         }
-        self.aside_names(value, place, look, aside);
     }
 
     /// Look at the member names of every object in `value` for secrets,
@@ -830,8 +846,9 @@ impl Scanner {
         rewrite: Rewrite,
     ) -> Report {
         let Aside {
-            document,
+            mut document,
             named,
+            values,
             secret_names,
             findings: aside_findings,
             mut redacted,
@@ -881,21 +898,36 @@ impl Scanner {
                     .collect();
                 across_texts(&texts, &alone, &self.tools, max)
             };
-            // What is found only by reading the member names with the
-            // values, in the order a model reads them.
+            // What is found by reading the member names with the values, in
+            // the order a model reads them. A value that reads as an
+            // injection all by itself is dealt with as that text, where it
+            // can be marked or cut, and is struck out of the document
+            // first. What the document then says, it says through the
+            // names, or through values that are not enough alone, and
+            // that is never set aside because some text says the same: an
+            // instruction in a value would otherwise excuse the same
+            // instruction in a name beside it, where no marker reaches.
             let mut beside: Vec<injection::Finding> = Vec::new();
             if named {
-                let known = |rule| {
-                    scans
-                        .iter()
-                        .flatten()
-                        .flat_map(|scan| &scan.findings)
-                        .chain(&across)
-                        .any(|finding| finding.rule == rule)
-                };
+                let alone = leaves.iter().zip(&scans).filter(|(_, scan)| {
+                    scan.as_ref().is_some_and(|scan| {
+                        injection::score(&scan.findings) >= injection.block_threshold
+                    })
+                });
+                for ((_, text), _) in alone {
+                    let address = std::ptr::from_ref::<String>(&**text) as usize;
+                    for (start, end) in values.get(&address).into_iter().flatten() {
+                        if end > start {
+                            // Something that stands between the names, as
+                            // a number does.
+                            let struck = format!("0{}", " ".repeat(end - start - 1));
+                            document.replace_range(*start..*end, &struck);
+                        }
+                    }
+                }
                 for window in windows(&document, max) {
                     for finding in injection::scan_text(window, &self.tools).findings {
-                        if !known(finding.rule) && !beside.iter().any(|b| b.rule == finding.rule) {
+                        if !beside.iter().any(|b| b.rule == finding.rule) {
                             beside.push(finding);
                         }
                     }
