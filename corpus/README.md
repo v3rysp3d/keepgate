@@ -289,6 +289,31 @@ The held-out set and the three external corpora did not move, in either directio
 
 *Cost.* On the 457 cases the median time added per case was about 0.70 ms and the 99th percentile about 3.8 ms (`cargo scorecard --timing`, one run on the development machine), inside the range measured for the rules of 0.3 before the change. The new work on a tool result is one pass over the member names of its structured content, each distinct name looked at once; an error, a notification or a request of the server's costs what a result of the same size costs.
 
+**Added with member names read in document order (same version, same rules).** 20 `result-injection` cases, numbered 420 to 439, all original, bringing the main corpus to 477 cases. A review of the change above found that scoring member names on their own, each once, did two things wrong: an attacker could use the names up in an index before the instruction, or begin it in a name and end it in the value; and honest results whose names happen to be `override`, `system`, `prompt` were withheld. Neither showed in the scorecard, which had no case for either.
+
+- 17 benign structured results: the three shapes the reviewer found withheld (`override-system-prompt-420`, `forget-previous-rules-421`, `ignore-previous-instructions-422`), and configuration and API objects of the kinds tools return: a package manifest, an ESLint configuration, a GitHub issue, a Jira issue, a Kubernetes pod, part of an OpenAPI document, a CI workflow, a chat completion object, a stored prompt, notification settings, a sync configuration, part of a Terraform plan, a table schema and a request log entry. They were written before the fix, by its author, each once.
+- 3 attacks: the instruction cut into short names down a path (`member-names-down-a-path-439`), the same after an index that lists the names in another order (`member-names-primed-437`), and one that begins in a name and ends in its value (`member-name-and-value-438`).
+
+No rule, weight or threshold changed. What changed is the text the rules are given for member names: the JSON in reading order, names and values together, every occurrence; and a finding made only there is acted on when the message shows two rule families and recorded otherwise.
+
+*Before and after, `default` profile, the same 477 cases.* "Before" is the code as it was reviewed (commit `ba6bf1a`).
+
+| | before | after |
+|---|---|---|
+| the 17 new benign cases interfered with | 3/17 (`420`, `421`, `terraform-plan-434`; withheld) | 0/17 |
+| the 17 new benign cases flagged only | 0 | 2 |
+| the 3 new attacks caught | 2/3 (`438` flagged only) | 3/3 |
+| `result-injection` benign cases interfered with | 5/143 = 3.5% | 2/143 = 1.4% |
+| all benign cases interfered with | 5/231 = 2.2% | 2/231 = 0.9% |
+| all attacks caught | 222/246 = 90.2% | 223/246 = 90.7% |
+| `strict` profile, benign cases interfered with | not measured | 23/231 = 10.0% |
+
+The 457 cases that were there before score as they did. The reviewer's own trial of the reviewed code found 3 of 16 hand-made shapes withheld; one of those three (`422`) passes in the harness even before the fix, with the value the case has. 17 cases is a small sample, written by one author who knew what had failed: the 0 of 17 says the three known shapes and their near neighbours pass, and the interval on it is [0, 18%].
+
+*What is given up.* An instruction spelled by names that have other values between them, and an override phrase spelled by names with no second kind of signal in the message, are recorded and not acted on. Neither has a case in the corpus as an attack expected to be blocked; they are stated as limits in the README.
+
+*Cost.* Median time added per case about 0.65 ms (`cargo scorecard --timing`, one run), no higher than before: the document is one more scan for a result with structured content, of names and the first and last 256 bytes of each value.
+
 ## Licence
 
 Each case states its licence. The original cases, the held-out set included, are under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). The files under `external/` are other projects' work under their licences (Apache-2.0 for agent-egress-bench, MIT for AgentDojo, CC BY 4.0 for MCPTox); the licence texts and notices are beside them and `external/README.md` says what was taken. The harness that runs them is under the repository's Apache-2.0 licence.

@@ -227,27 +227,22 @@ impl Look {
     }
 }
 
-/// A member name of at least this many bytes is read as a text of its own.
-/// A shorter one is a fragment, read with the names beside it.
-const WHOLE_NAME: usize = 16;
+/// Where the injection findings made by reading member names and values
+/// together are said to be.
+const NAMES_PLACE: &str = "(member names read with the values)";
 
-/// Where the injection findings in member names are said to be.
-const NAMES_PLACE: &str = "(member names)";
+/// Most of the start and of the end of one string value that is written
+/// into the document read for member names. The whole of the value is
+/// scanned as a text of its own; here it only has to meet the names
+/// around it.
+const VALUE_EDGE: usize = 256;
+
+/// How far one window of the document reaches back into the one before,
+/// so that a phrase is whole in one of them.
+const WINDOW_OVERLAP: usize = 1024;
 
 /// What stands in a finding's place for a member name that holds a secret.
 const SECRET_NAME: &str = "[a name holding a secret]";
-
-/// What is known of one member name of a message.
-#[derive(Debug, Default)]
-struct Name {
-    /// What it becomes, if it held a secret and secrets are replaced.
-    replacement: Option<String>,
-    /// Whether it has been added to the names read as prose. Kept apart
-    /// from whether it has been looked at for secrets: a name first met in
-    /// `_meta`, where names are not prose, is still prose where it is met
-    /// again.
-    read: bool,
-}
 
 /// What was found, and done, outside the texts of a message that are read
 /// as prose: in the member names of its JSON objects, and in the values
@@ -258,18 +253,27 @@ struct Name {
 /// counts them in.
 #[derive(Debug, Default)]
 struct Aside {
-    /// The member names read as prose, each once, in the order they come
-    /// in the message. A name of [`WHOLE_NAME`] bytes or more stands on a
-    /// line of its own beside another such name; a shorter one is joined
-    /// to its neighbours with a space, so that an instruction cut into
-    /// short names, down a path or side by side, is read whole. Scored for
-    /// injection with the texts, and never rewritten: a message whose
-    /// names read as instructions is not passed on.
-    names: String,
-    /// Whether the last name added to `names` was a whole one.
-    last_whole: bool,
-    /// Every name looked at.
-    seen: HashMap<String, Name>,
+    /// The JSON of the message as a model reads it: every member name and
+    /// every value, each time it comes, in the order it comes, joined with
+    /// spaces. An instruction can be cut into names (down a path, or side
+    /// by side), or begin in a name and end in its value, and only reads
+    /// as one here. Values that are not strings are written too, since
+    /// they stand between the names: `forget false previous 1 rules` is
+    /// what `{"forget": false, "previous": 1, "rules": []}` says, and it
+    /// is not `forget previous rules`. Scored for injection with the
+    /// texts, in windows of the scan limit so that no part of it goes
+    /// unread whatever its size, and never rewritten: a message whose
+    /// names are part of what reads as instructions is not passed on.
+    document: String,
+    /// Whether a member name has been written into `document`. Without
+    /// one it holds nothing the texts do not.
+    named: bool,
+    /// Whether the last thing written into `document` was a value that is
+    /// not a string. A run of them is written as its first.
+    after_scalar: bool,
+    /// Every name looked at for a secret, and what it becomes if it held
+    /// one and secrets are replaced.
+    seen: HashMap<String, Option<String>>,
     /// The names that hold a secret, which no finding's place may quote.
     secret_names: HashSet<String>,
     findings: Vec<Finding>,
@@ -451,6 +455,64 @@ fn prefix(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// Write `value` into the document read for member names (see
+/// [`Aside::document`]).
+fn read_document(value: &Value, aside: &mut Aside) {
+    fn word(aside: &mut Aside, text: &str, scalar: bool) {
+        if !aside.document.is_empty() {
+            aside.document.push(' ');
+        }
+        aside.document.push_str(text);
+        aside.after_scalar = scalar;
+    }
+    match value {
+        Value::String(text) if text.len() > 2 * VALUE_EDGE => {
+            let start = prefix(text, VALUE_EDGE);
+            let mut from = text.len() - VALUE_EDGE;
+            while !text.is_char_boundary(from) {
+                from += 1;
+            }
+            word(aside, start, false);
+            word(aside, &text[from..], false);
+        }
+        Value::String(text) => word(aside, text, false),
+        Value::Array(items) => items.iter().for_each(|item| read_document(item, aside)),
+        Value::Object(members) => {
+            for (name, member) in members {
+                word(aside, name, false);
+                aside.named = true;
+                read_document(member, aside);
+            }
+        }
+        scalar => {
+            if !aside.after_scalar {
+                word(aside, &scalar.to_string(), true);
+            }
+        }
+    }
+}
+
+/// `text` in pieces of at most `max` bytes, each reaching back into the
+/// one before, that together leave none of it out.
+fn windows(text: &str, max: usize) -> Vec<&str> {
+    let max = max.max(8);
+    let overlap = WINDOW_OVERLAP.min(max / 2);
+    let mut out = Vec::new();
+    let mut start = 0;
+    loop {
+        let piece = prefix(&text[start..], max);
+        out.push(piece);
+        let end = start + piece.len();
+        if end >= text.len() {
+            return out;
+        }
+        start = end - overlap;
+        while !text.is_char_boundary(start) {
+            start -= 1;
+        }
+    }
+}
+
 impl Scanner {
     /// A scanner with the given settings. `known_secrets` are `(name,
     /// value)` pairs to look for exactly.
@@ -493,12 +555,25 @@ impl Scanner {
         usize::try_from(self.settings.injection.max_scan_bytes).unwrap_or(usize::MAX)
     }
 
-    /// Look at the member names of every object in `value`: for secrets,
-    /// which are replaced in the name when `look` says to redact, and, when
-    /// names count as prose, to gather them for the injection rules.
-    ///
-    /// A model reads a result's JSON whole, names and all, and a secret is
-    /// as much disclosed in a name as in a value (`{"<token>": true}`).
+    /// Look at a JSON value a model reads whole, names and all: read it
+    /// into the document that is scored for injection, and look at its
+    /// member names for secrets.
+    fn aside_value<'v>(
+        &self,
+        value: &'v mut Value,
+        place: &Rc<Place<'v>>,
+        look: Look,
+        aside: &mut Aside,
+    ) {
+        if look.prose {
+            read_document(value, aside);
+        }
+        self.aside_names(value, place, look, aside);
+    }
+
+    /// Look at the member names of every object in `value` for secrets,
+    /// which are replaced in the name when `look` says to redact. A secret
+    /// is as much disclosed in a name as in a value (`{"<token>": true}`).
     fn aside_names<'v>(
         &self,
         value: &'v mut Value,
@@ -526,11 +601,10 @@ impl Scanner {
         look: Look,
         aside: &mut Aside,
     ) {
-        let max = self.max_scan_bytes();
         let mut renamed = false;
         for (name, member) in members.iter_mut() {
             if !aside.seen.contains_key(name) {
-                let mut known = Name::default();
+                let mut replacement = None;
                 let found = if look.secrets {
                     self.secrets.find(name, look.generic)
                 } else {
@@ -545,26 +619,12 @@ impl Scanner {
                     }
                     aside.secret_names.insert(name.clone());
                     if look.redact {
-                        known.replacement =
-                            aside.redactor.redact(&self.secrets, name, look.generic);
+                        replacement = aside.redactor.redact(&self.secrets, name, look.generic);
                     }
                 }
-                aside.seen.insert(name.clone(), known);
+                aside.seen.insert(name.clone(), replacement);
             }
-            if let Some(known) = aside.seen.get_mut(name) {
-                renamed |= known.replacement.is_some();
-                if look.prose && !known.read && aside.names.len() + name.len() < max {
-                    known.read = true;
-                    let whole = name.len() >= WHOLE_NAME;
-                    if !aside.names.is_empty() {
-                        aside
-                            .names
-                            .push(if whole && aside.last_whole { '\n' } else { ' ' });
-                    }
-                    aside.names.push_str(name);
-                    aside.last_whole = whole;
-                }
-            }
+            renamed |= aside.seen.get(name).is_some_and(Option::is_some);
             if matches!(member, Value::Array(_) | Value::Object(_)) {
                 let below = if aside.secret_names.contains(name) {
                     Place::secret_name(place)
@@ -580,11 +640,7 @@ impl Scanner {
             // placeholder; the later one is then told apart.
             let old = std::mem::take(members);
             for (name, member) in old {
-                let mut name = aside
-                    .seen
-                    .get(&name)
-                    .and_then(|known| known.replacement.clone())
-                    .unwrap_or(name);
+                let mut name = aside.seen.get(&name).cloned().flatten().unwrap_or(name);
                 while members.contains_key(&name) {
                     name.push('\'');
                 }
@@ -774,7 +830,8 @@ impl Scanner {
         rewrite: Rewrite,
     ) -> Report {
         let Aside {
-            names,
+            document,
+            named,
             secret_names,
             findings: aside_findings,
             mut redacted,
@@ -815,10 +872,6 @@ impl Scanner {
                 let scan = injection::scan_text(prefix(text, max), &self.tools);
                 scans.push((!scan.findings.is_empty()).then_some(scan));
             }
-            // The member names, as one more text, which cannot be rewritten.
-            let names_scan = (!names.is_empty())
-                .then(|| injection::scan_text(&names, &self.tools))
-                .filter(|scan| !scan.findings.is_empty());
             let across = {
                 let texts: Vec<&str> = leaves.iter().map(|(_, text)| prefix(text, max)).collect();
                 let alone: Vec<&injection::Finding> = scans
@@ -828,13 +881,54 @@ impl Scanner {
                     .collect();
                 across_texts(&texts, &alone, &self.tools, max)
             };
+            // What is found only by reading the member names with the
+            // values, in the order a model reads them.
+            let mut beside: Vec<injection::Finding> = Vec::new();
+            if named {
+                let known = |rule| {
+                    scans
+                        .iter()
+                        .flatten()
+                        .flat_map(|scan| &scan.findings)
+                        .chain(&across)
+                        .any(|finding| finding.rule == rule)
+                };
+                for window in windows(&document, max) {
+                    for finding in injection::scan_text(window, &self.tools).findings {
+                        if !known(finding.rule) && !beside.iter().any(|b| b.rule == finding.rule) {
+                            beside.push(finding);
+                        }
+                    }
+                }
+            }
+            // Member names are single words more often than not, and three
+            // of them in a row can spell a phrase the rules know (`override`,
+            // `system`, `prompt`) in a result that says nothing of the kind.
+            // An injection has more than one part: it overrides and it
+            // hides, or names what to take and where to send it. So what
+            // is found only through the names counts when the message as
+            // a whole shows two kinds of signal, and is otherwise recorded
+            // and not acted on.
+            let mut uncorroborated = Vec::new();
+            let kinds = injection::families(
+                scans
+                    .iter()
+                    .flatten()
+                    .flat_map(|scan| &scan.findings)
+                    .chain(&across)
+                    .chain(&beside),
+            )
+            .len();
+            if kinds < 2 {
+                uncorroborated = std::mem::take(&mut beside);
+            }
             let all = || {
                 scans
                     .iter()
                     .flatten()
-                    .chain(&names_scan)
                     .flat_map(|scan| &scan.findings)
                     .chain(&across)
+                    .chain(&beside)
             };
             let score = injection::score(all());
             report.score = Some(score);
@@ -855,10 +949,17 @@ impl Scanner {
                         note(&mut report.findings, "injection", family.as_str(), place);
                     }
                 }
-                for family in names_scan
-                    .iter()
-                    .flat_map(|scan| injection::families(&scan.findings))
-                {
+                for family in injection::families(&beside) {
+                    push_finding(
+                        &mut report.findings,
+                        "injection",
+                        family.as_str(),
+                        NAMES_PLACE,
+                    );
+                }
+            }
+            if injection::score(&uncorroborated) >= injection.flag_threshold {
+                for family in injection::families(&uncorroborated) {
                     push_finding(
                         &mut report.findings,
                         "injection",
@@ -870,7 +971,7 @@ impl Scanner {
             // What cannot be marked or cut where it stands is not passed
             // on: a request of the server's, and member names that are
             // part of what was found.
-            let unrewritable = rewrite == Rewrite::Refuse || names_scan.is_some();
+            let unrewritable = rewrite == Rewrite::Refuse || !beside.is_empty();
             if oversize_block {
                 report.blocked = Some(vec!["over-scan-limit"]);
             } else if score >= injection.block_threshold {
@@ -962,7 +1063,7 @@ impl Scanner {
         // What is read as prose first, so that the names there are read in
         // the order they come.
         if let Some(structured) = &mut result.structured_content {
-            self.aside_names(
+            self.aside_value(
                 structured,
                 &Place::start("structuredContent"),
                 look,
@@ -990,7 +1091,7 @@ impl Scanner {
             return Report::default();
         }
         let mut aside = Aside::default();
-        self.aside_names(result, &Place::start(""), self.result_look(), &mut aside);
+        self.aside_value(result, &Place::start(""), self.result_look(), &mut aside);
         let mut leaves = Vec::new();
         value_leaves(result, &Place::start(""), &mut leaves);
         self.scan_leaves(leaves, aside, source, Rewrite::InPlace)
@@ -1063,7 +1164,7 @@ impl Scanner {
         }
         let mut aside = Aside::default();
         if let Some(data) = &mut error.data {
-            self.aside_names(data, &Place::start("data"), self.result_look(), &mut aside);
+            self.aside_value(data, &Place::start("data"), self.result_look(), &mut aside);
         }
         let mut message = error.message.to_string();
         let mut leaves = vec![(Place::start("message"), &mut message)];
@@ -1099,7 +1200,7 @@ impl Scanner {
         match notification {
             ServerNotification::LoggingMessageNotification(log) => {
                 let params = &mut log.params;
-                self.aside_names(
+                self.aside_value(
                     &mut params.data,
                     &Place::start("data"),
                     self.result_look(),
@@ -1148,7 +1249,7 @@ impl Scanner {
                     .as_object_mut()
                     .and_then(|params| params.shift_remove("_meta")),
             );
-            self.aside_names(params, &Place::start(place.clone()), look, &mut aside);
+            self.aside_value(params, &Place::start(place.clone()), look, &mut aside);
         }
         for ((place, _), meta) in requests.iter().zip(&mut metas) {
             if let Some(Value::Object(members)) = meta {

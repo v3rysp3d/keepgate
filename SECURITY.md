@@ -180,7 +180,9 @@ can disagree with them.
   taken for the first request's answer. The specification lets an error go
   without an id where the id of what it answers cannot be told; here it is
   two requests'. The duplicate is recorded in the audit log and is never
-  answered.
+  answered: the client that sent it gets nothing it can match to it, and
+  waits until its own timeout. That is the price of not answering the
+  wrong request.
 - **Ids are one id wherever a client would match them as one.** The Rust
   SDK's client takes `"1"` for `1`; the TypeScript SDK looks a response up
   by `Number(id)`, so `"1.0"`, `" 1"`, `"1e0"`, `"0x1"` and, for 0, `""`
@@ -208,8 +210,10 @@ can disagree with them.
 - **A task's result is the call's result.** The handle a call was
   answered with is remembered against the call, and whatever later carries
   the result (`tasks/get`, `tasks/result`, a status notification) is put
-  through the same cap, scan and record. The last 1024 handles are kept; a
-  result for any other task is scanned as raw JSON and not capped.
+  through the same cap, scan and record. The last 1024 handles are kept,
+  and a task id belongs to one call: a second handle with the same id is
+  refused. A result for any other task is scanned as raw JSON and held to
+  the strictest size cap in the policy, since it could be any tool's.
 - **What cannot be read is not passed on where it would have been
   checked.** A sampling request, an elicitation or a result that says it is
   `input_required`, which the SDK cannot read as that, is refused. A log,
@@ -220,6 +224,15 @@ can disagree with them.
   a tool result into data a model is told not to act on. A sampling
   prompt is instructions by its nature, and an elicitation is read by a
   person, so there is nothing a marker could mean in either.
+- **Member names are read with the values, in the order a model reads
+  them.** Every name and value, each time it comes, as one text, with no
+  size past which names are skipped. Read apart from the values, three
+  ordinary names in a row spell phrases the rules know, and honest
+  configuration objects were withheld; read with them, `forget false
+  previous 1 rules` is not a phrase. What only the names spell is acted on
+  when the message shows two kinds of signal and recorded otherwise. The
+  cost is stated in the README's limits: names with other values between
+  them, and a lone override phrase in names, are not acted on.
 - **Member names are scanned and never rewritten for injection.** A secret
   in a name is replaced, since the placeholder is still a name. A name
   inside a marker would not be the name the client's schema expects, so a

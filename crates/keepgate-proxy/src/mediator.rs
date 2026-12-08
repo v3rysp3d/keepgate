@@ -160,6 +160,8 @@ pub(crate) struct CallTicket {
     raw_tool: String,
     args_digest: String,
     rules: Vec<String>,
+    /// Stands for a task no call is known for (see `task_ticket`).
+    unknown_task: bool,
 }
 
 impl CallTicket {
@@ -424,6 +426,7 @@ impl Mediator {
                     raw_tool: call.tool.to_owned(),
                     args_digest: String::new(),
                     rules: Vec::new(),
+                    unknown_task: false,
                 },
                 arguments: None,
                 mrtr: None,
@@ -888,6 +891,7 @@ impl Mediator {
                 raw_tool: tool.to_owned(),
                 args_digest,
                 rules,
+                unknown_task: false,
             },
             arguments: redacted,
             mrtr,
@@ -964,6 +968,7 @@ impl Mediator {
                 raw_tool: ask.raw_tool,
                 args_digest: ask.args_digest,
                 rules: ask.rules,
+                unknown_task: false,
             },
             arguments: ask.redacted,
             mrtr: ask.mrtr,
@@ -1048,15 +1053,48 @@ impl Mediator {
             self.settle_result(&ticket, result)
         };
         // A task handle in place of the result: the result comes later, by
-        // another request, and is this call's all the same.
-        if let ServerResult::CreateTaskResult(handle) = &*result {
-            let task = handle.task.task_id.clone();
-            if self.tasks.insert(task.clone(), ticket.clone()).is_none() {
+        // another request, and is this call's all the same. In the shape
+        // of 2026-07-28, or of 2025-11-25 (`{"task": {"taskId": …}}`),
+        // which the SDK has no type for.
+        let task = match &*result {
+            ServerResult::CreateTaskResult(handle) => Some(handle.task.task_id.clone()),
+            ServerResult::CustomResult(custom) => custom
+                .0
+                .pointer("/task/taskId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        };
+        if let Some(task) = task {
+            if self.tasks.contains_key(&task) {
+                // The id of a task that stands for another call. Taking
+                // it would put that call's result under this call's tool,
+                // with this tool's size cap, or the other way round.
+                if !self.observe {
+                    *result = ServerResult::CallToolResult(blocked_result(
+                        format!(
+                            "keepgate withheld a task handle from {}.{}: the server gave this \
+                             call the id of a task it had already given to another call. The \
+                             tool may have run; its result will not be fetched.",
+                            self.server, ticket.tool
+                        ),
+                        json!({
+                            "action": "blocked",
+                            "cause": "task_id_reused",
+                            "policy": self.policy.hash(),
+                        }),
+                    ));
+                    if !ticket.modern {
+                        result.strip_result_type_for_legacy_peer();
+                    }
+                }
+            } else {
+                self.tasks.insert(task.clone(), ticket.clone());
                 self.task_order.push_back(task);
-            }
-            while self.task_order.len() > MAX_TASKS {
-                if let Some(oldest) = self.task_order.pop_front() {
-                    self.tasks.remove(&oldest);
+                while self.task_order.len() > MAX_TASKS {
+                    if let Some(oldest) = self.task_order.pop_front() {
+                        self.tasks.remove(&oldest);
+                    }
                 }
             }
         }
@@ -1087,6 +1125,7 @@ impl Mediator {
             raw_tool: name,
             args_digest: String::new(),
             rules: Vec::new(),
+            unknown_task: true,
         }
     }
 
@@ -1178,7 +1217,7 @@ impl Mediator {
                 // The result of a call that is known to be a tool call, or
                 // that has the members of one, is a tool result. Anything
                 // else is scanned as it stands, every string.
-                let known = !ticket.args_digest.is_empty();
+                let known = !ticket.unknown_task;
                 let tool_shaped = ["content", "structuredContent", "isError"]
                     .iter()
                     .any(|member| result.contains_key(*member));
@@ -1398,7 +1437,13 @@ impl Mediator {
         ticket: &CallTicket,
         result: &mut ServerResult,
     ) -> Option<CallToolResult> {
-        let cap = limits::size_cap(self.policy.limits_for(&self.server, &ticket.raw_tool))?;
+        // The result of a task no call is known for could be any tool's:
+        // it is held to the strictest cap the policy has.
+        let cap = if ticket.unknown_task {
+            limits::size_cap(self.policy.limits().iter())?
+        } else {
+            limits::size_cap(self.policy.limits_for(&self.server, &ticket.raw_tool))?
+        };
         let bytes = match &*result {
             // Not content: a request for input, or a task handle.
             ServerResult::InputRequiredResult(_) | ServerResult::CreateTaskResult(_) => {
