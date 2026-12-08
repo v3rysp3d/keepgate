@@ -20,6 +20,7 @@ keepgate-policy = { path = "crates/keepgate-policy", version = "0.0.1" }
 keepgate-audit = { path = "crates/keepgate-audit", version = "0.0.1" }
 keepgate-detect = { path = "crates/keepgate-detect", version = "0.0.1" }
 keepgate-proxy = { path = "crates/keepgate-proxy", version = "0.0.1" }
+keepgate-classifier = { path = "crates/keepgate-classifier", version = "0.0.1" }
 
 # All rmcp use is confined to keepgate-proxy (and test fixtures). The minor
 # version is pinned on purpose: rmcp releases roughly weekly.

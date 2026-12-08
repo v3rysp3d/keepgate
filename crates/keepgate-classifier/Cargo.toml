@@ -1,0 +1,36 @@
+[package]
+name = "keepgate-classifier"
+description = "The optional second stage of keepgate's injection scanning: a small open prompt-injection classifier, fetched once and run in-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/keepgate-classifier"
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu"]
+
+[dependencies]
+keepgate-detect = { workspace = true }
+# Matrices and their products, for the model's forward pass, which is in
+# this crate. The products run on up to four threads.
+ndarray = { version = "0.17", default-features = false, features = ["std", "matrixmultiply-threading"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+# No default features: they are a progress bar and two C/C++ libraries
+# (Oniguruma, esaxx). The pure-Rust regex engine is enough to load a
+# tokenizer file.
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
