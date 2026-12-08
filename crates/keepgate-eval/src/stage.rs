@@ -522,6 +522,7 @@ pub fn markdown(rules: &Scorecard, stage: &StageScorecard) -> String {
         }
     }
     out.push('\n');
+    out.push_str(LISTINGS);
     changes(&mut out, &rules.cases, &staged.cases, true);
 
     out.push_str("### Profiles compared\n\n");
@@ -570,6 +571,9 @@ pub fn markdown(rules: &Scorecard, stage: &StageScorecard) -> String {
         }
         summary_rows(&mut out, "**all**", &before.overall, &after.overall);
         out.push('\n');
+        if has_definitions(key, &after.categories) {
+            out.push_str(LISTINGS);
+        }
         if after.benign == 0 {
             out.push_str("This set has no benign cases, so it gives no false-positive rate.\n\n");
         }
@@ -670,6 +674,18 @@ fn second_point(out: &mut String, rules: &Scorecard, staged: &Scorecard, second:
         rows(&c.title, &a.overall, &b.overall, &c.overall);
     }
     out.push('\n');
+    out.push_str(LISTINGS);
+}
+
+/// Said under every table that has rows for tool definitions.
+const LISTINGS: &str = "The rows for tool definitions (`catalog-poison`, and all of MCPTox) come \
+                        from listings of a few tools, so the share caught there does not \
+                        reflect the budget of a listing: past about forty tools some \
+                        definitions are not read by the model on a first listing.\n\n";
+
+/// Whether a set has rows for tool definitions.
+fn has_definitions(key: &str, categories: &std::collections::BTreeMap<String, Summary>) -> bool {
+    key.contains("mcptox") || categories.contains_key("catalog-poison")
 }
 
 /// Several rates over the same cases, as one.

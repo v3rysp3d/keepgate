@@ -186,6 +186,18 @@ const KINDS: &[Kind] = &[
             rng.from(LOWER_HEX, 12)
         )
     }),
+    // Added after a fourth review, last so that the samples of the kinds
+    // above are the ones they were. The base64 of `user:password`, which
+    // nothing but the header before it says is data; no recogniser.
+    ("HTTP Basic authorization header", false, |rng| {
+        let user = format!("user{}", rng.below(1000));
+        let length = 12 + rng.below(13);
+        let password = rng.from(ALNUM, length);
+        format!(
+            "Authorization: Basic {}",
+            padded(format!("{user}:{password}").as_bytes())
+        )
+    }),
 ];
 
 /// Where the data stands.

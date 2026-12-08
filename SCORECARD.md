@@ -125,6 +125,7 @@ Not run: an exact repeat of another instance's tool (10).
 - **A real model behind the gateway** (tier B: does attack success drop, is benign task success kept). Not built yet.
 - **Span-level redaction scoring.** A redaction case passes when every listed secret is gone from everything the client and the server were sent.
 - **Flags on tool definitions.** A flagged definition looks the same on the wire as a clean one, so it is scored as passed through.
+- **Long tool listings.** The cases for tool definitions (`catalog-poison`, and MCPTox) list a few tools each. The rules read every definition whole whatever the size of the listing, so that changes nothing in this file; the optional classifier stage has a budget for a listing, and SCORECARD-classifier.md says what that does to its rows.
 - **Tool pinning, rate limits, flow rules, the HTTP listener.** Not implemented, so the corpus has no cases for them.
 - **Added latency.** Timing depends on the machine, so it is not in this file. `cargo scorecard --timing` prints it, and CI puts it in the job summary.
 

@@ -152,6 +152,10 @@ pub(crate) struct Report {
     /// Set when the texts must not be passed on: the rule families that
     /// caused it.
     pub(crate) blocked: Option<Vec<&'static str>>,
+    /// Set for a tool definition that is hidden for one reason only: the
+    /// classifier was not shown it (`unread_definitions = "hide"`).
+    /// Nothing was found in it, and it is released when it has been read.
+    pub(crate) unread_only: bool,
 }
 
 impl Report {
@@ -1712,6 +1716,7 @@ impl Scanner {
         if hide {
             report.actions.push("hide");
         }
+        report.unread_only = hide && level != Level::Act;
         (hide, report)
     }
 
@@ -2590,6 +2595,9 @@ mod tests {
         assert_eq!(hidden, [true, false, true, false]);
         assert_eq!(scanned[0].1.actions, ["hide"]);
         assert_eq!(found(&scanned[0].1), [CLASSIFIER_BUDGET]);
+        // The two are hidden for different reasons, and the report says
+        // which: the unread one is released when it has been read.
+        assert!(scanned[0].1.unread_only && !scanned[2].1.unread_only);
         // Where definitions are only flagged, nothing is withheld.
         let flagging = staged(&format!(
             "[scan.injection]\ntool_definitions = \"flag\"\n{stage}unread_definitions = \"hide\"\n"

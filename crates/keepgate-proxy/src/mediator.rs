@@ -88,8 +88,14 @@ pub struct Mediator {
     /// Whether a client that used the `initialize` handshake said it can
     /// show elicitation forms.
     legacy_elicitation: bool,
-    /// Tools withheld because their definition scanned as an injection.
+    /// Tools withheld because their definition scanned as an injection,
+    /// or because the classifier has not read it yet.
     withheld: HashSet<String>,
+    /// Those of `withheld` that are withheld only because the classifier
+    /// has not read their definition (`unread_definitions = "hide"`).
+    /// Nothing was found in them: they are pinned like any tool seen for
+    /// the first time, and released by the listing that reads them.
+    unread: HashSet<String>,
     /// The calls that were answered with a task handle, by the task's id:
     /// the result of the task is the result of the call, whenever and by
     /// whatever request it is fetched.
@@ -255,6 +261,7 @@ impl Mediator {
             local: None,
             legacy_elicitation: false,
             withheld: HashSet::new(),
+            unread: HashSet::new(),
             tasks: HashMap::new(),
             task_order: VecDeque::new(),
             buckets: Buckets::default(),
@@ -503,6 +510,21 @@ impl Mediator {
                 latency_ms,
                 policy: policy_hash.clone(),
             };
+
+        // Nor is one whose definition the classifier has not read yet.
+        if self.withheld.contains(tool) && self.unread.contains(tool) {
+            self.log(&call_event(
+                Decision::Deny,
+                vec!["scan.injection".to_owned()],
+                Action::Blocked,
+            ))?;
+            return Ok(CallDecision::Block(blocked_result(
+                format!(
+                    "keepgate denied this call to {target}: the tool's definition is withheld                      until the classifier has read it (`unread_definitions = \"hide\"`). List                      the tools again. The call was not made."
+                ),
+                json!({ "decision": "deny", "action": "blocked", "cause": "tool_definition_unread", "policy": policy_hash }),
+            )));
+        }
 
         // A tool whose definition was withheld is not callable either.
         if self.withheld.contains(tool) {
@@ -2104,11 +2126,16 @@ impl Mediator {
             // in turn would let an honest definition listed after a
             // poisoned one clear the name, and both would be passed on.
             let mut poisoned: HashSet<&str> = HashSet::new();
+            // Names withheld only because the classifier did not get to
+            // them in this listing.
+            let mut unread: HashSet<&str> = HashSet::new();
             // One listing, one budget of the classifier's time.
             let listed: Vec<&Tool> = result.tools.iter().collect();
             let scanned = self.scanner.scan_definitions(&listed);
             for (tool, (hide, report)) in result.tools.iter().zip(scanned) {
-                if hide {
+                if hide && report.unread_only {
+                    unread.insert(tool.name.as_ref());
+                } else if hide {
                     poisoned.insert(tool.name.as_ref());
                 }
                 self.record_scan("tool_definition", &printable(&tool.name), None, &report);
@@ -2120,17 +2147,33 @@ impl Mediator {
                 let name = tool.name.as_ref();
                 if poisoned.contains(name) {
                     self.withheld.insert(name.to_owned());
+                    self.unread.remove(name);
+                } else if unread.contains(name) {
+                    // Withheld as poisoned by an earlier page: it stays so.
+                    let was_poisoned = self.withheld.contains(name) && !self.unread.contains(name);
+                    if clears || !was_poisoned {
+                        self.withheld.insert(name.to_owned());
+                        self.unread.insert(name.to_owned());
+                    }
                 } else if clears {
                     self.withheld.remove(name);
+                    self.unread.remove(name);
                 }
             }
         }
         // A definition that reads as an injection is never pinned: trusting
         // it on first sight would make the poisoned text the approved one.
+        // One that is withheld only because the classifier has not read it
+        // is pinned like any other the rules pass: left out, it would be "a
+        // tool with no approved definition" at every later listing, and
+        // reading it would never release it.
         let pinnable: Vec<&Tool> = result
             .tools
             .iter()
-            .filter(|tool| !self.withheld.contains(tool.name.as_ref()))
+            .filter(|tool| {
+                let name = tool.name.as_ref();
+                !self.withheld.contains(name) || self.unread.contains(name)
+            })
             .collect();
         self.check_pins(&pinnable, listing, result.next_cursor.as_deref());
         let hide_unapproved = self.enforces_pins_by_hiding();
@@ -2188,7 +2231,8 @@ impl Mediator {
             self.scanner
                 .scan_definitions(&listed)
                 .into_iter()
-                .map(|(hide, _)| hide)
+                // Unread is not poisoned: it is compared with its pin.
+                .map(|(hide, report)| hide && !report.unread_only)
                 .collect()
         } else {
             vec![false; listed.len()]

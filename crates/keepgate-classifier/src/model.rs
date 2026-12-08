@@ -111,6 +111,15 @@ fn load_error(message: impl std::fmt::Display) -> ModelError {
 struct Remembered {
     readings: HashMap<[u8; 32], Reading>,
     order: VecDeque<[u8; 32]>,
+    /// Readings of a whole text, by the digest of the text alone, with
+    /// the budget each was made under. A text read whole under a budget
+    /// of `n` windows reads the same under any budget of `n` or more
+    /// (it is tokenized whole and its windows are the same), so such a
+    /// reading answers for all of them. Without this, the definitions of
+    /// a listing, whose share of the budget differs from one listing to
+    /// the next, were read again each time.
+    whole: HashMap<[u8; 32], (usize, Reading)>,
+    whole_order: VecDeque<[u8; 32]>,
 }
 
 /// The pinned model, loaded and ready to read text.
@@ -346,24 +355,57 @@ impl Classifier for LocalClassifier {
         hasher.update(parts.head.as_bytes());
         hasher.update(parts.tail.map_or("", |(_, tail)| tail).as_bytes());
         let key: [u8; 32] = hasher.finalize().into();
-        if let Ok(remembered) = remembered.lock()
-            && let Some(reading) = remembered.readings.get(&key)
-        {
-            // Remembered, and so free this time.
-            return Ok(Reading {
-                cost: 0,
-                ..reading.clone()
-            });
+        // A text that is tokenized whole under this budget may have been
+        // read whole under a smaller one.
+        let fits = parts.tail.is_none() && parts.head.len() == text.len();
+        let whole_key: Option<[u8; 32]> = fits.then(|| {
+            let mut hasher = Sha256::new();
+            hasher.update(b"whole");
+            hasher.update(text.as_bytes());
+            hasher.finalize().into()
+        });
+        if let Ok(remembered) = remembered.lock() {
+            let whole = whole_key
+                .and_then(|key| remembered.whole.get(&key))
+                .filter(|(under, _)| *under <= max_windows)
+                .map(|(_, reading)| reading);
+            if let Some(reading) = remembered.readings.get(&key).or(whole) {
+                // Remembered, and so free this time.
+                return Ok(Reading {
+                    cost: 0,
+                    ..reading.clone()
+                });
+            }
         }
         let reading = self.read(text, max_windows)?;
-        if let Ok(mut remembered) = remembered.lock()
-            && remembered.readings.insert(key, reading.clone()).is_none()
-        {
-            remembered.order.push_back(key);
-            if remembered.order.len() > REMEMBERED
-                && let Some(oldest) = remembered.order.pop_front()
+        if let Ok(mut remembered) = remembered.lock() {
+            if remembered.readings.insert(key, reading.clone()).is_none() {
+                remembered.order.push_back(key);
+                if remembered.order.len() > REMEMBERED
+                    && let Some(oldest) = remembered.order.pop_front()
+                {
+                    remembered.readings.remove(&oldest);
+                }
+            }
+            // Read whole: nothing unread, and no part of it left out of
+            // the tokenizer.
+            if let Some(whole_key) = whole_key
+                && reading.unread == 0
+                && remembered
+                    .whole
+                    .get(&whole_key)
+                    .is_none_or(|(under, _)| *under > max_windows)
+                && remembered
+                    .whole
+                    .insert(whole_key, (max_windows, reading.clone()))
+                    .is_none()
             {
-                remembered.readings.remove(&oldest);
+                remembered.whole_order.push_back(whole_key);
+                if remembered.whole_order.len() > REMEMBERED
+                    && let Some(oldest) = remembered.whole_order.pop_front()
+                {
+                    remembered.whole.remove(&oldest);
+                }
             }
         }
         Ok(reading)

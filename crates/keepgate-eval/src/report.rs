@@ -364,6 +364,11 @@ impl Scorecard {
              secret is gone from everything the client and the server were sent.\n\
              - **Flags on tool definitions.** A flagged definition looks the same on the wire as \
              a clean one, so it is scored as passed through.\n\
+             - **Long tool listings.** The cases for tool definitions (`catalog-poison`, and \
+             MCPTox) list a few tools each. The rules read every definition whole whatever the \
+             size of the listing, so that changes nothing in this file; the optional classifier \
+             stage has a budget for a listing, and SCORECARD-classifier.md says what that does \
+             to its rows.\n\
              - **Tool pinning, rate limits, flow rules, the HTTP listener.** Not implemented, so \
              the corpus has no cases for them.\n\
              - **Added latency.** Timing depends on the machine, so it is not in this file. \
