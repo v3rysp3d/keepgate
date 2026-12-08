@@ -117,7 +117,9 @@ pub enum Event {
         /// What happened: `pinned` (first sight, trusted), `new` (a tool
         /// with no pin on a server that has pins), `changed` (the
         /// definition is not the pinned one), `approved` (a person accepted
-        /// the definition with `keepgate pins approve`).
+        /// the definition with `keepgate pins approve`), `withdrawn` (a
+        /// definition pinned before the classifier had read it was read
+        /// and found to be an injection, and its pin was dropped).
         event: String,
         /// `sha256:<hex>` of the definition this record is about.
         definition: String,
@@ -125,8 +127,8 @@ pub enum Event {
         /// one.
         #[serde(skip_serializing_if = "Option::is_none")]
         pinned: Option<String>,
-        /// What keepgate does about it: `pin`, `block`, `ask`, `warn` or
-        /// `approve`.
+        /// What keepgate does about it: `pin`, `block`, `ask`, `warn`,
+        /// `approve` or `unpin`.
         action: String,
         /// Digest of the policy in force. Absent on a record written by
         /// `keepgate pins approve` without a policy file.

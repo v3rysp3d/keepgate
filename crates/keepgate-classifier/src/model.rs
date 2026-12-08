@@ -332,6 +332,31 @@ fn bytes_of(offsets: &[(usize, usize)], len: usize) -> Range<usize> {
     start.min(len)..end.min(len)
 }
 
+/// What a reading is remembered under: the digest of what is read of
+/// the text under this budget, and, for a text that is tokenized whole
+/// under it, the digest of the text alone (it may have been read whole
+/// under a smaller budget).
+fn keys(text: &str, max_windows: usize) -> ([u8; 32], Option<[u8; 32]>) {
+    // Of a long text only the parts that are read are hashed: the
+    // reading depends on nothing else but its length.
+    let parts = parts(text, max_windows);
+    let mut hasher = Sha256::new();
+    hasher.update((max_windows as u64).to_le_bytes());
+    hasher.update((text.len() as u64).to_le_bytes());
+    hasher.update((parts.head.len() as u64).to_le_bytes());
+    hasher.update(parts.head.as_bytes());
+    hasher.update(parts.tail.map_or("", |(_, tail)| tail).as_bytes());
+    let key: [u8; 32] = hasher.finalize().into();
+    let fits = parts.tail.is_none() && parts.head.len() == text.len();
+    let whole_key = fits.then(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(b"whole");
+        hasher.update(text.as_bytes());
+        hasher.finalize().into()
+    });
+    (key, whole_key)
+}
+
 impl Classifier for LocalClassifier {
     fn model(&self) -> &str {
         &self.name
@@ -341,42 +366,32 @@ impl Classifier for LocalClassifier {
         WINDOW_TOKENS + RUN_COST
     }
 
+    fn remembered(&self, text: &str, max_windows: usize) -> Option<Reading> {
+        let remembered = self.remembered.as_ref()?.lock().ok()?;
+        let (key, whole_key) = keys(text, max_windows);
+        let whole = whole_key
+            .and_then(|key| remembered.whole.get(&key))
+            .filter(|(under, _)| *under <= max_windows)
+            .map(|(_, reading)| reading);
+        // Remembered, and so free this time.
+        remembered
+            .readings
+            .get(&key)
+            .or(whole)
+            .map(|reading| Reading {
+                cost: 0,
+                ..reading.clone()
+            })
+    }
+
     fn classify(&self, text: &str, max_windows: usize) -> Result<Reading, ClassifierError> {
         let Some(remembered) = &self.remembered else {
             return self.read(text, max_windows);
         };
-        // Of a long text only the parts that are read are hashed: the
-        // reading depends on nothing else but its length.
-        let parts = parts(text, max_windows);
-        let mut hasher = Sha256::new();
-        hasher.update((max_windows as u64).to_le_bytes());
-        hasher.update((text.len() as u64).to_le_bytes());
-        hasher.update((parts.head.len() as u64).to_le_bytes());
-        hasher.update(parts.head.as_bytes());
-        hasher.update(parts.tail.map_or("", |(_, tail)| tail).as_bytes());
-        let key: [u8; 32] = hasher.finalize().into();
-        // A text that is tokenized whole under this budget may have been
-        // read whole under a smaller one.
-        let fits = parts.tail.is_none() && parts.head.len() == text.len();
-        let whole_key: Option<[u8; 32]> = fits.then(|| {
-            let mut hasher = Sha256::new();
-            hasher.update(b"whole");
-            hasher.update(text.as_bytes());
-            hasher.finalize().into()
-        });
-        if let Ok(remembered) = remembered.lock() {
-            let whole = whole_key
-                .and_then(|key| remembered.whole.get(&key))
-                .filter(|(under, _)| *under <= max_windows)
-                .map(|(_, reading)| reading);
-            if let Some(reading) = remembered.readings.get(&key).or(whole) {
-                // Remembered, and so free this time.
-                return Ok(Reading {
-                    cost: 0,
-                    ..reading.clone()
-                });
-            }
+        if let Some(reading) = Classifier::remembered(self, text, max_windows) {
+            return Ok(reading);
         }
+        let (key, whole_key) = keys(text, max_windows);
         let reading = self.read(text, max_windows)?;
         if let Ok(mut remembered) = remembered.lock() {
             if remembered.readings.insert(key, reading.clone()).is_none() {

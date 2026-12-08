@@ -156,6 +156,9 @@ pub(crate) struct Report {
     /// classifier was not shown it (`unread_definitions = "hide"`).
     /// Nothing was found in it, and it is released when it has been read.
     pub(crate) unread_only: bool,
+    /// Set for a tool definition the classifier was to read and was not
+    /// shown any of, whatever is done about that.
+    pub(crate) not_read: bool,
 }
 
 impl Report {
@@ -1717,6 +1720,7 @@ impl Scanner {
             report.actions.push("hide");
         }
         report.unread_only = hide && level != Level::Act;
+        report.not_read = second.as_ref().is_some_and(|second| second.not_read);
         (hide, report)
     }
 
@@ -1741,6 +1745,9 @@ impl Scanner {
     /// or withheld as `unread_definitions` says. A reading is
     /// remembered and costs nothing the next time, so a later listing of
     /// the same catalogue gets further.
+    /// A reading that is remembered is found before the budget is
+    /// consulted: what was read at an earlier listing is not unread
+    /// because a server has since put other tools in front of it.
     pub(crate) fn scan_definitions(&self, tools: &[&Tool]) -> Vec<(bool, Report)> {
         let pending: Vec<Pending> = tools
             .iter()
@@ -1762,7 +1769,13 @@ impl Scanner {
                     continue;
                 };
                 reads[index] = Some(if spent >= budget {
-                    Read::Unread
+                    // What was read at an earlier listing costs nothing
+                    // and is not unread, whatever the others have spent:
+                    // or a tool the model found poisoned would be listed
+                    // again when a server put enough tools in front of it.
+                    model
+                        .remembered(document, 1)
+                        .map_or(Read::Unread, Read::Reading)
                 } else {
                     let read = Self::read(model, document, 1);
                     if let Read::Reading(reading) = &read {
@@ -1779,7 +1792,18 @@ impl Scanner {
                     continue;
                 };
                 let windows = budget.saturating_sub(spent).div_ceil(each).min(most);
-                if first.unread == 0 || windows < 2 {
+                if first.unread == 0 {
+                    continue;
+                }
+                if windows < 2 {
+                    // Nothing is left to read more with. The fullest
+                    // reading that is remembered is free.
+                    if let Some(more) = (2..=most.min(64))
+                        .rev()
+                        .find_map(|windows| model.remembered(document, windows))
+                    {
+                        reads[index] = Some(Read::Reading(more));
+                    }
                     continue;
                 }
                 if let Read::Reading(more) = Self::read(model, document, windows) {

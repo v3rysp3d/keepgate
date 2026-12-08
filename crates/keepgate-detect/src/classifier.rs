@@ -97,6 +97,15 @@ pub trait Classifier: Send + Sync {
     /// [`Reading::cost`]: a measure of time, in which a short text costs
     /// less than a full window and more than nothing.
     fn window_cost(&self) -> usize;
+
+    /// The reading [`Classifier::classify`] would give for `text` under
+    /// `max_windows`, if it is remembered and so costs nothing; `None`
+    /// if the model would have to run, and for a classifier that
+    /// remembers nothing. A caller whose budget is spent asks this, so
+    /// that what has been read once is not treated as unread.
+    fn remembered(&self, _text: &str, _max_windows: usize) -> Option<Reading> {
+        None
+    }
 }
 
 /// Where the windows of a text of `tokens` tokens are, for a model that
