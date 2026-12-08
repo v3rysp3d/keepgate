@@ -73,6 +73,48 @@ pub(crate) enum Command {
         #[arg(long)]
         generic_secrets: bool,
     },
+    /// Fetch and check the model of the optional classifier stage.
+    ///
+    /// The stage is a second reading of what the rules read, by a small
+    /// prompt-injection classifier that runs inside keepgate. It needs a
+    /// keepgate built with the `classifier` feature, the model on disk
+    /// (`keepgate model fetch`, once), and `[scan.injection.classifier]
+    /// enabled = true` in the policy. Without all three keepgate scans
+    /// with its rules alone, as it always has.
+    #[command(subcommand)]
+    Model(ModelCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ModelCommand {
+    /// Download the pinned model and check every file against the SHA-256
+    /// that is in keepgate's source. A file that is already there and
+    /// verifies is not downloaded again; a file that does not verify is
+    /// not kept.
+    ///
+    /// The download is done by the `curl` program, one command for each
+    /// file; keepgate itself links no network code for it. The files can
+    /// as well be put in the directory by any other means: what counts is
+    /// their SHA-256, which `keepgate model status` checks.
+    Fetch {
+        /// Keep models under this directory, not under the cache directory
+        /// (`KEEPGATE_MODEL_DIR`, or `~/.cache/keepgate/models`). `run`
+        /// and `doctor` look where `KEEPGATE_MODEL_DIR` says.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Download from this address instead: a mirror that serves the
+        /// same paths. The files are held to the same digests.
+        #[arg(long, value_name = "URL", default_value = "https://huggingface.co")]
+        from: String,
+    },
+    /// Say which model this keepgate uses and whether it is installed,
+    /// reading every file and comparing it with its pinned digest. Exits 1
+    /// if it is not.
+    Status {
+        /// Look under this directory, not under the cache directory.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]

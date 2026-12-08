@@ -8,6 +8,7 @@ mod clients;
 mod commands;
 mod doctor;
 mod init;
+mod model;
 
 use clap::Parser;
 

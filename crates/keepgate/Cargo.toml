@@ -20,8 +20,16 @@ exclude = ["tests/"]
 name = "keepgate"
 path = "src/main.rs"
 
+[features]
+# The optional second stage of injection scanning: a small prompt-injection
+# classifier run in-process (`keepgate model fetch`, and
+# `[scan.injection.classifier]` in the policy). Off by default: it links a
+# tensor library and a tokenizer.
+classifier = ["dep:keepgate-classifier"]
+
 [dependencies]
 keepgate-core = { workspace = true }
+keepgate-classifier = { workspace = true, optional = true }
 keepgate-policy = { workspace = true }
 keepgate-audit = { workspace = true }
 keepgate-detect = { workspace = true }

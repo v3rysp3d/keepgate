@@ -612,6 +612,10 @@ pub(crate) fn doctor(args: DoctorArgs) -> anyhow::Result<u8> {
         },
     };
 
+    if let Some(config) = &config {
+        report.extend("classifier", crate::model::check(&config.policy));
+    }
+
     let audit_settings = config.as_ref().map(|config| config.audit.clone());
     let audit_path = args
         .audit_log

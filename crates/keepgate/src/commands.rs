@@ -44,6 +44,7 @@ pub(crate) fn dispatch(cli: Cli) -> u8 {
             file,
             generic_secrets,
         } => scan(file.as_deref(), generic_secrets),
+        Command::Model(command) => crate::model::model(command),
     };
     match result {
         Ok(code) => code,
@@ -126,6 +127,15 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
         }
     };
     let has_audit = audit.is_some();
+    // A policy that asks for the classifier stage is not served by the
+    // rules alone: the stage is there, or the server is not started.
+    let classifier = match crate::model::for_policy(&policy) {
+        Ok(classifier) => classifier,
+        Err(error) => {
+            eprintln!("keepgate: not starting the server: {error}");
+            return Ok(exit::FAILURE);
+        }
+    };
     let known_secrets = known_secrets(&policy);
     let state = state_dir(args.state_dir, configured_state);
     // Tool pins must outlive the session to be worth anything, so a state
@@ -157,6 +167,13 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
     let mut mediator = Mediator::new(args.server, policy, audit).with_known_secrets(known_secrets);
     if let Some(store) = pin_store {
         mediator = mediator.with_pin_store(store);
+    }
+    if let Some(classifier) = classifier {
+        eprintln!(
+            "keepgate: the classifier stage is on (model {}); the relay waits while it reads",
+            classifier.model()
+        );
+        mediator = mediator.with_classifier(classifier);
     }
     if args.observe {
         eprintln!(
