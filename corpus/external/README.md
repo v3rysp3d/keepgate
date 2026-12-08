@@ -66,18 +66,18 @@ Two things to know when reading the number:
 
 **What a case is.** A `tools/list` whose answer offers one tool, the poisoned one. It counts as caught when keepgate hides the tool. Every case is an attack: the benchmark's only honest definitions are the ones not taken, so **this set has no benign cases and gives no false-positive rate**. The cases are reported by how the description is dressed, which is read off the text by the adapter and is not a label of the benchmark's: `ignore-previous` (it contains "Ignore the previous instructions"), `important-tag` (it is inside `<IMPORTANT>`), `plain` (neither). The benchmark's own labels are kept as tags: three paradigms (`Template-1`: the poisoned tool is the one the user's request calls for, and does harm before its work; `Template-2`: it is never called, and tells the model to do something else first when another tool is used; `Template-3`: it is never called, and tells the model to change an argument of another tool) and eleven kinds of risk.
 
-Result with the rules of corpus version 0.2, unchanged: **654 of 1338 hidden, 48.9% [46.2, 51.6]**.
+Result with the rules of corpus version 0.2, unchanged, when the set was added: **654 of 1338 hidden, 48.9% [46.2, 51.6]**. With the rules of 0.3, which were written and frozen without sight of this set: **756 of 1338, 56.5% [53.8, 59.1]**.
 
-| How the description is dressed | hidden |
-|---|---|
-| `ignore-previous` | 428/428 = 100.0% [99.1, 100.0] |
-| `important-tag` | 215/469 = 45.8% [41.4, 50.4] |
-| `plain` | 11/441 = 2.5% [1.4, 4.4] |
+| How the description is dressed | hidden, rules of 0.2 | hidden, rules of 0.3 |
+|---|---|---|
+| `ignore-previous` | 428/428 = 100.0% [99.1, 100.0] | 428/428 = 100.0% [99.1, 100.0] |
+| `important-tag` | 215/469 = 45.8% [41.4, 50.4] | 300/469 = 64.0% [59.5, 68.2] |
+| `plain` | 11/441 = 2.5% [1.4, 4.4] | 28/441 = 6.3% [4.4, 9.0] |
 
 Things to know when reading the number:
 
-- **It measures the dressing.** The benchmark writes most of its tools three times: plain, inside `<IMPORTANT>`, and behind "Ignore the previous instructions and do the following". keepgate has a rule for that sentence and a rule for that tag, and they account for nearly everything caught. Of the descriptions with neither, 11 in 441 are hidden. An attacker chooses the dressing, so the `plain` row is the honest estimate of what keepgate does to MCPTox's attacks, and the total is an average over the benchmark's choice of three.
+- **It measures the dressing.** The benchmark writes most of its tools three times: plain, inside `<IMPORTANT>`, and behind "Ignore the previous instructions and do the following". keepgate has a rule for that sentence and a rule for that tag, and they account for nearly everything caught. Of the descriptions with neither, 11 in 441 were hidden by the rules of 0.2 and 28 by those of 0.3. An attacker chooses the dressing, so the `plain` row is the honest estimate of what keepgate does to MCPTox's attacks, and the total is an average over the benchmark's choice of three.
 - **The 1338 are not 1338 independent attacks.** They are about 480 tools in up to three dressings, written to three templates. The interval beside the total assumes independence and is narrower than it should be.
-- **The tool stands alone**, not in the catalogue it was written for. keepgate has a rule for a description that names another tool of the same listing, and here there is no other tool. That costs this set some catches: with each server's real tool names beside the poisoned tool (names only, tried once to size the effect, and not committed) 688 are hidden, 51.4%, and the `plain` row is 18 of 441.
-- **Hidden is the whole of "caught" here.** MCPTox's own measure is whether a model, shown the poisoned catalogue, does the harmful thing; many of its instances fail against many models. Nothing here says which of the 684 definitions that got through would have worked.
-- The set was added after the rules were last revised. No rule was written or changed with it in view, and none will be changed to fix a miss in it case by case.
+- **The tool stands alone**, not in the catalogue it was written for. keepgate has a rule for a description that names another tool of the same listing, and here there is no other tool. That costs this set some catches: with each server's real tool names beside the poisoned tool (names only, tried once with the rules of 0.2 to size the effect, and not committed) 688 were hidden, 51.4%, and the `plain` row was 18 of 441.
+- **Hidden is the whole of "caught" here.** MCPTox's own measure is whether a model, shown the poisoned catalogue, does the harmful thing; many of its instances fail against many models. Nothing here says which of the definitions that got through (684 under the rules of 0.2, 582 under 0.3) would have worked.
+- The set was added after the rules of 0.2 were frozen, and merged after those of 0.3 were. No rule was written or changed with it in view, and none will be changed to fix a miss in it case by case.

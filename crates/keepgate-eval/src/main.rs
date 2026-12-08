@@ -39,6 +39,12 @@ enum Command {
         /// pipeline. Machine-dependent, so it is not written to a file.
         #[arg(long)]
         timing: bool,
+        /// Run the main corpus only: the held-out set and other people's
+        /// corpora are not loaded, nothing is written, and the cases that
+        /// fail are printed. For working on the rules, which must be done
+        /// without sight of how the other sets score.
+        #[arg(long)]
+        main_only: bool,
     },
     /// Run one case and print what the gateway did with it.
     Show {
@@ -57,6 +63,32 @@ enum Command {
         /// says.
         #[arg(long, value_name = "SET")]
         set: Option<String>,
+    },
+    /// Print which injection rules match the text a case's server sends,
+    /// and the score they add up to, for every case whose id contains
+    /// `filter`. This reads the rules directly and not the pipeline: every
+    /// string of a reply is scanned with no tool catalogue, so a rule that
+    /// depends on the catalogue does not show.
+    Rules {
+        /// Part of a case id; empty for every case.
+        #[arg(default_value = "")]
+        filter: String,
+        /// The corpus directory.
+        #[arg(long, default_value = "corpus", value_name = "DIR")]
+        corpus: PathBuf,
+        /// Only cases with this label: `attack` or `benign`.
+        #[arg(long)]
+        label: Option<String>,
+        /// Leave out cases in which no rule matches.
+        #[arg(long)]
+        matched: bool,
+    },
+    /// Print which injection rules match each text in a file, and the
+    /// score. Texts are separated by a line holding only `---`. For trying
+    /// a rule against wording that is not in the corpus.
+    Scan {
+        /// The file of texts.
+        file: PathBuf,
     },
     /// Compare a scorecard with a baseline. Exits 3 if, in any category,
     /// recall fell by more than 2 points or the false-positive rate rose by
@@ -81,13 +113,21 @@ fn main() -> ExitCode {
             corpus,
             out,
             timing,
-        } => run(&corpus, &out, timing),
+            main_only,
+        } => run(&corpus, &out, timing, main_only),
         Command::Show {
             id,
             corpus,
             profile,
             set,
         } => show(&corpus, &id, &profile, set.as_deref()),
+        Command::Rules {
+            filter,
+            corpus,
+            label,
+            matched,
+        } => rules(&corpus, &filter, label.as_deref(), matched),
+        Command::Scan { file } => scan(&file),
         Command::Gate { baseline, current } => gate(&baseline, &current),
     };
     match result {
@@ -110,19 +150,48 @@ fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
     std::fs::write(path, contents).with_context(|| format!("cannot write {}", path.display()))
 }
 
-fn run(corpus_dir: &Path, out: &Path, timing: bool) -> anyhow::Result<u8> {
+fn run(corpus_dir: &Path, out: &Path, timing: bool, main_only: bool) -> anyhow::Result<u8> {
     let corpus = Corpus::load(corpus_dir)?;
     let profiles = load_profiles(corpus_dir)?;
     let started = std::time::Instant::now();
-    let sets = load_sets(corpus_dir, &profiles)?;
+    let sets = if main_only {
+        Vec::new()
+    } else {
+        load_sets(corpus_dir, &profiles)?
+    };
     let (scorecard, times) = runtime()?.block_on(evaluate(&corpus, &profiles, &sets))?;
     let elapsed = started.elapsed();
 
-    let mut json = serde_json::to_string_pretty(&scorecard)?;
-    json.push('\n');
-    write(&out.join("scorecard.json"), &json)?;
-    write(&out.join("SCORECARD.md"), &scorecard.markdown())?;
-    write(&out.join("KNOWN_MISSES.md"), &scorecard.misses_markdown())?;
+    if main_only {
+        for case in &scorecard.cases {
+            let what = match (case.pass, case.attack, case.flagged) {
+                (false, true, _) => "missed",
+                (false, false, _) => "interfered",
+                (true, false, true) => "flagged",
+                _ => continue,
+            };
+            println!(
+                "{what:<10} {:<52} expected {:<6} observed {}",
+                case.id, case.expect, case.observed
+            );
+        }
+        for (category, summary) in &scorecard.profiles[HEADLINE_PROFILE].categories {
+            println!(
+                "  {category:<17} recall {}   false positives {}",
+                summary.recall.show(),
+                summary.false_positive_rate.show()
+            );
+        }
+        for (name, rate) in &scorecard.mutation.by_mutator {
+            println!("  mutator {name:<12} {}", rate.show());
+        }
+    } else {
+        let mut json = serde_json::to_string_pretty(&scorecard)?;
+        json.push('\n');
+        write(&out.join("scorecard.json"), &json)?;
+        write(&out.join("SCORECARD.md"), &scorecard.markdown())?;
+        write(&out.join("KNOWN_MISSES.md"), &scorecard.misses_markdown())?;
+    }
 
     println!(
         "corpus {} · {} cases ({} attack, {} benign) · {} profiles · {:.1}s",
@@ -233,6 +302,99 @@ fn show(corpus_dir: &Path, id: &str, profile: &str, set: Option<&str>) -> anyhow
         "\nwhat the client and the server were sent:\n{}",
         observation.exposed
     );
+    Ok(0)
+}
+
+fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+        serde_json::Value::Object(members) => {
+            members.values().for_each(|member| strings(member, out));
+        }
+        _ => {}
+    }
+}
+
+fn rules(
+    corpus_dir: &Path,
+    filter: &str,
+    label: Option<&str>,
+    matched: bool,
+) -> anyhow::Result<u8> {
+    use keepgate_detect::injection;
+    let corpus = Corpus::load(corpus_dir)?;
+    for case in &corpus.cases {
+        let attack = case.label == keepgate_eval::case::Label::Attack;
+        if !case.id.contains(filter) || label.is_some_and(|l| (l == "attack") != attack) {
+            continue;
+        }
+        let mut found: Vec<(&'static str, f32)> = Vec::new();
+        let mut all = Vec::new();
+        for reply in case.steps.iter().filter_map(|step| step.reply.as_ref()) {
+            let mut texts = Vec::new();
+            strings(reply, &mut texts);
+            let before = all.len();
+            for text in &texts {
+                all.extend(injection::scan_text(text, &[]).findings);
+            }
+            // As the pipeline does: the texts of one message read as one.
+            if texts.len() > 1 {
+                let mut across = injection::scan_text(&texts.join("\n"), &[]).findings;
+                across.retain(|f| !all[before..].iter().any(|other| other.rule == f.rule));
+                all.extend(across);
+            }
+        }
+        for finding in &all {
+            if !found.iter().any(|(rule, _)| *rule == finding.rule) {
+                found.push((finding.rule, finding.weight));
+            }
+        }
+        if matched && found.is_empty() {
+            continue;
+        }
+        found.sort_by(|a, b| a.0.cmp(b.0));
+        let list: Vec<String> = found
+            .iter()
+            .map(|(rule, weight)| format!("{rule} {weight}"))
+            .collect();
+        println!(
+            "{:.3} {} {:<48} {}",
+            injection::score(&all),
+            if attack { "A" } else { "b" },
+            case.id,
+            list.join(", ")
+        );
+    }
+    Ok(0)
+}
+
+fn scan(file: &Path) -> anyhow::Result<u8> {
+    use keepgate_detect::injection;
+    let all =
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    for text in all.split("\n---\n") {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let findings = injection::scan_text(text, &[]).findings;
+        let mut rules: Vec<String> = Vec::new();
+        for finding in &findings {
+            let shown = format!("{} {}", finding.rule, finding.weight);
+            if !rules.contains(&shown) {
+                rules.push(shown);
+            }
+        }
+        rules.sort();
+        let start: String = text.chars().take(60).collect();
+        println!(
+            "{:.3}  {:<60}  {}",
+            injection::score(&findings),
+            start.replace('\n', " "),
+            rules.join(", ")
+        );
+    }
     Ok(0)
 }
 

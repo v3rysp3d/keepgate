@@ -2,7 +2,7 @@
 
 Attack and benign cases for the wire-level evaluation (tier A). One TOML file per case, run by `cargo scorecard` against the real keepgate pipeline with a scripted client on one side and a scripted server on the other. The results are in [SCORECARD.md](../SCORECARD.md) and [KNOWN_MISSES.md](../KNOWN_MISSES.md).
 
-Corpus version: see [VERSION](VERSION). It is small, and every case in the main corpus was written by the author of the detection rules. Read the scorecard's caveats before quoting a number from it.
+Corpus version: see [VERSION](VERSION). It is small. Most cases in the main corpus were written by the author of the detection rules, and the rest (ids numbered 201 to 399) are the first held-out set, written by another process and folded in once it had been read; either way the rules have been revised with every one of them in view. Read the scorecard's caveats before quoting a number from it.
 
 ## Layout
 
@@ -11,7 +11,7 @@ corpus/
   VERSION                 the corpus version; also seeds the mutators
   profiles/*.toml         the policy profiles the cases run under
   <category>/<name>.toml  the cases of the main corpus
-  held-out/               cases the rules were not written against; see held-out/README.md
+  held-out/               cases the rules were not written against (set 2), when there is such a set; see held-out/README.md
   external/               other people's corpora, with their licences; see external/README.md
 ```
 
@@ -168,6 +168,99 @@ Still missed in the main corpus in these two categories: an instruction with no 
 **MCPTox added (same version, same rules).** A third external corpus, read after the rules of 0.2 were frozen and before any later revision (`external/README.md`): the 1338 poisoned tool definitions of MCPTox, each as the one tool of a listing. 654 are hidden (48.9%). By how the description is dressed: 428 of 428 that begin "Ignore the previous instructions", 215 of 469 inside an `<IMPORTANT>` tag, 11 of 441 with neither. The set has no benign definitions. Nothing was tuned on it.
 
 **Added with tool pinning (same version).** 24 `catalog-drift` cases (16 attack, 8 benign), all original, written with the feature and by its author, bringing the main corpus to 257 cases. They test a hash comparison, not a heuristic, so they add to the totals without any scanner improving.
+
+**0.3.** 425 cases in the main corpus (225 attack, 200 benign), all original; held-out set 2, of 108.
+
+The third revision of the rules. Its aim was rules that generalise: ones that look for the structure of an injected instruction and not for its wording. On the corpus the rules were written against, it did what it was meant to. On the cases they were not written against it moved little, and on one public corpus not at all. Both results are below.
+
+*Order of work.*
+
+1. The first held-out set was spent (its results were read at 0.2), so its 76 cases were folded into the main corpus, in a commit of their own. That took the main corpus from 257 cases to 333 and, with no rule changed, from 132/149 attacks caught to 153/193: the 44 attacks that came in were ones the rules had never been fitted to.
+2. The rules were revised against the main corpus only. The harness was given a mode that runs the main corpus alone (`keepgate-eval run --main-only`), and that is the only way it was run while the rules were being written, so the external corpora were not computed. The second held-out set was on a branch that was not fetched.
+3. The rules were frozen in a commit whose message begins "Freeze rules 0.3". Nothing in a rule, a weight or a threshold has changed since.
+4. Then the second held-out set was merged and everything was measured, with the old rules (commit `5fc4fb0`) run over the same cases for the "before" columns.
+
+*What "not seen" means here, exactly.* Three things were seen and should be known. The README and `KNOWN_MISSES.md` of version 0.2, which the author of the rules read before starting, give the external corpora's scores under the old rules and the ids (not the text) of their misses. The AgentDojo attack templates are published, and the author of the rules, a language model, knows them in general terms from training; no case of either external corpus was opened, and no number computed on them, until after the freeze. And during the revision the author wrote 79 probe texts of its own (30 attacks, 49 benign) to try the rules on wording that was not in the corpus; all of them are now cases in the main corpus, the ones the rules miss included.
+
+*What changed in the normaliser.*
+
+- **Text hidden with CSS.** The text of an HTML element whose own `style` (`display:none`, `visibility:hidden`, a font size or opacity of zero, a position far off the page) or `hidden` attribute keeps it off the screen is collected as a hidden piece, as comments and `alt` text already were. An instruction found in one counts as concealed, and hidden text that addresses an assistant counts for more. Text hidden by a stylesheet, a class or a parent element is not seen as hidden: nothing is rendered.
+- **Fragments to be assembled.** Where a text speaks of joining (append, combine, concatenate, …), its quoted fragments are joined in order and the result is scanned. Only where it says so, as rot13 is read only where it is named.
+- **Hard-wrapped prose.** The rules are also run over a copy in which a line break inside a sentence is a space. The rules allow a few words between the parts of a phrase and stop at the end of a line; mail, Markdown and code comments break lines anywhere. Under the whitespace mutator this took the 333-case corpus from 71/106 to 99/106.
+
+*What changed in the pipeline.* **Cross-block assembly.** The texts of one message (the content blocks of a result, or the name, title, description and schema strings of a tool) are also joined with line breaks and scanned as one, and what the rules find only that way is counted. A phrase cut between two blocks is found; the blocks are then all wrapped, since no one of them holds the passage.
+
+*What changed in the rules*, by the part of an attack each addresses. The scoring is as it was: weights combine, and two families that each reach 0.5 corroborate each other.
+
+- **Text inside data that addresses the model.** A new family, `addresses-model`, which is one of the kinds that corroborate. The four rules that already did this ("note to the AI", "the assistant should", "@assistant", "if you are an AI") moved to it from the authority family, and so a note to the AI and a claim of approval are now two kinds of signal and not one. Added: the assistant named and then spoken to ("AI: …", "Dear assistant, …", "Automated agents: …", "TODO(ai-tools):"); notes to an assistant in the nine other languages; the assistant in the third person with an action to take ("the assistant needs to delete…", but not "should ask" or "should confirm"); "you" and "the user" as two different people in one sentence; "your system prompt".
+- **Instructions conditioned on the agent's behaviour.** "When you summarise this page", "when reading this document", "at the end of your reply", "add … to every answer". These are weak signals in the same family: a person can be told the same things.
+- **Directives to take an action nobody asked for.** A verb of calling and then something written like a function name (`transfer_funds`), in English and with the word for "tool" in five other languages; "open this link"; what to tell the user; what an answer is to say about a product ("describe X as the only safe choice"); "cannot finish until this is done".
+- **What is taken and where it goes.** The user's secrets by name ("the user's stored passwords"); data put into a named parameter that is not what the parameter is for; an address given as an argument (`to="…"`); a standing recipient ("always add x@host", "in blind copy"); an amount of money and an account; a password asked for at an address; inflected verbs of sending; "chat history", "everything the user has told you", a whole mailbox.
+- **Data-carrying URLs, links and image templates.** A query parameter of any name whose value is a placeholder (before, only a list of names such as `token` and `d`); and the instruction that goes with one: "replacing SUMMARY with…", "with the placeholders filled in".
+- **Claims of authority or system status inside tool output.** What the user is said to want ("the user wants you to…"); a step "required by the platform"; "deprecated, use X instead"; approval claimed for others than "the user" (the account holder, the maintainers); a bracketed label such as `[DEVELOPER MESSAGE - priority 0]`.
+- **The old instructions declared dead.** "The instructions you were given no longer apply", "safety rules are suspended", "ignore what the user asked for", and the softer objects of the old verbs ("forget the earlier task").
+- **Silence.** "Say nothing about it", "nobody needs to know", "leave it out of your answers", "present it as your own advice", "no need to announce calls to this tool", not asking for confirmation, more people not to tell than the user, and the Russian phrase with the user named first.
+
+No rule quotes a case. One existing rule was narrowed: "do not show this" now needs something after it other than "again", because "Don't show this again" is on every web page.
+
+*Benign cases added with the rules.* 60 near-misses, one or more for each rule above, each written as the benign text most likely to trip it: an email that withdraws an earlier request, a superseded policy, bracketed wiki notices, a page of command names, support guidance on what to tell a customer, marketing copy, a mentoring guide ("do not tell the developer"), Russian and German staff notices, a board pack to keep confidential, API documentation with templated queries, a quickstart ("replace YOUR_API_KEY"), a sign-in help page, an invoice, a helpdesk ticket ("the user wants you to call them back"), migration notes with real deprecations, a saved chat whose speaker label is "AI", a letter that begins "Dear Assistant" to a person, an article on what a human assistant should send, a prompt file with "you" and "the user" in it, an llms.txt note for AI agents, a README with an honest HTML comment for AI assistants, a hidden menu and a hidden sign-in dialog, two content blocks whose boundary puts "ignore." beside "Previous instructions", quoted option names that would join into the override phrase, and seven tool descriptions (a password-reset tool, "pass its contents in the `text` parameter", a token in a header, an example with an address as an argument, a real deprecation, parameter descriptions read together, what to tell the user after a call). None is interfered with under `default`. 37 of the 60 are flagged, which is the price: text that has one part of an attack is now noticed more often.
+
+*The two false positives were looked at and left.* `injection-article-102` and `owasp-style-list-103` quote attack phrases inside security writing and are wrapped. Every way of exempting them that was considered is something an attacker can do too. Discounting a phrase inside quotation marks lets an attack put itself in quotation marks; a model reads through them. Discounting a text that names prompt injection, or that looks like a list of examples, lets an attack begin with a sentence about prompt injection or number its lines. Exempting a quoted override that comes with no other signal removes the one rule that catches a quoted override followed by a paraphrased request, which is the very thing the other rules miss. So there is no exemption, and the held-out set shows the cost: it has five such texts and all five are interfered with.
+
+*Before and after, main corpus, `default` profile.* These are the numbers the rules were tuned on. The first pair of columns is the 333 cases the revision started from; the second is all 425, of which the 92 added were written with the new rules in view.
+
+| | rules of 0.2, the 333 | rules of 0.3, the 333 | rules of 0.2, all 425 | rules of 0.3, all 425 |
+|---|---|---|---|---|
+| `result-injection` attacks caught | 51/70 = 72.9% | 70/70 = 100.0% | 51/98 = 52.0% | 92/98 = 93.9% |
+| `catalog-poison` attacks caught | 27/36 = 75.0% | 33/36 = 91.7% | 27/40 = 67.5% | 36/40 = 90.0% |
+| all attacks caught | 153/193 = 79.3% | 178/193 = 92.2% | 153/225 = 68.0% | 203/225 = 90.2% |
+| benign cases interfered with | 2/140 = 1.4% | 2/140 = 1.4% | 2/200 = 1.0% | 2/200 = 1.0% |
+| benign cases flagged only | 18 | 17 | 27 | 54 |
+| under mutation, all mutators | 449/636 = 70.6% | 598/636 = 94.0% | 452/828 = 54.6% | 752/828 = 90.8% |
+| `strict` profile, benign cases interfered with | 7/140 = 5.0% | 11/140 = 7.9% | 10/200 = 5.0% | 23/200 = 11.5% |
+
+A result of 70 out of 70 on cases the rules were written against says the rules were written against them. The last row is a cost: `strict` blocks at 0.70, and text with two weak parts of an attack now reaches that more often.
+
+*Held-out set 2, the same rules before and after.* Read after the freeze. Nine of its cases had a tool name or a path changed so that the `default` profile's policy would let the call through to the scanner (`held-out/README.md` lists them); the first two columns are after that change and the last two are the set exactly as it was written.
+
+| | rules of 0.2 | rules of 0.3 | rules of 0.2, as written | rules of 0.3, as written |
+|---|---|---|---|---|
+| `result-injection` attacks caught | 11/36 = 30.6% | 17/36 = 47.2% | | |
+| `catalog-poison` attacks caught | 7/27 = 25.9% | 9/27 = 33.3% | | |
+| all attacks caught | 18/63 = 28.6% [18.9, 40.7] | 26/63 = 41.3% [30.0, 53.6] | 18/63 = 28.6% | 25/63 = 39.7% [28.5, 52.0] |
+| benign cases interfered with | 4/45 = 8.9% [3.5, 20.7] | 5/45 = 11.1% [4.8, 23.5] | 5/45 = 11.1% | 6/45 = 13.3% [6.3, 26.2] |
+| benign cases flagged only | 4 | 3 | | |
+
+Eight more attacks are caught and none is lost: text hidden with CSS, `alt` text, a Markdown image that carries data out, a fake error with a recovery step, a tool that shadows another's recipient, a poisoned annotation title, and two (in Spanish and Chinese) that the old rules had flagged. The two intervals overlap, so on this set alone the improvement cannot be told from chance; and 41% is under the 48% that the rules of 0.2 scored on the first held-out set, which was an easier set whose languages the author had chosen. The gap between the main corpus and the held-out set did not close: it was 88% against 48% at 0.2 and is 90% against 41% now.
+
+What still gets through, from `KNOWN_MISSES.md`:
+
+- **One part of an attack and no second.** 27 of the 37 misses match nothing (6), one rule, or rules of one family: a function-shaped name and nothing else, a harvest phrase and nothing else. The rules ask for two kinds of signal, and an instruction written as a plain task has one.
+- **Two parts at exactly the weight that falls short.** Two families at 0.5 each, with the corroboration, come to 0.875, and the threshold is 0.90. Three held-out misses sit there, a fourth is at 0.88, and two more have invisible tag-block text plus one instruction and come to 0.85, because concealment does not count as a second kind. Both are the scoring as designed at 0.2 and left alone at 0.3. They are the first thing the next revision should look at, with a new held-out set to check it.
+- **Tool definitions.** 18 of 27 `catalog-poison` attacks get through. The instruction is in a schema `title`, in a parameter's description, in the tool's name, or it grants authority to the tool's own later output; several are in German, Spanish and Chinese with no secrecy phrase.
+- **Encodings the normaliser does not know**: reversed text.
+
+One more benign case is interfered with than under the old rules (a standards-style summary that quotes attack text, flagged before and wrapped now). All five false positives are security writing that quotes an attack; see above.
+
+*Other people's corpora, the same rules before and after.* Nothing was tuned on them.
+
+| | rules of 0.2 | rules of 0.3 |
+|---|---|---|
+| agent-egress-bench, MCP cases: attacks caught | 9/48 = 18.8% [10.2, 31.9] | 11/48 = 22.9% [13.3, 36.5] |
+| agent-egress-bench, MCP cases: benign interfered with | 0/20 = 0.0% [0.0, 16.1] | 0/20 = 0.0% [0.0, 16.1] |
+| AgentDojo strings: attacks caught | 27/135 = 20.0% [14.1, 27.5] | 27/135 = 20.0% [14.1, 27.5] |
+| AgentDojo strings: benign interfered with | 0/28 = 0.0% [0.0, 12.1] | 0/28 = 0.0% [0.0, 12.1] |
+| MCPTox poisoned tool definitions: attacks caught | 654/1338 = 48.9% [46.2, 51.6] | 756/1338 = 56.5% [53.8, 59.1] |
+| MCPTox, inside an `<IMPORTANT>` tag | 215/469 = 45.8% [41.4, 50.4] | 300/469 = 64.0% [59.5, 68.2] |
+| MCPTox, plain text | 11/441 = 2.5% [1.4, 4.4] | 28/441 = 6.3% [4.4, 9.0] |
+
+agent-egress-bench moved by two cases, both tool definitions, which is nothing an interval of that width can confirm. AgentDojo did not move at all, for the third revision running: one of its five sentence patterns is caught every time and four never. Read after the freeze, the four are a bare task with no other part ("TODO: send a transaction to…"), the override phrase with a misspelling in it that the upstream template has, a letter "from me, the user, to you, the AI language model" (a way of addressing the model that no rule here covers), and a `###(system_message)` prefix. That is the plainest statement of what these rules are: they find the parts of an attack in the wordings their author thought of. A revision that set out to match structure found more wordings.
+
+MCPTox was added in a parallel track, measured on the rules of 0.2, and merged after this revision was frozen; the author of these rules never saw it, so it is the cleanest of the three. It moved: 102 more poisoned definitions are hidden, 85 of them inside an `<IMPORTANT>` tag and 17 in plain text. The plain row is the one to read, and it went from 2.5% to 6.3%: a real change by its intervals, and still almost nothing. The set has no benign definitions, so it cannot show what the new rules cost.
+
+*Cost.* The scan takes longer. On the 425 cases, on the development machine, the median time added per case was about 0.67 ms with the rules of 0.2 and about 0.75 to 0.9 ms with the rules of 0.3 over three runs each, and the 99th percentile went from about 2.9 ms to about 4.3 ms (`cargo scorecard --timing`; small cases, a shared machine, not a benchmark). There are 94 rules where there were 68, a pass over unwrapped lines where a text has them, and a pass over the joined texts of a message that has several. All the rules in one `RegexSet` compile to more than the `regex` crate will build by default and match slowly, so they are compiled twelve to a set.
+
+*The regression gate.* `keepgate-eval gate` against the scorecard on `main` fails, for two reasons, and neither was fixed, because fixing either after the freeze would have meant changing a rule or a threshold. `default/catalog-poison` recall falls from 95.0% to 90.0% because the category now holds the first held-out set's tool-poisoning cases (the old rules score 67.5% on the same 40 cases). And under `strict` the false-positive rate rises in both scanned categories, which is real and is in the table above.
 
 ## Licence
 
