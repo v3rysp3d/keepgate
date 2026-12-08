@@ -891,6 +891,7 @@ dependencies = [
  "keepgate-core",
  "keepgate-detect",
  "keepgate-policy",
+ "nix",
  "rmcp",
  "serde",
  "serde_json",

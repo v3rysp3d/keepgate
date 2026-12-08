@@ -24,6 +24,9 @@ jobs="${FUZZ_JOBS:-1}"
 rss="${FUZZ_RSS_MB:-2048}"
 sanitizer="${FUZZ_SANITIZER:-none}"
 toolchain="${FUZZ_TOOLCHAIN:-nightly}"
+# cargo-fuzz builds for the target it was itself built for unless told
+# otherwise, and a prebuilt cargo-fuzz (as CI installs) is a musl build.
+host="$(rustc "+$toolchain" -vV | sed -n 's/^host: //p')"
 
 python3 fuzz/seed.py >/dev/null
 
@@ -44,7 +47,7 @@ for target in "$@"; do
         workers=("-fork=$jobs")
     fi
     echo "== $target: ${seconds}s, $jobs worker(s), sanitizer $sanitizer"
-    cargo "+$toolchain" fuzz run --sanitizer "$sanitizer" "$target" -- \
+    cargo "+$toolchain" fuzz run --sanitizer "$sanitizer" --target "$host" "$target" -- \
         -max_total_time="$seconds" \
         -max_len="$max_len" \
         -timeout=30 \

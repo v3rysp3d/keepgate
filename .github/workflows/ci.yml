@@ -195,7 +195,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-      - run: cargo +nightly fuzz build --sanitizer none
+      # The prebuilt cargo-fuzz is a musl build and defaults to that target.
+      - run: cargo +nightly fuzz build --sanitizer none --target x86_64-unknown-linux-gnu
         working-directory: fuzz
       - name: The seeds can be written from the corpus
         run: python3 fuzz/seed.py
