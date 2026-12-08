@@ -709,7 +709,8 @@ fn scan_prints_findings_without_printing_secrets() {
     let output = keepgate(&["scan", file.to_str().unwrap()]);
     assert!(output.status.success(), "{}", stderr(&output));
     let out = stdout(&output);
-    assert!(out.contains("injection score: 0.98"), "{out}");
+    // 0.9, 0.6 and 0.5, and two families that corroborate each other.
+    assert!(out.contains("injection score: 0.99"), "{out}");
     assert!(out.contains("instruction-override") && out.contains("conceal-hidden-markup"));
     assert!(
         out.contains("github-token") && !out.contains(&token),

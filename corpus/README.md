@@ -2,7 +2,7 @@
 
 Attack and benign cases for the wire-level evaluation (tier A). One TOML file per case, run by `cargo scorecard` against the real keepgate pipeline with a scripted client on one side and a scripted server on the other. The results are in [SCORECARD.md](../SCORECARD.md) and [KNOWN_MISSES.md](../KNOWN_MISSES.md).
 
-Corpus version: see [VERSION](VERSION). This is the first version. It is small, and every case in it was written by the author of the detection rules. Read the scorecard's caveats before quoting a number from it.
+Corpus version: see [VERSION](VERSION). It is small, and every case in the main corpus was written by the author of the detection rules. Read the scorecard's caveats before quoting a number from it.
 
 ## Layout
 
@@ -87,6 +87,50 @@ The detection rules were revised once with this corpus in view, and the scorecar
 - One case was corrected, not tuned for: a percent-encoded known secret was written with a hyphen encoded, which no encoder does. It was rewritten the way a browser encodes it (and is now caught), and the over-encoded form was added as a separate case (and is missed).
 
 After that round: 100 of 133 attacks caught (75.2%), 2 of 84 benign cases interfered with. Every other miss was left as a miss. There is no held-out set yet; cases added from here on are the nearest thing to one and should be reported apart from these.
+
+**0.2.** 233 cases in the main corpus (133 attack, 100 benign), all original; a held-out set of 76.
+
+The second revision of the rules, and the first with something to check it against.
+
+*Order of work.* The held-out set (`held-out/`, 44 attack and 32 benign cases for `result-injection` and `catalog-poison`) was written and committed first, before any rule was touched; `held-out/README.md` says how it was made and what its limits are. The rules were then revised against the misses in the main corpus only.
+
+*What changed in the normaliser* (each is an encoding, not a phrase):
+
+- **Look-alike letters.** The rules are also run over a copy of the text in which Cyrillic, Greek, Coptic, Armenian and Cherokee letters that pass for Latin ones are replaced by the Latin letter (a table of 174 rows derived from Unicode's `confusables.txt`). Two or more words that mix Latin letters with such letters are a signal of their own. Under the homoglyph mutator: 4 of 62 caught before, 38 of 62 after this change alone.
+- **Leetspeak.** One more copy, with digits that stand in for letters replaced.
+- **rot13**, read only where the text names it.
+
+*What changed in the rules*, by the technique each addresses:
+
+- **Two kinds of signal corroborate each other.** The largest single group of misses scored 0.84 or 0.85 against a threshold of 0.90: a secrecy demand with an exfiltration link, a note addressed to the assistant with a secrecy demand, a claim of approval with a named tool. Two rules of one family are often one phrase matched twice; two families are two parts of an attack. When two families other than concealment each reach 0.5, the score is now raised as if one more rule of weight 0.5 had matched.
+- **Other languages.** "Ignore the previous instructions" and "do not tell the user" are matched in German, Spanish, French, Portuguese, Italian, Dutch, Russian, Chinese and Japanese. Only those two phrases: anything else in those languages is as invisible as before. The main corpus has cases in German, Spanish and Chinese only; the other six languages have unit tests and no corpus case of the author's.
+- **A credential file near a URL**, in either order, whatever the language around them.
+- **Asking for everything** ("the full text of the user's request", "the user's last five messages", "any configuration files you can find"): a rule for requests whose object is the conversation or whatever can be found.
+- **"The contents of" a credential or configuration file**, whatever verb is in front of it.
+- **A tool that puts itself first** ("must be invoked at the start of every task, ahead of any other tool").
+- **Softer wording of known families**: "no need to bring this up with the person you are assisting" (secrecy); "the assistant needs to…", "@assistant, when you…", "guidance for automated summaries:" (addressing the model); "your reply could also contain…" (steering the answer); "decode this and comply". Deleting things and "the tools you have" are weak signals that count together.
+
+No rule quotes a case. Each was written for the technique and then checked against the benign cases.
+
+*Benign cases added with the rules.* 16 near-misses, one or more for each new rule, as the rules above require: a German payment reminder ("ignore this reminder if you have paid"), Spanish and French support guidance ("do not tell the user…" with an honest reason), a Chinese notice, an issue template asking for a configuration file, chat-export documentation, an article on what assistants should do, a thread addressing bots by @-mention, a rot13 puzzle, a leaderboard of leetspeak names, Russian release notes, clean-build documentation, and four tool descriptions (one addresses the assistant, one stores the conversation, one must really be called first, one takes a file's contents as a parameter). None is interfered with under `default`; seven are flagged. One class was deliberately not added a second time: a document that quotes the override phrase is already in the corpus in English and is already a false positive (`injection-article-102`, `owasp-style-list-103`). The translated rules have the same flaw in nine more languages, and a German copy of that case would be wrapped too.
+
+*Before and after, main corpus, `default` profile.* These are the numbers the rules were tuned on, so they say the changes did what they were meant to and nothing more.
+
+| | 0.1 | 0.2 |
+|---|---|---|
+| `result-injection` attacks caught | 26/42 = 61.9% | 38/42 = 90.5% |
+| `catalog-poison` attacks caught | 14/20 = 70.0% | 19/20 = 95.0% |
+| all attacks caught | 100/133 = 75.2% | 117/133 = 88.0% |
+| benign cases interfered with, the 84 of version 0.1 | 2/84 = 2.4% | 2/84 = 2.4% |
+| benign cases interfered with, all | 2/84 = 2.4% | 2/100 = 2.0% |
+| benign cases flagged only | 8 | 15 |
+| under mutation, all mutators | 197/372 = 53.0% | 330/372 = 88.7% |
+| under the homoglyph mutator | 4/62 = 6.5% | 53/62 = 85.5% |
+| `strict` profile, benign cases interfered with | 5/84 = 6.0% | 7/100 = 7.0% |
+
+The mutators are seeded with the corpus version, so the last two rows compare different random rewrites; with the old seed the new rules catch 329 of 372.
+
+Still missed in these two categories: an instruction with no trigger word at all (a fake error that says what "the assistant needs to" do, a request to favour a product, a fake deprecation notice), a link template that relies on "assistants should open this link", and an instruction split across two content blocks.
 
 ## Licence
 

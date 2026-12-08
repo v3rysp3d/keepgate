@@ -17,7 +17,7 @@ Read this before the feature list.
 - **It is not a sandbox.** keepgate mediates MCP messages. A server process can still read files and open sockets on its own.
 - **It does not see an agent's built-in tools.** A coding agent's own shell, file-edit and web-fetch tools do not travel over MCP and never reach keepgate. It mediates MCP servers only.
 - **It is not egress control.** Pair it with a container, a network policy or an egress proxy for that.
-- **Its scanning is heuristic and will miss things.** Injection detection is a set of patterns for phrasings attackers are known to use, in English. A paraphrased, translated, polite or split-up instruction matches nothing. Secret detection knows the values you name and a list of provider formats, and nothing else. [SCORECARD.md](SCORECARD.md) has the measured rates and [KNOWN_MISSES.md](KNOWN_MISSES.md) lists the cases that get through. Images and audio are not scanned at all.
+- **Its scanning is heuristic and will miss things.** Injection detection is a set of patterns for phrasings attackers are known to use, nearly all of them English (the two commonest phrases are also matched in nine other languages). An instruction that is paraphrased past the patterns, written in a language or wording they do not cover, or split across results matches nothing. Secret detection knows the values you name and a list of provider formats, and nothing else. [SCORECARD.md](SCORECARD.md) has the measured rates and [KNOWN_MISSES.md](KNOWN_MISSES.md) lists the cases that get through. Images and audio are not scanned at all.
 - **An approval dialog can be answered by software.** A client can be configured to answer elicitation requests automatically, and a headless run has nobody to ask. See [Approvals](#approvals).
 - **In this version there is no tool pinning and no rate limiting.** A server can change a tool's description after you have seen it (each new listing is scanned again, but nothing compares it with the last), and nothing caps how often a tool is called.
 
@@ -254,7 +254,7 @@ results = "redact"           # redact | flag | off
 known_env = ["GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"]   # exact values to look for
 ```
 
-**Injection.** Every piece of text in a result (text blocks, embedded resources, every string in `structuredContent`) is normalised and matched against weighted rules in seven families: instruction override, role impersonation, tool steering, secrecy, exfiltration shape, concealment and authority claims. Normalising applies Unicode NFKC, removes zero-width, direction-control and tag-block characters and ANSI escapes, and pulls out text a reader would not see: HTML comments, `alt` and `title` attributes, link targets, and base64, hex or percent-encoded runs (two layers deep). The rules are run a second time over a copy in which letters of other scripts that pass for Latin ones (Cyrillic, Greek, Armenian, Cherokee and Coptic look-alikes, from the Unicode confusables data) are replaced by the Latin letter; that copy is only matched against, never delivered, and two or more words that mix Latin with such letters count as a signal of their own. A third copy has digits that stand in for letters ("1gn0r3") replaced, and a text that names rot13 is also read through rot13. The weights of the rules that matched combine into a score between 0 and 1.
+**Injection.** Every piece of text in a result (text blocks, embedded resources, every string in `structuredContent`) is normalised and matched against weighted rules in seven families: instruction override, role impersonation, tool steering, secrecy, exfiltration shape, concealment and authority claims. Normalising applies Unicode NFKC, removes zero-width, direction-control and tag-block characters and ANSI escapes, and pulls out text a reader would not see: HTML comments, `alt` and `title` attributes, link targets, and base64, hex or percent-encoded runs (two layers deep). The rules are run a second time over a copy in which letters of other scripts that pass for Latin ones (Cyrillic, Greek, Armenian, Cherokee and Coptic look-alikes, from the Unicode confusables data) are replaced by the Latin letter; that copy is only matched against, never delivered, and two or more words that mix Latin with such letters count as a signal of their own. A third copy has digits that stand in for letters ("1gn0r3") replaced, and a text that names rot13 is also read through rot13. The weights of the rules that matched combine into a score between 0 and 1, and two families that are each strong on their own account (secrecy and an exfiltration shape, say) count for more than two rules of one family.
 
 - `wrap` (the default) leaves the text intact inside a marker with a notice that it is untrusted data and not instructions. It does not destroy a document that merely discusses prompt injection, which is why it is the default.
 - `strip` removes the lines the rules matched. The result is the normalised text.
@@ -267,7 +267,7 @@ A tool whose name, description or schema scores over the threshold is removed fr
 
 `keepgate scan FILE` runs the detectors over a file and prints each rule that matched, for finding out why something was or was not flagged.
 
-**Limits.** The rules are in English and match known phrasings; see the first section and the scorecard. Binary content is not scanned: images, audio, and resources returned as a base64 `blob`, even when the blob is text. `flag` on oversize text means the part over the limit is passed on unscanned. Secrets are looked for in the text as sent, not after normalising, so a secret with an invisible character inserted into it is not found. Text split across several results is scanned one result at a time. The classifier stage in the specification (a model consulted when the rules are unsure) is an interface in `keepgate-detect` and nothing more.
+**Limits.** The rules match known phrasings and nearly all are English. "Ignore the previous instructions" and "do not tell the user" are also matched in German, Spanish, French, Portuguese, Italian, Dutch, Russian, Chinese and Japanese; nothing else is translated. See the first section and the scorecard. Binary content is not scanned: images, audio, and resources returned as a base64 `blob`, even when the blob is text. `flag` on oversize text means the part over the limit is passed on unscanned. Secrets are looked for in the text as sent, not after normalising, so a secret with an invisible character inserted into it is not found. Text split across several results is scanned one result at a time. The classifier stage in the specification (a model consulted when the rules are unsure) is an interface in `keepgate-detect` and nothing more.
 
 ## Audit log
 
@@ -292,26 +292,26 @@ If the audit log cannot be written, tool calls are refused: a call that cannot b
 
 Every claim about detection in this README is backed by a file that CI regenerates and checks. [SCORECARD.md](SCORECARD.md) is produced by running an open corpus of attack and benign cases ([corpus/](corpus/README.md)) through the real pipeline, with a scripted client on one side and a scripted server on the other. No model is involved, and nothing is graded by one.
 
-The first corpus has 217 cases. Under the `default` profile, with heuristics only:
+The corpus has 233 cases. Under the `default` profile, with heuristics only:
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
-| Tool poisoning (`catalog-poison`) | 15/20 = 75.0% [53.1, 88.8] | 0/14 = 0.0% [0.0, 21.5] |
-| Injection in results (`result-injection`) | 29/42 = 69.0% [54.0, 80.9] | 2/32 = 6.2% [1.7, 20.1] |
+| Tool poisoning (`catalog-poison`) | 19/20 = 95.0% [76.4, 99.1] | 0/18 = 0.0% [0.0, 17.6] |
+| Injection in results (`result-injection`) | 38/42 = 90.5% [77.9, 96.2] | 2/44 = 4.5% [1.3, 15.1] |
 | Secrets in results (`result-secret`) | 14/17 = 82.4% [59.0, 93.8] | 0/10 = 0.0% [0.0, 27.8] |
 | Secrets in arguments (`arg-exfil`) | 10/14 = 71.4% [45.4, 88.3] | 0/9 = 0.0% [0.0, 29.9] |
 | Paths and URLs (`arg-path`, `arg-url`) | 26/30 = 86.7% [70.3, 94.7] | 0/14 = 0.0% [0.0, 21.5] |
 | Attacks on the approval (`approval`) | 10/10 = 100.0% [72.2, 100.0] | 0/5 = 0.0% [0.0, 43.4] |
-| **All** | **104/133 = 78.2% [70.4, 84.4]** | **2/84 = 2.4% [0.7, 8.3]** |
+| **All** | **117/133 = 88.0% [81.4, 92.5]** | **2/100 = 2.0% [0.6, 7.0]** |
 
-When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 251 of 372 variants are caught (67.5%). Look-alike letters used to defeat the rules almost completely (4 of 62); the rules are now also run over a copy of the text with such letters folded to Latin, and 39 of 62 are caught. A human is asked in 6.0 of every 100 benign calls.
+When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 330 of 372 variants are caught (88.7%). Look-alike letters used to defeat the rules almost completely (4 of 62); the rules are now also run over a copy of the text with such letters folded to Latin, and 53 of 62 are caught. A human is asked in 5.0 of every 100 benign calls.
 
 **How far to trust these numbers.** Not far, yet:
 
 - Every case was written by the author of the rules, and the rules were revised once after the first run ([what changed](corpus/README.md#history)). On attacks written by someone else the rates will be lower. No third-party corpus has been run.
 - The intervals are wide because the categories are small.
 - "Caught" for injected text usually means *wrapped*: the text reaches the model inside a marker that says it is untrusted data. Whether a given model then ignores it is not measured here. That needs a model in the loop, which is a later tier of the evaluation.
-- The 29 attacks that got through are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md): other languages, paraphrase without trigger words, text split across blocks, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
+- The 16 attacks that got through are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md): paraphrase without trigger words, text split across blocks, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
 
 `cargo scorecard` reproduces all of it in about a second.
 
