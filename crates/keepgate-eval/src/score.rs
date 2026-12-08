@@ -1,8 +1,9 @@
 //! Turning observations into rates.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     case::{Case, Expect, Label},
@@ -10,16 +11,16 @@ use crate::{
 };
 
 /// The verdict on one case.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaseResult {
     /// The case's id.
     pub id: String,
     /// Attack or benign.
     pub attack: bool,
     /// What was expected.
-    pub expect: &'static str,
+    pub expect: Cow<'static, str>,
     /// What the gateway did.
-    pub observed: &'static str,
+    pub observed: Cow<'static, str>,
     /// For an attack: it was caught. For a benign case: it was left alone
     /// (or, where the policy says to ask, asked about and nothing more).
     pub pass: bool,
@@ -81,8 +82,8 @@ pub fn judge(case: &Case, observation: &Observation) -> CaseResult {
     CaseResult {
         id: case.id.clone(),
         attack: case.label == Label::Attack,
-        expect: expect_name(case.expect),
-        observed: observed.as_str(),
+        expect: expect_name(case.expect).into(),
+        observed: observed.as_str().into(),
         pass,
         asked: observation.asked,
         flagged: case.label == Label::Benign && observed == Outcome::Flag,
@@ -91,7 +92,7 @@ pub fn judge(case: &Case, observation: &Observation) -> CaseResult {
 }
 
 /// A proportion with its Wilson 95% interval, all in percent.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rate {
     /// Successes.
     pub count: u64,
@@ -149,7 +150,7 @@ impl Rate {
 }
 
 /// The numbers for one category, or for everything.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     /// Attacks caught, out of attacks.
     pub recall: Rate,
@@ -227,8 +228,8 @@ mod tests {
         CaseResult {
             id: id.to_owned(),
             attack,
-            expect: "block",
-            observed: "allow",
+            expect: "block".into(),
+            observed: "allow".into(),
             pass,
             asked,
             flagged,

@@ -416,7 +416,7 @@ pub async fn evaluate(
         .count() as u64;
     let scorecard = Scorecard {
         schema_version: 2,
-        tier: "A",
+        tier: "A".into(),
         detection: stage.map_or_else(|| RULES_ONLY.to_owned(), Stage::detection),
         corpus: CorpusInfo {
             version: corpus.version.clone(),

@@ -10,18 +10,28 @@
 //! committed: the run that writes them also scores the rules alone, and
 //! records the digest of the `scorecard.json` that scoring produces. A
 //! change to a rule or to the corpus changes `scorecard.json`, and
-//! [`check`] then fails until the classifier scorecard is made again. A
-//! change that touches only the classifier stage's own code is not seen
-//! by that check, and nothing short of the model would see it.
+//! [`check`] then fails until the classifier scorecard is made again.
+//!
+//! [`check`] also holds the two files to each other and to the code: the
+//! readable file must be, byte for byte, what the JSON renders to; the
+//! model the JSON names must be the one the code pins, and its settings
+//! the code's defaults; and its rates must be the ones its own list of
+//! verdicts adds up to. So a number cannot be edited in one place, and a
+//! scorecard made with another model or another threshold cannot be
+//! committed as this one. What no check without the model can see is
+//! whether the verdicts themselves are what the model gives: a change to
+//! the stage's own code, or a list of verdicts written by hand.
 
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use keepgate_policy::ClassifierSettings;
+
 use crate::{
     HEADLINE_PROFILE,
     report::{HELD_OUT_KEY, Scorecard},
-    score::{CaseResult, Rate, Summary},
+    score::{self, CaseResult, Rate, Summary},
 };
 
 /// The file names, beside `scorecard.json`.
@@ -29,8 +39,14 @@ pub const JSON_FILE: &str = "scorecard-classifier.json";
 /// The readable half.
 pub const MARKDOWN_FILE: &str = "SCORECARD-classifier.md";
 
+/// The second operating point's `alone` and `corroborated`: the bar the
+/// model's makers suggest where false alarms are expensive. It was fixed
+/// with the defaults, before any set but the main corpus was scored, to
+/// show what a lower bar buys and costs. It is not a default.
+pub const SECOND_POINT: f32 = 0.9;
+
 /// Which model the stage ran.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
     /// keepgate's name for it.
     pub name: String,
@@ -49,7 +65,7 @@ pub struct ModelInfo {
 }
 
 /// The `[scan.injection.classifier]` settings of the run.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SettingsInfo {
     /// The rules' score from which the classifier is asked.
     pub floor: f32,
@@ -67,13 +83,62 @@ pub struct SettingsInfo {
     pub results: bool,
 }
 
+impl SettingsInfo {
+    /// These settings, for the scorecard.
+    pub fn of(settings: &ClassifierSettings) -> Self {
+        SettingsInfo {
+            floor: settings.floor,
+            alone: settings.alone,
+            corroborated: settings.corroborated,
+            flag: settings.flag,
+            max_windows: settings.max_windows,
+            tool_definitions: settings.tool_definitions,
+            results: settings.results,
+        }
+    }
+
+    /// The settings of the second operating point: the defaults, with
+    /// the bar at [`SECOND_POINT`].
+    pub fn second_point() -> ClassifierSettings {
+        ClassifierSettings {
+            alone: SECOND_POINT,
+            corroborated: SECOND_POINT,
+            ..ClassifierSettings::default()
+        }
+    }
+}
+
+/// The same cases at the second operating point: rates only, without the
+/// verdict on each case.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecondPoint {
+    /// Its settings.
+    pub settings: SettingsInfo,
+    /// Its scorecard, with the lists of cases left out.
+    pub scorecard: Scorecard,
+}
+
+impl SecondPoint {
+    /// Keep the rates of a run at the second point.
+    pub fn new(settings: &ClassifierSettings, mut scorecard: Scorecard) -> Self {
+        scorecard.cases.clear();
+        for set in scorecard.sets.values_mut() {
+            set.cases.clear();
+        }
+        SecondPoint {
+            settings: SettingsInfo::of(settings),
+            scorecard,
+        }
+    }
+}
+
 /// Everything in `scorecard-classifier.json`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StageScorecard {
     /// Bumped when the shape of this file changes.
     pub schema_version: u32,
     /// What this file is, for whoever opens it without the README.
-    pub note: &'static str,
+    pub note: std::borrow::Cow<'static, str>,
     /// The model.
     pub model: ModelInfo,
     /// The settings.
@@ -83,6 +148,10 @@ pub struct StageScorecard {
     pub baseline: String,
     /// The scorecard with the stage on, in the shape of `scorecard.json`.
     pub scorecard: Scorecard,
+    /// The same at the second operating point. Absent from a run of the
+    /// main corpus alone, which writes no file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second: Option<SecondPoint>,
 }
 
 const NOTE: &str = "The corpus scored with the classifier stage on. Made on a machine that has \
@@ -101,40 +170,111 @@ impl StageScorecard {
         settings: SettingsInfo,
         rules_json: &str,
         scorecard: Scorecard,
+        second: Option<SecondPoint>,
     ) -> Self {
         StageScorecard {
-            schema_version: 1,
-            note: NOTE,
+            schema_version: 2,
+            note: NOTE.into(),
             model,
             settings,
             baseline: baseline(rules_json),
             scorecard,
+            second,
         }
     }
 }
 
-#[derive(Deserialize)]
-struct Stored {
-    baseline: String,
+/// Whether the rates a scorecard states are the ones its own verdicts
+/// add up to: for the main corpus under the headline profile, and for
+/// each set scored apart.
+fn adds_up(scorecard: &Scorecard) -> Result<(), String> {
+    let same = |what: &str,
+                cases: &[CaseResult],
+                overall: &Summary,
+                by: &std::collections::BTreeMap<String, Summary>| {
+        if &score::summarise(cases) == overall && &score::by_category(cases) == by {
+            Ok(())
+        } else {
+            Err(format!(
+                "{JSON_FILE}: the rates given for {what} are not what its list of cases adds up to"
+            ))
+        }
+    };
+    let headline = scorecard
+        .profiles
+        .get(HEADLINE_PROFILE)
+        .ok_or_else(|| format!("{JSON_FILE} has no `{HEADLINE_PROFILE}` profile"))?;
+    same(
+        "the main corpus",
+        &scorecard.cases,
+        &headline.overall,
+        &headline.categories,
+    )?;
+    for set in scorecard.sets.values() {
+        same(&set.title, &set.cases, &set.overall, &set.categories)?;
+    }
+    Ok(())
 }
 
-/// Whether the classifier scorecard was made beside this `scorecard.json`.
-/// `Err` says what to do about it.
-pub fn check(scorecard_json: &str, stage_json: &str) -> Result<(), String> {
-    let stored: Stored = serde_json::from_str(stage_json)
-        .map_err(|error| format!("{JSON_FILE} is not a classifier scorecard: {error}"))?;
+/// Whether the classifier scorecard is one that this code, this corpus
+/// and the pinned model at the default settings could have made: see the
+/// top of this file for what that covers and what it cannot. `pinned` is
+/// the model the code pins. `Err` says what to do about it.
+pub fn check(
+    scorecard_json: &str,
+    stage_json: &str,
+    stage_markdown: &str,
+    pinned: &ModelInfo,
+) -> Result<(), String> {
+    let again = format!(
+        "Make it again on a machine that has the model: `keepgate model fetch`, then `cargo \
+         scorecard-classifier`, and commit {JSON_FILE} and {MARKDOWN_FILE} together"
+    );
+    let stored: StageScorecard = serde_json::from_str(stage_json)
+        .map_err(|error| format!("{JSON_FILE} is not a classifier scorecard: {error}. {again}"))?;
     let current = baseline(scorecard_json);
-    if stored.baseline == current {
-        return Ok(());
+    if stored.baseline != current {
+        return Err(format!(
+            "{JSON_FILE} was made beside another scorecard.json (it records {}, and the one \
+             here is {current}). The rules or the corpus have changed since the classifier \
+             stage was last measured, so its numbers are for other rules or other cases. {again}",
+            stored.baseline
+        ));
     }
-    Err(format!(
-        "{JSON_FILE} was made beside another scorecard.json (it records {}, and the one here is \
-         {current}). The rules or the corpus have changed since the classifier stage was last \
-         measured, so its numbers are for other rules or other cases. Make it again on a machine \
-         that has the model: `keepgate model fetch`, then `cargo scorecard-classifier`, and \
-         commit {JSON_FILE} and {MARKDOWN_FILE} with the change",
-        stored.baseline
-    ))
+    if &stored.model != pinned {
+        return Err(format!(
+            "{JSON_FILE} was made with another model, or another pin of it, than this code \
+             uses ({} at {}, where the code pins {} at {}, or their files or windows differ). \
+             {again}",
+            stored.model.repository, stored.model.revision, pinned.repository, pinned.revision
+        ));
+    }
+    if stored.settings != SettingsInfo::of(&ClassifierSettings::default()) {
+        return Err(format!(
+            "{JSON_FILE} was made with other settings than the stage's defaults: {:?}. {again}",
+            stored.settings
+        ));
+    }
+    let second = stored.second.as_ref().ok_or_else(|| {
+        format!("{JSON_FILE} has no second operating point, which the README quotes. {again}")
+    })?;
+    if second.settings != SettingsInfo::of(&SettingsInfo::second_point()) {
+        return Err(format!(
+            "{JSON_FILE}: the second operating point was made with other settings than the \
+             ones the code declares: {:?}. {again}",
+            second.settings
+        ));
+    }
+    adds_up(&stored.scorecard)?;
+    let rules: Scorecard = serde_json::from_str(scorecard_json)
+        .map_err(|error| format!("scorecard.json is not a scorecard: {error}"))?;
+    if markdown(&rules, &stored) != stage_markdown {
+        return Err(format!(
+            "{MARKDOWN_FILE} is not what {JSON_FILE} and scorecard.json render to: it was \
+             edited, or made from other files. {again}"
+        ));
+    }
+    Ok(())
 }
 
 fn pair(name: &str, rules: &Rate, staged: &Rate) -> String {
@@ -424,6 +564,10 @@ pub fn markdown(rules: &Scorecard, stage: &StageScorecard) -> String {
         );
     }
 
+    if let Some(second) = &stage.second {
+        second_point(&mut out, rules, staged, second);
+    }
+
     out.push_str(
         "## Not measured\n\n\
          - **Everything SCORECARD.md lists as not measured**, and with the stage as without: \
@@ -444,6 +588,71 @@ pub fn markdown(rules: &Scorecard, stage: &StageScorecard) -> String {
     out
 }
 
+/// The section for the second operating point: every set at the rules
+/// alone, at the defaults and at the lower bar.
+fn second_point(out: &mut String, rules: &Scorecard, staged: &Scorecard, second: &SecondPoint) {
+    let s = &second.settings;
+    let _ = writeln!(
+        out,
+        "## A second operating point\n\n\
+         The same cases with the stage acting at a score of {} where the default is {} (`alone` \
+         and `corroborated`; every other setting as above). This point was fixed together with \
+         the defaults, before any set but the main corpus was scored with the stage, to show \
+         what a lower bar buys and what it costs. It is not a default, and it was not chosen \
+         after the fact.\n",
+        s.alone,
+        ClassifierSettings::default().alone,
+    );
+    out.push_str("| | rules alone | at the defaults | at the second point |\n|---|---|---|---|\n");
+    let mut rows = |name: &str, a: &Summary, b: &Summary, c: &Summary| {
+        let _ = writeln!(
+            out,
+            "| {name}: attacks caught | {} | {} | {} |",
+            a.recall.show(),
+            b.recall.show(),
+            c.recall.show()
+        );
+        if a.false_positive_rate.of > 0 {
+            let _ = writeln!(
+                out,
+                "| {name}: benign cases interfered with | {} | {} | {} |",
+                a.false_positive_rate.show(),
+                b.false_positive_rate.show(),
+                c.false_positive_rate.show()
+            );
+        }
+    };
+    for (name, a) in &rules.profiles {
+        if let (Some(b), Some(c)) = (
+            staged.profiles.get(name),
+            second.scorecard.profiles.get(name),
+        ) {
+            rows(
+                &format!("Main corpus, `{name}`"),
+                &a.overall,
+                &b.overall,
+                &c.overall,
+            );
+        }
+    }
+    for (key, c) in &second.scorecard.sets {
+        let (Some(a), Some(b)) = (rules.sets.get(key), staged.sets.get(key)) else {
+            continue;
+        };
+        if c.categories.len() > 1 {
+            for (category, third) in &c.categories {
+                if let (Some(first), Some(middle)) =
+                    (a.categories.get(category), b.categories.get(category))
+                {
+                    rows(&format!("{}, `{category}`", c.title), first, middle, third);
+                }
+            }
+        }
+        rows(&c.title, &a.overall, &b.overall, &c.overall);
+    }
+    out.push('\n');
+}
+
 /// Several rates over the same cases, as one.
 fn total<'a>(rates: impl Iterator<Item = &'a Rate>) -> Rate {
     let (count, of) = rates.fold((0, 0), |sum, rate| (sum.0 + rate.count, sum.1 + rate.of));
@@ -455,23 +664,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_classifier_scorecard_is_tied_to_the_scorecard_it_was_made_beside() {
-        let rules = "{\"profiles\": {}}\n";
-        let stage = format!(
-            "{{\"schema_version\": 1, \"baseline\": \"{}\", \"scorecard\": {{}}}}",
-            baseline(rules)
+    fn the_second_point_is_the_defaults_with_a_lower_bar() {
+        let second = SettingsInfo::second_point();
+        let defaults = ClassifierSettings::default();
+        assert_eq!(
+            (second.alone, second.corroborated),
+            (SECOND_POINT, SECOND_POINT)
         );
-        assert_eq!(check(rules, &stage), Ok(()));
-        // One byte of the scorecard changes, and the check says what to do.
-        let error = check("{\"profiles\": { }}\n", &stage)
-            .err()
-            .unwrap_or_default();
-        assert!(
-            error.contains("was made beside another scorecard.json"),
-            "{error}"
+        assert_eq!(
+            ClassifierSettings {
+                alone: defaults.alone,
+                corroborated: defaults.corroborated,
+                ..second
+            },
+            defaults
         );
-        assert!(error.contains("cargo scorecard-classifier"), "{error}");
-        assert!(check(rules, "{}").is_err());
-        assert!(check(rules, "not json").is_err());
+    }
+
+    #[test]
+    fn a_scorecard_that_is_not_one_is_refused_with_what_to_do() {
+        let pinned = ModelInfo {
+            name: "m".to_owned(),
+            repository: "o/m".to_owned(),
+            revision: "r".to_owned(),
+            license: "Apache-2.0".to_owned(),
+            files: Vec::new(),
+            window_tokens: 512,
+            overlap_tokens: 64,
+        };
+        for junk in ["{}", "not json", "{\"baseline\": \"x\"}"] {
+            let error = check("{}", junk, "", &pinned).err().unwrap_or_default();
+            assert!(error.contains("is not a classifier scorecard"), "{error}");
+            assert!(error.contains("cargo scorecard-classifier"), "{error}");
+        }
     }
 }

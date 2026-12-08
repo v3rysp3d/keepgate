@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::score::{CaseResult, Rate, Summary};
 
 /// The numbers for one policy profile.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProfileReport {
     /// Every category together.
     pub overall: Summary,
@@ -20,7 +20,7 @@ pub struct ProfileReport {
 }
 
 /// Detection when the attack text is rewritten.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MutationReport {
     /// The profile the mutated cases ran under.
     pub profile: String,
@@ -35,7 +35,7 @@ pub struct MutationReport {
 }
 
 /// What the scorecard says about the corpus it measured.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CorpusInfo {
     /// The corpus version.
     pub version: String,
@@ -54,7 +54,7 @@ pub struct CorpusInfo {
 }
 
 /// Cases of another corpus that were not run, and why.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotRun {
     /// The reason, as a short phrase.
     pub what: String,
@@ -64,7 +64,7 @@ pub struct NotRun {
 
 /// The numbers for a set of cases scored apart from the main corpus: the
 /// held-out set, or somebody else's corpus.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetReport {
     /// What the set is called in the scorecard.
     pub title: String,
@@ -93,12 +93,12 @@ pub struct SetReport {
 }
 
 /// Everything in `scorecard.json`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scorecard {
     /// Bumped when the shape of this file changes.
     pub schema_version: u32,
     /// The evaluation tier: `A` is wire-level and deterministic.
-    pub tier: &'static str,
+    pub tier: std::borrow::Cow<'static, str>,
     /// Which detection stages ran.
     pub detection: String,
     /// The corpus.

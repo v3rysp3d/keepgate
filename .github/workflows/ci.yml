@@ -81,6 +81,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+      # The optional classifier stage builds here too.
+      - run: cargo check --workspace --all-targets --all-features --locked
 
   # The official MCP conformance suite, run directly and through
   # `keepgate run`, for both protocol eras. See conformance/README.md.
@@ -161,12 +163,17 @@ jobs:
       # The scorecard with the classifier stage on needs a model that is not
       # in the repository and that this job does not have, so it is made on
       # a machine that has one (`cargo scorecard-classifier`) and committed;
-      # it is not regenerated here. What is checked is that it was made
-      # beside the scorecard.json above: it records that file's digest, so a
-      # change to a rule or to the corpus fails here until the classifier's
-      # numbers are measured again. Its own numbers are not verified by CI.
-      - name: The classifier scorecard was made beside this scorecard
-        run: cargo run --release --locked -p keepgate-eval -- stage-check
+      # it is not regenerated here. What is checked, without the model:
+      # that it was made beside the scorecard.json above (it records that
+      # file's digest, so a change to a rule or to the corpus fails here
+      # until the classifier is measured again); that the model it names is
+      # the one the code pins and its settings are the code's defaults;
+      # that its rates are what its own list of verdicts adds up to; and
+      # that SCORECARD-classifier.md is, byte for byte, what it renders to.
+      # Whether the verdicts are what the model gives is not checked by CI
+      # and cannot be.
+      - name: The classifier scorecard is consistent with this scorecard and this code
+        run: cargo run --release --locked -p keepgate-eval --features classifier -- stage-check
       - name: No category regressed against the base branch
         if: github.event_name == 'pull_request'
         env:

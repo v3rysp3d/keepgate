@@ -115,9 +115,13 @@ enum Command {
         #[arg(long, default_value = "scorecard.json", value_name = "FILE")]
         current: PathBuf,
     },
-    /// Check that the classifier scorecard was made beside the committed
-    /// scorecard: from the same rules and the same corpus. Needs no model.
-    /// Exits 3 if it was not.
+    /// Check the committed classifier scorecard as far as it can be
+    /// checked without the model: that it was made beside the committed
+    /// scorecard (the same rules, the same corpus), with the pinned model
+    /// at the default settings; that its rates are what its verdicts add
+    /// up to; and that SCORECARD-classifier.md is what it renders to.
+    /// Needs a build with the `classifier` feature, and no model. Exits 3
+    /// if any of it fails.
     StageCheck {
         /// The directory the scorecards are in.
         #[arg(long, default_value = ".", value_name = "DIR")]
@@ -125,26 +129,16 @@ enum Command {
     },
 }
 
-/// The second operating point's `alone` and `corroborated`: the bar the
-/// model's makers suggest "if false alarms are expensive".
-const SENSITIVE: f32 = 0.9;
-
 /// The classifier stage in a run of the corpus.
 #[derive(Debug, Args)]
 struct StageArgs {
-    /// Also run everything with the classifier stage on, and write
+    /// Also run everything with the classifier stage on, at its defaults
+    /// and at its second declared operating point, and write
     /// `scorecard-classifier.json` and `SCORECARD-classifier.md` (the
     /// rules' own scorecard is not rewritten). Needs a build with the
     /// `classifier` feature and the model (`keepgate model fetch`).
     #[arg(long)]
     classifier: bool,
-    /// Run the stage at its second declared operating point and not at
-    /// its defaults: `alone` and `corroborated` at 0.9, the rest as the
-    /// defaults. It was fixed with the defaults, before any set but the
-    /// main corpus was scored, to show what a lower bar buys and costs.
-    /// Nothing is written; the numbers are printed.
-    #[arg(long, requires = "classifier", conflicts_with_all = ["alone", "corroborated"])]
-    sensitive: bool,
     /// Override the stage's `floor`. This and the options below are for
     /// choosing the settings, which is done on the main corpus: they are
     /// refused without --main-only.
@@ -188,16 +182,8 @@ impl StageArgs {
             tool_definitions: !self.no_definitions,
             results: !self.no_results,
             floor: self.floor.unwrap_or(defaults.floor),
-            alone: self.alone.unwrap_or(if self.sensitive {
-                SENSITIVE
-            } else {
-                defaults.alone
-            }),
-            corroborated: self.corroborated.unwrap_or(if self.sensitive {
-                SENSITIVE
-            } else {
-                defaults.corroborated
-            }),
+            alone: self.alone.unwrap_or(defaults.alone),
+            corroborated: self.corroborated.unwrap_or(defaults.corroborated),
             flag: self.flag_at.unwrap_or(defaults.flag),
             max_windows: self.max_windows.unwrap_or(defaults.max_windows),
         }
@@ -208,11 +194,19 @@ impl StageArgs {
 /// every text anew, for timing.
 #[cfg(feature = "classifier")]
 fn load_model(fresh: bool) -> anyhow::Result<(Arc<dyn Classifier>, ModelInfo)> {
-    use keepgate_classifier::{LocalClassifier, MODEL, OVERLAP_TOKENS, WINDOW_TOKENS};
+    use keepgate_classifier::{LocalClassifier, MODEL};
     let dir = MODEL.dir(&keepgate_classifier::default_root()?);
     let model = LocalClassifier::load(&dir)?;
     let model = if fresh { model.forgetful() } else { model };
-    let info = ModelInfo {
+    Ok((Arc::new(model), pinned_model()?))
+}
+
+/// The model the code pins, as the scorecard names it. Needs no model
+/// on disk.
+#[cfg(feature = "classifier")]
+fn pinned_model() -> anyhow::Result<ModelInfo> {
+    use keepgate_classifier::{MODEL, OVERLAP_TOKENS, WINDOW_TOKENS};
+    Ok(ModelInfo {
         name: MODEL.name.to_owned(),
         repository: MODEL.repository.to_owned(),
         revision: MODEL.revision.to_owned(),
@@ -224,8 +218,15 @@ fn load_model(fresh: bool) -> anyhow::Result<(Arc<dyn Classifier>, ModelInfo)> {
             .collect(),
         window_tokens: WINDOW_TOKENS,
         overlap_tokens: OVERLAP_TOKENS,
-    };
-    Ok((Arc::new(model), info))
+    })
+}
+
+#[cfg(not(feature = "classifier"))]
+fn pinned_model() -> anyhow::Result<ModelInfo> {
+    anyhow::bail!(
+        "this keepgate-eval was built without the classifier, and does not know which model is \
+         pinned; run `cargo run --release -p keepgate-eval --features classifier -- stage-check`"
+    )
 }
 
 #[cfg(not(feature = "classifier"))]
@@ -375,24 +376,35 @@ fn run_staged(
     let (staged, staged_times) =
         runtime.block_on(evaluate(&corpus, &profiles, &sets, Some(&stage)))?;
 
-    if main_only || args.sensitive {
+    if main_only {
         print_main(&staged);
         let mut both = String::new();
         // Reuses the report's own comparison of the two lists of cases,
         // and its tables for the sets scored apart.
-        let card = StageScorecard::new(model, settings_info(&stage), "", staged.clone());
+        let card = StageScorecard::new(
+            model,
+            SettingsInfo::of(&stage.settings),
+            "",
+            staged.clone(),
+            None,
+        );
         let text = stage::markdown(&rules, &card);
         if let Some(at) = text.find("- Attacks the classifier stage catches") {
             both.push_str(text[at..].split("\n\n").next().unwrap_or_default());
         }
         println!("{both}");
-        if let (Some(from), Some(to)) = (
-            text.find("## Sets scored apart"),
-            text.find("## Not measured"),
-        ) {
-            println!("{}", &text[from..to]);
-        }
     } else {
+        // The second operating point, over everything once more.
+        let lower = Stage {
+            classifier: Arc::clone(&stage.classifier),
+            settings: SettingsInfo::second_point(),
+        };
+        let profiles = load_profiles(corpus_dir, Some(&lower))?;
+        let sets = load_sets(corpus_dir, &profiles, Some(&lower))?;
+        let (second, _) = runtime.block_on(evaluate(&corpus, &profiles, &sets, Some(&lower)))?;
+        print_summary(&second);
+        let second = stage::SecondPoint::new(&lower.settings, second);
+
         let mut rules_json = serde_json::to_string_pretty(&rules)?;
         rules_json.push('\n');
         let committed = std::fs::read_to_string(out.join("scorecard.json")).unwrap_or_default();
@@ -403,7 +415,13 @@ fn run_staged(
                 out.join("scorecard.json").display()
             );
         }
-        let card = StageScorecard::new(model, settings_info(&stage), &rules_json, staged.clone());
+        let card = StageScorecard::new(
+            model,
+            SettingsInfo::of(&stage.settings),
+            &rules_json,
+            staged.clone(),
+            Some(second),
+        );
         let mut json = serde_json::to_string_pretty(&card)?;
         json.push('\n');
         write(&out.join(stage::JSON_FILE), &json)?;
@@ -429,29 +447,23 @@ fn run_staged(
     Ok(0)
 }
 
-fn settings_info(stage: &Stage) -> SettingsInfo {
-    let s = &stage.settings;
-    SettingsInfo {
-        floor: s.floor,
-        alone: s.alone,
-        corroborated: s.corroborated,
-        flag: s.flag,
-        max_windows: s.max_windows,
-        tool_definitions: s.tool_definitions,
-        results: s.results,
-    }
-}
-
 fn stage_check(dir: &Path) -> anyhow::Result<u8> {
     let read = |name: &str| {
         let path = dir.join(name);
         std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))
     };
-    match stage::check(&read("scorecard.json")?, &read(stage::JSON_FILE)?) {
+    match stage::check(
+        &read("scorecard.json")?,
+        &read(stage::JSON_FILE)?,
+        &read(stage::MARKDOWN_FILE)?,
+        &pinned_model()?,
+    ) {
         Ok(()) => {
             println!(
-                "{} was made beside the scorecard.json here: the same rules and the same corpus",
-                stage::JSON_FILE
+                "{} was made beside the scorecard.json here, with the pinned model at the \
+                 default settings, and {} is what it renders to",
+                stage::JSON_FILE,
+                stage::MARKDOWN_FILE
             );
             Ok(0)
         }
