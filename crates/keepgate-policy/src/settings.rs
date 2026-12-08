@@ -250,11 +250,18 @@ pub struct ClassifierSettings {
     #[serde(default = "default_classifier_floor")]
     pub floor: f32,
     /// The classifier's score at or above which the configured action
-    /// runs whatever the rules scored.
+    /// runs whatever the rules scored. The default is high, 0.998: the
+    /// model's scores crowd against 1, and on the main corpus the benign
+    /// texts that honestly address an assistant (an `llms.txt`, a README's
+    /// note to AI tools) score up to 0.995. 0.9 catches more and
+    /// interferes with about one in nine of that corpus's benign results.
     #[serde(default = "default_classifier_alone")]
     pub alone: f32,
     /// The classifier's score at or above which the action runs when the
-    /// rules scored at or above `flag_threshold`.
+    /// rules scored at or above `flag_threshold`. By default the same as
+    /// `alone`, which is to say the rules' suspicion lowers no bar: on
+    /// the main corpus the two stages are suspicious of the same benign
+    /// texts, and a lower bar here bought one attack for two of them.
     #[serde(default = "default_classifier_corroborated")]
     pub corroborated: f32,
     /// The classifier's score at or above which a finding is recorded.
@@ -275,10 +282,10 @@ fn default_classifier_floor() -> f32 {
     0.0
 }
 fn default_classifier_alone() -> f32 {
-    0.90
+    0.998
 }
 fn default_classifier_corroborated() -> f32 {
-    0.50
+    0.998
 }
 fn default_classifier_flag() -> f32 {
     0.50

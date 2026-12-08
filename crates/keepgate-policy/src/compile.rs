@@ -412,6 +412,71 @@ mod tests {
     }
 
     #[test]
+    fn the_classifier_section_switches_the_stage_on_and_its_absence_changes_nothing() {
+        const BASE: &str =
+            "version = 1\n[scan.injection]\nresults = \"strip\"\nblock_threshold = 0.8\n";
+        // The digest keepgate gave this policy before the section existed
+        // (commit f215048). A policy that does not use the section is the
+        // policy it was: approvals sealed to it and audit records naming
+        // it are not orphaned by an upgrade.
+        let plain = policy(BASE);
+        assert_eq!(
+            plain.hash(),
+            "sha256:b6129cce2e9a6ec379f6209a5d2f05e2028046ed6e9fe3780bcfa79dd9685d53"
+        );
+        assert_eq!(plain.scan().injection.classifier, None);
+
+        // There and switched off: no stage. (The digest differs, as it
+        // does for any change to the text of a policy's meaning.)
+        let off = policy(&format!(
+            "{BASE}[scan.injection.classifier]\nenabled = false\nalone = 0.5\n"
+        ));
+        assert_eq!(off.scan().injection.classifier, None);
+        let empty = policy(&format!("{BASE}[scan.injection.classifier]\n"));
+        assert_eq!(empty.scan().injection.classifier, None);
+
+        // Switched on, with the defaults the stage was measured at.
+        let on = policy(&format!(
+            "{BASE}[scan.injection.classifier]\nenabled = true\n"
+        ));
+        let stage = on.scan().injection.classifier.unwrap();
+        assert_eq!(stage, crate::ClassifierSettings::default());
+        assert!(stage.enabled && stage.tool_definitions && stage.results);
+        assert_eq!(
+            (
+                stage.floor,
+                stage.alone,
+                stage.corroborated,
+                stage.flag,
+                stage.max_windows
+            ),
+            (0.0, 0.998, 0.998, 0.5, 8)
+        );
+        assert_ne!(on.hash(), plain.hash());
+        // The rest of the scan settings are what they were without it.
+        assert_eq!(on.scan().injection.block_threshold, 0.8);
+        assert_eq!(on.scan().injection.results, plain.scan().injection.results);
+
+        // Every key can be set.
+        let set = policy(&format!(
+            "{BASE}[scan.injection.classifier]\nenabled = true\nfloor = 0.5\nalone = 0.9\n\
+             corroborated = 0.6\nflag = 0.4\nmax_windows = 2\ntool_definitions = false\n"
+        ));
+        let stage = set.scan().injection.classifier.unwrap();
+        assert_eq!(
+            (
+                stage.floor,
+                stage.alone,
+                stage.corroborated,
+                stage.flag,
+                stage.max_windows
+            ),
+            (0.5, 0.9, 0.6, 0.4, 2)
+        );
+        assert!(!stage.tool_definitions && stage.results);
+    }
+
+    #[test]
     fn spec_policy_decisions() {
         let policy = policy(SPEC_POLICY);
         // (server, tool, arguments, decision, deciding rules)
@@ -737,7 +802,7 @@ mod tests {
                 "unknown field `kind`",
             ),
             (
-                "version = 1\n[scan.injection.classifier]\nenabled = true\ncorroborated = 0.95",
+                "version = 1\n[scan.injection.classifier]\nenabled = true\nalone = 0.9\ncorroborated = 0.95",
                 "`classifier.corroborated` must not be above `classifier.alone`",
             ),
             (
