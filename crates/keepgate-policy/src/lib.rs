@@ -45,8 +45,9 @@ pub use limits::{
     FirstSeen, Limit, LimitScope, OversizeResult, PinChange, PinMode, PinSettings, Rate,
 };
 pub use settings::{
-    ApprovalChannel, ApprovalSettings, ArgumentSecretAction, DefinitionAction, InjectionSettings,
-    OversizeAction, ResultAction, ResultSecretAction, ScanSettings, SecretSettings, StateSettings,
+    ApprovalChannel, ApprovalSettings, ArgumentSecretAction, ClassifierSettings, DefinitionAction,
+    InjectionSettings, OversizeAction, ResultAction, ResultSecretAction, ScanSettings,
+    SecretSettings, StateSettings,
 };
 pub use testfile::{CaseResult, TestFile};
 

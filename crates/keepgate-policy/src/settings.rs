@@ -3,7 +3,6 @@
 use std::{path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
 
 /// Parse a duration written as `90s`, `15m`, `2h` or `1d`.
 pub(crate) fn parse_duration(text: &str) -> Result<Duration, String> {
@@ -221,10 +220,117 @@ pub struct InjectionSettings {
     pub max_scan_bytes: u64,
     /// What to do with text over that size.
     pub oversize: OversizeAction,
+    /// The second stage, when the policy switches it on.
+    pub classifier: Option<ClassifierSettings>,
 }
 
-/// `[scan.injection]` as written. The classifier block is parsed so the
-/// error can say it is not implemented.
+/// The `[scan.injection.classifier]` section: a local model that reads
+/// what the rules read and gives a second score. It only adds to what the
+/// rules do; see `keepgate_detect::classifier`.
+///
+/// The defaults are the values the stage was measured with
+/// (`corpus/README.md`, "Classifier stage"). They were chosen on the main
+/// corpus and frozen before any other set was scored.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassifierSettings {
+    /// Whether the stage runs. A section without `enabled = true` changes
+    /// nothing.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whether tool definitions are put to the classifier.
+    #[serde(default = "default_true")]
+    pub tool_definitions: bool,
+    /// Whether what a server sends that is read (results, resources,
+    /// prompts, errors, notifications, its requests) is put to it.
+    #[serde(default = "default_true")]
+    pub results: bool,
+    /// The rules' score at or above which the classifier is asked. 0 asks
+    /// it about every text.
+    #[serde(default = "default_classifier_floor")]
+    pub floor: f32,
+    /// The classifier's score at or above which the configured action
+    /// runs whatever the rules scored.
+    #[serde(default = "default_classifier_alone")]
+    pub alone: f32,
+    /// The classifier's score at or above which the action runs when the
+    /// rules scored at or above `flag_threshold`.
+    #[serde(default = "default_classifier_corroborated")]
+    pub corroborated: f32,
+    /// The classifier's score at or above which a finding is recorded.
+    #[serde(default = "default_classifier_flag")]
+    pub flag: f32,
+    /// The most windows of one message the classifier reads. Each costs
+    /// the time of one run of the model, and the relay waits for it; a
+    /// longer message has its start and its end read and the finding
+    /// `classifier-budget` recorded.
+    #[serde(default = "default_classifier_windows")]
+    pub max_windows: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_classifier_floor() -> f32 {
+    0.0
+}
+fn default_classifier_alone() -> f32 {
+    0.90
+}
+fn default_classifier_corroborated() -> f32 {
+    0.50
+}
+fn default_classifier_flag() -> f32 {
+    0.50
+}
+fn default_classifier_windows() -> u32 {
+    8
+}
+
+impl Default for ClassifierSettings {
+    /// The stage switched on, with the defaults.
+    fn default() -> Self {
+        ClassifierSettings {
+            enabled: true,
+            tool_definitions: true,
+            results: true,
+            floor: default_classifier_floor(),
+            alone: default_classifier_alone(),
+            corroborated: default_classifier_corroborated(),
+            flag: default_classifier_flag(),
+            max_windows: default_classifier_windows(),
+        }
+    }
+}
+
+impl ClassifierSettings {
+    fn validate(&self) -> Result<(), String> {
+        let in_range = |x: f32| x > 0.0 && x <= 1.0;
+        if !(0.0..=1.0).contains(&self.floor) {
+            return Err("`classifier.floor` must be between 0 and 1".to_owned());
+        }
+        if !in_range(self.alone) || !in_range(self.corroborated) || !in_range(self.flag) {
+            return Err(
+                "`classifier`: `alone`, `corroborated` and `flag` must be above 0 and at most 1"
+                    .to_owned(),
+            );
+        }
+        if self.corroborated > self.alone {
+            return Err(
+                "`classifier.corroborated` must not be above `classifier.alone`".to_owned(),
+            );
+        }
+        if self.flag > self.alone {
+            return Err("`classifier.flag` must not be above `classifier.alone`".to_owned());
+        }
+        if !(1..=64).contains(&self.max_windows) {
+            return Err("`classifier.max_windows` must be between 1 and 64".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// `[scan.injection]` as written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawInjection {
@@ -240,8 +346,10 @@ pub(crate) struct RawInjection {
     max_scan_bytes: u64,
     #[serde(default = "default_oversize")]
     oversize: OversizeAction,
-    #[serde(default, skip_serializing)]
-    pub(crate) classifier: Option<Value>,
+    // Left out when absent, so that the digest of a policy written before
+    // the section existed is what it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    classifier: Option<ClassifierSettings>,
 }
 
 impl Default for RawInjection {
@@ -259,7 +367,7 @@ impl From<InjectionSettings> for RawInjection {
             flag_threshold: s.flag_threshold,
             max_scan_bytes: s.max_scan_bytes,
             oversize: s.oversize,
-            classifier: None,
+            classifier: s.classifier,
         }
     }
 }
@@ -273,6 +381,8 @@ impl From<&RawInjection> for InjectionSettings {
             flag_threshold: raw.flag_threshold,
             max_scan_bytes: raw.max_scan_bytes,
             oversize: raw.oversize,
+            // A section that is there and switched off is no section.
+            classifier: raw.classifier.filter(|classifier| classifier.enabled),
         }
     }
 }
@@ -305,6 +415,7 @@ impl Default for InjectionSettings {
             flag_threshold: default_flag_threshold(),
             max_scan_bytes: default_max_scan(),
             oversize: default_oversize(),
+            classifier: None,
         }
     }
 }
@@ -407,6 +518,9 @@ impl ScanSettings {
         }
         if injection.max_scan_bytes < 1024 {
             return Err("`max_scan_bytes` must be at least 1KiB".to_owned());
+        }
+        if let Some(classifier) = &injection.classifier {
+            classifier.validate()?;
         }
         for name in &self.secrets.known_env {
             if name.is_empty() || name.contains(['=', '\0']) {

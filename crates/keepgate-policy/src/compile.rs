@@ -158,13 +158,6 @@ impl Policy {
                  version of keepgate; use `url_scheme_in` and `url_host_in` in a rule's `args`",
             ));
         }
-        if raw.scan.injection.classifier.is_some() {
-            return Err(PolicyError::rule(
-                "<scan.injection>",
-                "`[scan.injection.classifier]` is part of the policy format but is not \
-                 implemented in this version of keepgate; scanning uses the built-in rules only",
-            ));
-        }
         let scan = ScanSettings::from(&raw.scan);
         scan.validate()
             .map_err(|message| PolicyError::rule("<scan>", message))?;
@@ -741,7 +734,15 @@ mod tests {
             ("version = 1\n[[flow]]\nid = \"x\"", "unknown field `flow`"),
             (
                 "version = 1\n[scan.injection.classifier]\nkind = \"http\"",
-                "`[scan.injection.classifier]` is part of the policy format but is not",
+                "unknown field `kind`",
+            ),
+            (
+                "version = 1\n[scan.injection.classifier]\nenabled = true\ncorroborated = 0.95",
+                "`classifier.corroborated` must not be above `classifier.alone`",
+            ),
+            (
+                "version = 1\n[scan.injection.classifier]\nenabled = true\nmax_windows = 0",
+                "`classifier.max_windows` must be between 1 and 64",
             ),
             (
                 "version = 1\n[scan.injection]\nresults = \"shred\"",
