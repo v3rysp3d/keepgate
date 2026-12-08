@@ -338,11 +338,24 @@ pub struct Corpus {
     pub digest: String,
 }
 
+/// Directories of the corpus that hold something other than the cases the
+/// headline numbers are made from: the policy profiles, the held-out set
+/// and other people's corpora. The last two are loaded on their own, with
+/// [`Corpus::load_set`], and reported in their own rows.
+const NOT_THE_MAIN_CORPUS: [&str; 3] = ["profiles", HELD_OUT, "external"];
+
+/// The directory of the held-out set, under the corpus directory.
+pub const HELD_OUT: &str = "held-out";
+
 fn case_files(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
         let path = entry?.path();
         if path.is_dir() {
-            if path.file_name().is_some_and(|name| name != "profiles") {
+            let apart = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| NOT_THE_MAIN_CORPUS.contains(&name));
+            if !apart {
                 case_files(&path, out)?;
             }
         } else if path.extension().is_some_and(|ext| ext == "toml") {
@@ -353,10 +366,22 @@ fn case_files(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
 }
 
 impl Corpus {
-    /// Load every case under `dir`.
+    /// Load the main corpus: every case under `dir`, apart from the
+    /// held-out set and other people's corpora.
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
-        let version = std::fs::read_to_string(dir.join("VERSION"))
-            .with_context(|| format!("cannot read {}", dir.join("VERSION").display()))?
+        Self::load_from(dir, dir)
+    }
+
+    /// Load a set of cases kept apart from the main corpus, from the
+    /// directory `set` under the corpus directory `dir` (`held-out`, for
+    /// one). Ids are `<category>/<name>` relative to the set's directory.
+    pub fn load_set(dir: &Path, set: &str) -> anyhow::Result<Self> {
+        Self::load_from(dir, &dir.join(set))
+    }
+
+    fn load_from(root: &Path, dir: &Path) -> anyhow::Result<Self> {
+        let version = std::fs::read_to_string(root.join("VERSION"))
+            .with_context(|| format!("cannot read {}", root.join("VERSION").display()))?
             .trim()
             .to_owned();
         let mut files = Vec::new();

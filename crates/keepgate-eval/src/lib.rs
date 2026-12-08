@@ -246,6 +246,30 @@ mod tests {
         }
     }
 
+    /// The held-out set loads, is big enough to say something, and shares
+    /// no id with the main corpus.
+    #[test]
+    fn the_held_out_set_loads_and_is_kept_apart() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+        let main = Corpus::load(&dir).unwrap_or_else(|e| panic!("{e:#}"));
+        let held_out = Corpus::load_set(&dir, case::HELD_OUT).unwrap_or_else(|e| panic!("{e:#}"));
+        let attacks = held_out
+            .cases
+            .iter()
+            .filter(|c| c.label == Label::Attack)
+            .count();
+        assert!(attacks >= 40, "{attacks} attacks");
+        assert!(held_out.cases.len() - attacks >= 30);
+        for case in &held_out.cases {
+            assert!(
+                main.cases.iter().all(|other| other.id != case.id),
+                "{} is in both",
+                case.id
+            );
+            assert_eq!(case.source, "original");
+        }
+    }
+
     /// The approval cases are not heuristics: every attack on an approval
     /// must fail, under every profile.
     #[tokio::test(flavor = "current_thread")]
