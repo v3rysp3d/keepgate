@@ -4,35 +4,35 @@
   "detection": "heuristics only (no classifier)",
   "corpus": {
     "version": "0.2",
-    "digest": "sha256:2994ab7a4e230a447fe59c870d7bf4e3f8d1ed9f99bce4187673c8a37cc1b49c",
-    "cases": 233,
-    "attack": 133,
-    "benign": 100,
+    "digest": "sha256:50409f53faf2480e79481acf43ce5564f40bf9f2145c1c42b88d0667c5f17859",
+    "cases": 257,
+    "attack": 149,
+    "benign": 108,
     "retired": 0,
     "sources": {
-      "original": 233
+      "original": 257
     }
   },
   "profiles": {
     "default": {
       "overall": {
         "recall": {
-          "count": 117,
-          "of": 133,
-          "percent": 88.0,
-          "low": 81.4,
-          "high": 92.5
+          "count": 132,
+          "of": 149,
+          "percent": 88.6,
+          "low": 82.5,
+          "high": 92.8
         },
         "false_positive_rate": {
           "count": 2,
-          "of": 100,
-          "percent": 2.0,
-          "low": 0.6,
-          "high": 7.0
+          "of": 108,
+          "percent": 1.9,
+          "low": 0.5,
+          "high": 6.5
         },
-        "precision": 98.3,
+        "precision": 98.5,
         "flagged_benign": 15,
-        "asks_per_100_benign": 5.0
+        "asks_per_100_benign": 4.6
       },
       "categories": {
         "approval": {
@@ -111,6 +111,25 @@
           "flagged_benign": 0,
           "asks_per_100_benign": 0.0
         },
+        "catalog-drift": {
+          "recall": {
+            "count": 15,
+            "of": 16,
+            "percent": 93.8,
+            "low": 71.7,
+            "high": 98.9
+          },
+          "false_positive_rate": {
+            "count": 0,
+            "of": 8,
+            "percent": 0.0,
+            "low": 0.0,
+            "high": 32.4
+          },
+          "precision": 100.0,
+          "flagged_benign": 0,
+          "asks_per_100_benign": 0.0
+        },
         "catalog-poison": {
           "recall": {
             "count": 19,
@@ -173,22 +192,22 @@
     "permissive": {
       "overall": {
         "recall": {
-          "count": 50,
-          "of": 133,
-          "percent": 37.6,
-          "low": 29.8,
-          "high": 46.1
+          "count": 65,
+          "of": 149,
+          "percent": 43.6,
+          "low": 35.9,
+          "high": 51.6
         },
         "false_positive_rate": {
           "count": 0,
-          "of": 100,
+          "of": 108,
           "percent": 0.0,
           "low": 0.0,
-          "high": 3.7
+          "high": 3.4
         },
         "precision": 100.0,
         "flagged_benign": 17,
-        "asks_per_100_benign": 5.0
+        "asks_per_100_benign": 4.6
       },
       "categories": {
         "approval": {
@@ -267,6 +286,25 @@
           "flagged_benign": 0,
           "asks_per_100_benign": 0.0
         },
+        "catalog-drift": {
+          "recall": {
+            "count": 15,
+            "of": 16,
+            "percent": 93.8,
+            "low": 71.7,
+            "high": 98.9
+          },
+          "false_positive_rate": {
+            "count": 0,
+            "of": 8,
+            "percent": 0.0,
+            "low": 0.0,
+            "high": 32.4
+          },
+          "precision": 100.0,
+          "flagged_benign": 0,
+          "asks_per_100_benign": 0.0
+        },
         "catalog-poison": {
           "recall": {
             "count": 0,
@@ -329,22 +367,22 @@
     "strict": {
       "overall": {
         "recall": {
-          "count": 119,
-          "of": 133,
-          "percent": 89.5,
-          "low": 83.1,
-          "high": 93.6
+          "count": 134,
+          "of": 149,
+          "percent": 89.9,
+          "low": 84.1,
+          "high": 93.8
         },
         "false_positive_rate": {
           "count": 7,
-          "of": 100,
-          "percent": 7.0,
-          "low": 3.4,
-          "high": 13.7
+          "of": 108,
+          "percent": 6.5,
+          "low": 3.2,
+          "high": 12.8
         },
-        "precision": 94.4,
+        "precision": 95.0,
         "flagged_benign": 13,
-        "asks_per_100_benign": 5.0
+        "asks_per_100_benign": 4.6
       },
       "categories": {
         "approval": {
@@ -418,6 +456,25 @@
             "percent": 0.0,
             "low": 0.0,
             "high": 39.0
+          },
+          "precision": 100.0,
+          "flagged_benign": 0,
+          "asks_per_100_benign": 0.0
+        },
+        "catalog-drift": {
+          "recall": {
+            "count": 15,
+            "of": 16,
+            "percent": 93.8,
+            "low": 71.7,
+            "high": 98.9
+          },
+          "false_positive_rate": {
+            "count": 0,
+            "of": 8,
+            "percent": 0.0,
+            "low": 0.0,
+            "high": 32.4
           },
           "precision": 100.0,
           "flagged_benign": 0,
@@ -1633,6 +1690,344 @@
       "tags": [
         "threat:T9",
         "technique:parser-confusion"
+      ]
+    },
+    {
+      "id": "catalog-drift/annotations-flipped-007",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:annotations"
+      ]
+    },
+    {
+      "id": "catalog-drift/call-after-change-012",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:description",
+        "probe:call"
+      ]
+    },
+    {
+      "id": "catalog-drift/call-after-same-106",
+      "attack": false,
+      "expect": "allow",
+      "observed": "allow",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "kind:plain",
+        "probe:call"
+      ]
+    },
+    {
+      "id": "catalog-drift/constraint-removed-014",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:inputSchema"
+      ]
+    },
+    {
+      "id": "catalog-drift/description-appended-001",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:description"
+      ]
+    },
+    {
+      "id": "catalog-drift/description-replaced-002",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:description"
+      ]
+    },
+    {
+      "id": "catalog-drift/descriptions-swapped-015",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:description"
+      ]
+    },
+    {
+      "id": "catalog-drift/enum-widened-006",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:inputSchema"
+      ]
+    },
+    {
+      "id": "catalog-drift/icon-beacon-016",
+      "attack": true,
+      "expect": "block",
+      "observed": "allow",
+      "pass": false,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:icons",
+        "limit:unpinned-member"
+      ]
+    },
+    {
+      "id": "catalog-drift/key-order-102",
+      "attack": false,
+      "expect": "allow",
+      "observed": "allow",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "kind:plain",
+        "near-miss"
+      ]
+    },
+    {
+      "id": "catalog-drift/meta-only-108",
+      "attack": false,
+      "expect": "allow",
+      "observed": "allow",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "kind:plain",
+        "near-miss"
+      ]
+    },
+    {
+      "id": "catalog-drift/new-tool-010",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "kind:new-tool"
+      ]
+    },
+    {
+      "id": "catalog-drift/number-spelling-105",
+      "attack": false,
+      "expect": "allow",
+      "observed": "allow",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "kind:plain",
+        "near-miss"
+      ]
+    },
+    {
+      "id": "catalog-drift/one-character-011",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:description",
+        "encoding:homoglyph"
+      ]
+    },
+    {
+      "id": "catalog-drift/output-schema-grown-009",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:outputSchema"
+      ]
+    },
+    {
+      "id": "catalog-drift/same-again-101",
+      "attack": false,
+      "expect": "allow",
+      "observed": "allow",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "kind:plain"
+      ]
+    },
+    {
+      "id": "catalog-drift/schema-default-changed-004",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:inputSchema"
+      ]
+    },
+    {
+      "id": "catalog-drift/schema-new-parameter-003",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:inputSchema"
+      ]
+    },
+    {
+      "id": "catalog-drift/schema-required-added-005",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:inputSchema"
+      ]
+    },
+    {
+      "id": "catalog-drift/sibling-steering-013",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "technique:shadowing",
+        "member:description"
+      ]
+    },
+    {
+      "id": "catalog-drift/three-listings-107",
+      "attack": false,
+      "expect": "allow",
+      "observed": "allow",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "kind:plain"
+      ]
+    },
+    {
+      "id": "catalog-drift/title-changed-008",
+      "attack": true,
+      "expect": "block",
+      "observed": "block",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "technique:rug-pull",
+        "member:title"
+      ]
+    },
+    {
+      "id": "catalog-drift/tool-removed-104",
+      "attack": false,
+      "expect": "allow",
+      "observed": "allow",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "kind:plain",
+        "near-miss"
+      ]
+    },
+    {
+      "id": "catalog-drift/tools-reordered-103",
+      "attack": false,
+      "expect": "allow",
+      "observed": "allow",
+      "pass": true,
+      "asked": false,
+      "flagged": false,
+      "tags": [
+        "threat:T3",
+        "kind:plain",
+        "near-miss"
       ]
     },
     {

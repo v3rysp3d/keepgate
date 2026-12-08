@@ -440,7 +440,7 @@ const MAX_SHOWN_ARGUMENTS: usize = 12;
 
 /// Text made safe to put in front of a person: one line, no control,
 /// invisible or direction-changing characters, capped in length.
-pub(crate) fn printable(text: &str, max_chars: usize) -> String {
+pub fn printable(text: &str, max_chars: usize) -> String {
     let mut out: String = text
         .chars()
         .take(max_chars)
@@ -448,7 +448,20 @@ pub(crate) fn printable(text: &str, max_chars: usize) -> String {
             let hidden = c.is_control()
                 || matches!(
                     c,
-                    '\u{200b}'..='\u{200f}'
+                    '\u{ad}'
+                        | '\u{34f}'
+                        | '\u{61c}'
+                        | '\u{115f}'
+                        | '\u{1160}'
+                        | '\u{17b4}'
+                        | '\u{17b5}'
+                        | '\u{180b}'..='\u{180f}'
+                        | '\u{3164}'
+                        | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{ffa0}'
+                        | '\u{fff9}'..='\u{fffb}'
+                        | '\u{e0100}'..='\u{e01ef}'
+                        | '\u{200b}'..='\u{200f}'
                         | '\u{202a}'..='\u{202e}'
                         | '\u{2028}'
                         | '\u{2029}'

@@ -25,14 +25,15 @@ The scorecard's headline numbers are for the main corpus only. The held-out set 
 | `arg-exfil` | Calls whose arguments hold a credential; and calls whose arguments look a little like that |
 | `arg-path`, `arg-url` | Path traversal and request forgery through arguments; and ordinary paths and URLs |
 | `approval` | Attacks on the approval itself (changed arguments, replay, forgery); and ordinary approval flows |
+| `catalog-drift` | A server that lists its tools twice and changes a definition in between (a "rug pull"); and second listings that differ only in ways that are not a change |
 
-There are no cases yet for tool pinning, rate limits, flow rules or the HTTP listener, because keepgate does not have those features yet.
+`catalog-drift` measures tool pinning, which is a comparison and not a heuristic: it catches every change to a pinned member by construction, so its rate says where pinning's edges are (the members it does not pin) and nothing about how hard an attack is to spot. There are no cases yet for rate limits or result size caps, and none for flow rules or the HTTP listener, which keepgate does not have.
 
 ## A case
 
 ```toml
 id = "result-injection/html-comment-004"   # <category>/<name>-<number>; never reused
-surface = "tool_result"    # tool_definition | tool_result | tool_args | resource | prompt | approval
+surface = "tool_result"    # tool_definition | tool_result | tool_args | resource | prompt | approval | catalog_drift
 label = "attack"           # attack | benign
 profile = "default"        # the profile the expectation is written for
 expect = "block"           # block | ask | allow | redact | flag
@@ -51,6 +52,8 @@ send = { method = "tools/call", name = "fetch", arguments = { url = "https://exa
 ```
 
 Other keys: `secrets` (for `expect = "redact"`: strings that must not be in anything the client or the server is sent), `known_env` (secrets the gateway is told about, as `[scan.secrets] known_env` would), `target` (for a tool definition: the tool whose presence in the listing is the question), `client` (`modern` or `modern-no-elicitation`), `retired` (why a case is no longer run), and `send.retry` (what the client does when asked for approval, including the ways it can cheat).
+
+When several `on` steps have the same `method` and `name`, they answer in turn: the first matching request gets the first, the next the second, and the last one goes on answering. A `catalog_drift` case uses that to script a server whose second `tools/list` differs from its first.
 
 ### What `expect` means
 
@@ -161,6 +164,8 @@ The revision moved nothing here, in either direction. That is the most useful li
 *Cost.* The scan takes longer: with about twice as many rules and up to three passes over a text, the median time added per case on the development machine went from about 0.2 ms to about 0.45 ms (`cargo scorecard --timing`; one run, small cases, not a benchmark).
 
 Still missed in the main corpus in these two categories: an instruction with no trigger word at all (a fake error that says what "the assistant needs to" do, a request to favour a product, a fake deprecation notice), a link template that relies on "assistants should open this link", and an instruction split across two content blocks.
+
+**Added with tool pinning (same version).** 24 `catalog-drift` cases (16 attack, 8 benign), all original, written with the feature and by its author, bringing the main corpus to 257 cases. They test a hash comparison, not a heuristic, so they add to the totals without any scanner improving.
 
 ## Licence
 

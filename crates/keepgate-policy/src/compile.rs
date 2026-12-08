@@ -7,6 +7,7 @@ use keepgate_core::{Decision, ToolCall, digest_json};
 use crate::{
     PolicyError,
     config::{Defaults, RawConfig, RawRule, SUPPORTED_VERSION, SchemaMode},
+    limits::{Limit, PinSettings},
     matcher::{ArgMatcher, NameSet},
     settings::{ApprovalSettings, ScanSettings},
 };
@@ -19,6 +20,8 @@ pub struct Policy {
     rules: Vec<Rule>,
     approvals: ApprovalSettings,
     scan: ScanSettings,
+    limits: Vec<Limit>,
+    pins: PinSettings,
     hash: String,
 }
 
@@ -100,6 +103,9 @@ pub struct MatchedRule {
     pub decision: Decision,
     /// The rule's `reason`, if it has one.
     pub reason: Option<String>,
+    /// For each `args` matcher of the rule whose pointer has a `*`: the
+    /// pointer, and the places in this call's arguments it matched at.
+    pub matched_at: Vec<(String, Vec<String>)>,
 }
 
 /// The outcome of evaluating one call.
@@ -187,6 +193,18 @@ impl Policy {
                 return Err(PolicyError::DuplicateUpstream(upstream.name.clone()));
             }
         }
+        let mut limits = Vec::with_capacity(raw.limits.len());
+        let mut limit_ids = HashSet::new();
+        for (position, raw_limit) in raw.limits.iter().enumerate() {
+            let limit = Limit::compile(position, raw_limit)?;
+            if !limit_ids.insert(limit.id.clone()) {
+                return Err(PolicyError::rule(
+                    "<limit>",
+                    format!("duplicate limit id `{}`", limit.id),
+                ));
+            }
+            limits.push(limit);
+        }
         // Matchers have been validated, so the raw form holds only finite
         // numbers and serialises cleanly.
         let hash = digest_json(&raw)
@@ -197,6 +215,8 @@ impl Policy {
             rules,
             approvals: raw.approvals,
             scan,
+            limits,
+            pins: raw.pins,
             hash,
         })
     }
@@ -217,6 +237,8 @@ impl Policy {
             approvals: Default::default(),
             scan: (&ScanSettings::off()).into(),
             state: Default::default(),
+            limits: Vec::new(),
+            pins: PinSettings::off(),
         };
         // An empty rule list cannot fail to compile.
         Self::compile(raw).unwrap_or_else(|e| unreachable!("allow-all policy is valid: {e}"))
@@ -242,6 +264,38 @@ impl Policy {
         &self.scan
     }
 
+    /// The `[pins]` section.
+    pub fn pins(&self) -> &PinSettings {
+        &self.pins
+    }
+
+    /// Every `[[limit]]` block, in the order the file lists them.
+    pub fn limits(&self) -> &[Limit] {
+        &self.limits
+    }
+
+    /// The `[[limit]]` blocks addressed to this server and tool. All of
+    /// them apply: a call must fit every one.
+    pub fn limits_for<'a>(
+        &'a self,
+        server: &'a str,
+        tool: &'a str,
+    ) -> impl Iterator<Item = &'a Limit> {
+        self.limits
+            .iter()
+            .filter(move |limit| limit.applies(server, tool))
+    }
+
+    /// How many rules are addressed to this server name, whatever tool
+    /// they name. Zero for a policy with rules usually means the name
+    /// given to `keepgate run --server` is not the one the rules use.
+    pub fn rules_naming(&self, server: &str) -> usize {
+        self.rules
+            .iter()
+            .filter(|rule| rule.servers.matches(server))
+            .count()
+    }
+
     /// Number of rules.
     pub fn rule_count(&self) -> usize {
         self.rules.len()
@@ -265,6 +319,17 @@ impl Policy {
                 id: rule.id.clone(),
                 decision: rule.decision,
                 reason: rule.reason.clone(),
+                matched_at: rule
+                    .args
+                    .iter()
+                    .filter(|matcher| matcher.is_wildcard())
+                    .map(|matcher| {
+                        (
+                            matcher.pointer().to_owned(),
+                            matcher.satisfied_at(call.arguments),
+                        )
+                    })
+                    .collect(),
             })
             .collect();
         let decision = matched
@@ -673,14 +738,7 @@ mod tests {
                 "unknown field `frobnicate`",
             ),
             // Sections the format defines but this version does not enforce.
-            (
-                "version = 1\n[[limit]]\nrate = \"60/min\"",
-                "unknown field `limit`",
-            ),
-            (
-                "version = 1\n[pins]\nmode = \"enforce\"",
-                "unknown field `pins`",
-            ),
+            ("version = 1\n[[flow]]\nid = \"x\"", "unknown field `flow`"),
             (
                 "version = 1\n[scan.injection.classifier]\nkind = \"http\"",
                 "`[scan.injection.classifier]` is part of the policy format but is not",

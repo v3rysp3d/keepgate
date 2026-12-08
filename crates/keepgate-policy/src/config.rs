@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::{
     EnvAllowlist, Policy, PolicyError,
+    limits::{PinSettings, RawLimit},
     settings::{ApprovalSettings, RawScan, StateSettings, duration_text},
 };
 
@@ -238,6 +239,12 @@ pub(crate) struct RawConfig {
     pub(crate) scan: RawScan,
     #[serde(default, skip_serializing)]
     pub(crate) state: StateSettings,
+    #[serde(default, rename = "limit", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) limits: Vec<RawLimit>,
+    // Written out only when it differs from the default, so that a policy
+    // has the same digest whether or not it spells the defaults out.
+    #[serde(default, skip_serializing_if = "PinSettings::is_default")]
+    pub(crate) pins: PinSettings,
 }
 
 /// An `[[upstream]]` block as written.
@@ -335,6 +342,16 @@ pub(crate) enum OneOrMany {
     Many(Vec<String>),
 }
 
+impl RawTarget {
+    /// Every server and every tool: what a block without `match` names.
+    pub(crate) fn any() -> Self {
+        RawTarget {
+            server: OneOrMany::any(),
+            tool: OneOrMany::any(),
+        }
+    }
+}
+
 impl OneOrMany {
     fn any() -> Self {
         OneOrMany::One("*".to_owned())
@@ -373,6 +390,8 @@ pub(crate) struct RawArgMatcher {
     pub(crate) url_host_in: Option<OneOrMany>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) url_scheme_in: Option<OneOrMany>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exists: Option<bool>,
 
     // Operators the policy format defines but this version cannot evaluate.
     // They are parsed so the error can say so, instead of "unknown field".

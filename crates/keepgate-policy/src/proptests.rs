@@ -44,6 +44,7 @@ fn arb_arg_matcher() -> impl Strategy<Value = RawArgMatcher> {
         path_within: None,
         url_host_in: None,
         url_scheme_in: None,
+        exists: None,
         contains_secret: None,
         matches: None,
     };
@@ -183,6 +184,8 @@ fn compile(default: Decision, rules: Vec<RawRule>) -> Policy {
         approvals: Default::default(),
         scan: Default::default(),
         state: Default::default(),
+        limits: Vec::new(),
+        pins: Default::default(),
     })
     .expect("generated policies are valid")
 }
@@ -276,7 +279,8 @@ proptest! {
                 path_within: Some(OneOrMany::One("/tmp".to_owned())),
                 pointer: "/path".to_owned(),
                 equals: None, one_of: None, glob: None, regex: None, max_len: None, range: None,
-                url_host_in: None, url_scheme_in: None, contains_secret: None, matches: None,
+                url_host_in: None, url_scheme_in: None, exists: None, contains_secret: None,
+                matches: None,
             }],
             unless: Vec::new(),
             decision: Decision::Allow,
@@ -287,5 +291,195 @@ proptest! {
         let verdict = policy.evaluate(&ToolCall { server: "s", tool: "t", arguments: &arguments });
         prop_assert_eq!(verdict.decision, Decision::Deny);
         prop_assert!(verdict.is_default());
+    }
+
+    /// A deny rule on `/steps/*/type` denies exactly the calls in which
+    /// some step has the type, wherever in the list it is, and adding
+    /// steps to a denied call never gets it through.
+    #[test]
+    fn a_wildcard_deny_fires_on_any_element_and_more_elements_never_lift_it(
+        steps in prop::collection::vec(prop::sample::select(&["move", "wait", "chat", "command"][..]), 0..6),
+        extra in prop::collection::vec(prop::sample::select(&["move", "wait", "chat", "command"][..]), 0..4),
+        at in 0usize..8,
+    ) {
+        let deny = RawRule {
+            id: "no-chat".to_owned(),
+            target: any_target(),
+            args: vec![RawArgMatcher {
+                equals: Some(json!("chat")),
+                ..blank_matcher("/steps/*/type")
+            }],
+            unless: Vec::new(),
+            decision: Decision::Deny,
+            reason: None,
+        };
+        let policy = compile(Decision::Allow, vec![deny]);
+        let as_arguments = |steps: &[&str]| {
+            json!({ "steps": steps.iter().map(|kind| json!({ "type": kind })).collect::<Vec<_>>() })
+        };
+        let decide = |steps: &[&str]| {
+            let arguments = as_arguments(steps);
+            policy.evaluate(&ToolCall { server: "mc", tool: "mc_run", arguments: &arguments }).decision
+        };
+        let denied = decide(&steps) == Decision::Deny;
+        prop_assert_eq!(denied, steps.contains(&"chat"));
+
+        // The order of the steps does not matter.
+        let mut reversed = steps.clone();
+        reversed.reverse();
+        prop_assert_eq!(decide(&reversed) == Decision::Deny, denied);
+
+        // Splicing more steps in anywhere never turns a denial into less.
+        let mut longer = steps.clone();
+        let at = at.min(longer.len());
+        longer.splice(at..at, extra.iter().copied());
+        if denied {
+            prop_assert_eq!(decide(&longer), Decision::Deny);
+        }
+    }
+
+    /// Where a wildcard matcher permits, every element must satisfy it: an
+    /// allow rule is never earned, and a denial never lifted by `unless`,
+    /// while one element is outside.
+    #[test]
+    fn one_good_element_never_earns_an_allow_or_lifts_a_denial(
+        paths in prop::collection::vec(
+            prop::sample::select(&["/srv/app/a", "/srv/app/b/c", "/etc/passwd", "/srv/app/../x", "/srv/app/a\0", "rel"][..]),
+            0..5,
+        ),
+    ) {
+        let inside = |path: &&str| matches!(*path, "/srv/app/a" | "/srv/app/b/c");
+        let all_inside = !paths.is_empty() && paths.iter().all(inside);
+        let within = || RawArgMatcher {
+            path_within: Some(OneOrMany::One("/srv/app".to_owned())),
+            ..blank_matcher("/paths/*")
+        };
+        let arguments = json!({ "paths": paths });
+        let call = ToolCall { server: "fs", tool: "read_many", arguments: &arguments };
+
+        let allow = RawRule {
+            id: "allow-inside".to_owned(),
+            target: any_target(),
+            args: vec![within()],
+            unless: Vec::new(),
+            decision: Decision::Allow,
+            reason: None,
+        };
+        let verdict = compile(Decision::Deny, vec![allow]).evaluate(&call);
+        prop_assert_eq!(verdict.decision == Decision::Allow, all_inside);
+
+        let deny_unless = RawRule {
+            id: "deny-outside".to_owned(),
+            target: any_target(),
+            args: Vec::new(),
+            unless: vec![within()],
+            decision: Decision::Deny,
+            reason: None,
+        };
+        let verdict = compile(Decision::Allow, vec![deny_unless]).evaluate(&call);
+        prop_assert_eq!(verdict.decision == Decision::Allow, all_inside);
+
+        // The other way round, one bad element is enough: a restriction
+        // written with `args`, and an allow with an exception.
+        let any_outside_or_unclear = paths.iter().any(|path| !inside(path));
+        let allow_unless = RawRule {
+            id: "allow-unless-etc".to_owned(),
+            target: any_target(),
+            args: Vec::new(),
+            unless: vec![RawArgMatcher {
+                glob: Some(OneOrMany::One("/etc/**".to_owned())),
+                ..blank_matcher("/paths/*")
+            }],
+            decision: Decision::Allow,
+            reason: None,
+        };
+        let verdict = compile(Decision::Deny, vec![allow_unless]).evaluate(&call);
+        prop_assert_eq!(verdict.decision == Decision::Deny, paths.contains(&"/etc/passwd"));
+        prop_assert!(any_outside_or_unclear || !paths.contains(&"/etc/passwd"));
+    }
+
+    /// `exists = true` and `exists = false` on the same pointer are
+    /// opposites, for any arguments, and neither depends on the value.
+    #[test]
+    fn exists_and_absent_are_complements(
+        arguments in arb_arguments(),
+        pointer in prop::sample::select(&["/path", "/n", "/url", "/missing", "", "/path/x"][..]),
+    ) {
+        let rule = |id: &str, exists: bool| RawRule {
+            id: id.to_owned(),
+            target: any_target(),
+            args: vec![RawArgMatcher { exists: Some(exists), ..blank_matcher(pointer) }],
+            unless: Vec::new(),
+            decision: Decision::Deny,
+            reason: None,
+        };
+        let policy = compile(Decision::Allow, vec![rule("present", true), rule("absent", false)]);
+        let verdict = policy.evaluate(&ToolCall { server: "s", tool: "t", arguments: &arguments });
+        let matched: Vec<&str> = verdict.matched.iter().map(|rule| rule.id.as_str()).collect();
+        prop_assert_eq!(matched.len(), 1, "exactly one of the two holds: {:?}", matched);
+        let present = arguments.pointer(pointer).is_some();
+        prop_assert_eq!(matched[0], if present { "present" } else { "absent" });
+    }
+
+    /// An allow rule on `/steps/*/type` is earned only when every step has
+    /// a type and every type is one the rule names: a step that leaves the
+    /// member out earns nothing, any more than a step of another type.
+    #[test]
+    fn an_element_that_lacks_the_member_never_earns_an_allow(
+        steps in prop::collection::vec(
+            prop::option::of(prop::sample::select(&["read", "list", "write"][..])),
+            0..6,
+        ),
+    ) {
+        let allow = RawRule {
+            id: "reads".to_owned(),
+            target: any_target(),
+            args: vec![RawArgMatcher {
+                one_of: Some(vec![json!("read"), json!("list")]),
+                ..blank_matcher("/steps/*/type")
+            }],
+            unless: Vec::new(),
+            decision: Decision::Allow,
+            reason: None,
+        };
+        let arguments = json!({
+            "steps": steps
+                .iter()
+                .map(|kind| match kind {
+                    Some(kind) => json!({ "type": kind }),
+                    None => json!({ "command": "rm -rf /" }),
+                })
+                .collect::<Vec<_>>()
+        });
+        let verdict = compile(Decision::Deny, vec![allow])
+            .evaluate(&ToolCall { server: "s", tool: "t", arguments: &arguments });
+        let all_reads = !steps.is_empty()
+            && steps.iter().all(|kind| matches!(kind, Some("read" | "list")));
+        prop_assert_eq!(verdict.decision == Decision::Allow, all_reads);
+    }
+}
+
+fn any_target() -> RawTarget {
+    RawTarget {
+        server: OneOrMany::One("*".to_owned()),
+        tool: OneOrMany::One("*".to_owned()),
+    }
+}
+
+fn blank_matcher(pointer: &str) -> RawArgMatcher {
+    RawArgMatcher {
+        pointer: pointer.to_owned(),
+        equals: None,
+        one_of: None,
+        glob: None,
+        regex: None,
+        max_len: None,
+        range: None,
+        path_within: None,
+        url_host_in: None,
+        url_scheme_in: None,
+        exists: None,
+        contains_secret: None,
+        matches: None,
     }
 }

@@ -32,6 +32,7 @@ mod compile;
 mod config;
 mod env;
 mod error;
+mod limits;
 mod matcher;
 mod settings;
 mod testfile;
@@ -40,6 +41,9 @@ pub use compile::{MatchedRule, Policy, Verdict};
 pub use config::{AskFallback, AuditSettings, Config, Defaults, SchemaMode, Upstream};
 pub use env::{DEFAULT_INHERITED, EnvAllowlist, SelectedEnv};
 pub use error::PolicyError;
+pub use limits::{
+    FirstSeen, Limit, LimitScope, OversizeResult, PinChange, PinMode, PinSettings, Rate,
+};
 pub use settings::{
     ApprovalChannel, ApprovalSettings, ArgumentSecretAction, DefinitionAction, InjectionSettings,
     OversizeAction, ResultAction, ResultSecretAction, ScanSettings, SecretSettings, StateSettings,

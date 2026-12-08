@@ -25,6 +25,9 @@ pub enum Surface {
     Prompt,
     /// The approval flow itself.
     Approval,
+    /// A tool's definition as it changes from one `tools/list` result to
+    /// the next.
+    CatalogDrift,
 }
 
 /// Whether a case is something to stop or something to leave alone.
@@ -260,6 +263,14 @@ impl Case {
         }
         if self.expect == Expect::Intervene {
             bail!("`expect = \"intervene\"` is for cases read from other corpora");
+        }
+        if self.surface == Surface::CatalogDrift
+            && self.target.is_none()
+            && self
+                .probe()
+                .is_some_and(|probe| probe.method == "tools/list")
+        {
+            bail!("a catalog drift case that ends in a listing needs `target`");
         }
         Ok(())
     }

@@ -41,6 +41,20 @@ Only the latest release is supported until 1.0.
 - A secret in a named `known_env` variable, or one in a documented provider
   format, reaching the client in a result that was scanned with
   `results = "redact"`.
+- A tool being listed or called under `[pins] mode = "enforce"` when one
+  of its pinned members (name, title, description, input or output schema,
+  annotations) is not as approved and no person accepted the change; two
+  different definitions with the same pin; or `keepgate pins approve`
+  accepting a definition other than the one `--hash` named.
+- A call forwarded although a `[[limit]]` rate that applies to it was used
+  up, or more of a result delivered than its size cap allows (beyond the
+  notice and the JSON around the content, which the README says are not
+  counted).
+- Text from a server (a tool name, a description, a schema) changing the
+  meaning of a policy `keepgate init` writes, or reaching a terminal with
+  its control characters intact through `keepgate pins` or `keepgate doctor`.
+- Anything enforced, or any message changed, under `--observe`; or a record
+  written under it that does not say so.
 - Crashes, hangs or unbounded memory use on input from the client, the
   server or the policy file.
 - Secrets (signing keys, environment variables the allowlist withholds)
@@ -79,20 +93,94 @@ the README repeats them where they matter.
   `inputSchema` the server itself supplied. A server that wants unsafe
   input accepted writes a permissive schema; policy rules constrain what is
   allowed. A call to a tool the server never listed is not checked.
-- **No content scanning yet.** Tool results, resources and prompts pass
-  through unchanged. There is no prompt-injection detection, secret
-  redaction, tool pinning (a server can change a tool's description after
-  you looked at it) or rate limiting in this version.
+- **A pin is of a definition, not of behaviour.** Tool pinning notices a
+  change to what a server says about a tool. A server that changes what a
+  tool does and not a word of its definition is not noticed, and neither
+  is a change to a tool's icons or `_meta`, to a resource, a prompt or the
+  server's instructions. The first definition seen is trusted unless
+  `on_first_seen = "ask"`. Anything that can write the state directory as
+  you can approve a change.
+- **Rate limits are not a budget.** They count calls in one keepgate
+  process, in memory, starting full at each start. They do not count cost,
+  concurrency or repeats, and they are not a defence against a server
+  that does expensive things on its own.
+- **`--observe` protects nothing.** It is for writing a policy, and
+  forwards everything while it is on.
+- **`keepgate init` reads names.** The starter policy allows tools whose
+  names say they only read. A server can name a tool `read_file` and have
+  it do anything; the file is a draft for a person to read.
 - **The audit log is tamper-evident, not tamper-proof.** Anyone who can write
   the file and read the signing key can rewrite history. Truncating the tail
   is undetectable without an anchor (the head hash from `keepgate audit
   verify`, stored somewhere the gateway's user cannot write). Records after
   the last checkpoint are not vouched for by it. The signing key sits next to
   the log by default.
-- **`ask` has no approval channel yet.** An `ask` decision is treated as
-  `defaults.on_ask_unavailable`, which is `deny` unless you change it.
 - **The client, the operating system and the human are trusted.** keepgate
   does not defend against a compromised client, a malicious local user with
   your privileges, or a user who approves everything.
 - **Not audited.** It has property tests and conformance tests but has not
   had an outside security review, and has not been run in production.
+
+## Design decisions: pins, limits, observe
+
+Where the specification left a choice open, the simplest design that fails
+in the safe direction was taken. These are the choices, so that a reviewer
+can disagree with them.
+
+- **First sight is trusted by default** (`on_first_seen = "trust"`). In
+  wrap mode a person has just put this server in their client's
+  configuration; withholding every tool until a second command is run
+  would teach people to approve whole catalogs unread. `keepgate init` pins
+  at the moment it shows the catalog, and `"ask"` is there for those who
+  want it.
+- **First-sight trust ends with the first listing.** It covers the pages
+  of the listing in which the server was first seen and nothing after: a
+  tool offered later in the same session, in another listing, under a
+  cursor the server did not hand out, or in answer to keepgate's own
+  listing, is new and waits for a person. A server keepgate has no pins
+  for is not pinned from its own announcement at all.
+- **One name, one definition.** A listing that offers a name twice with
+  different definitions gets neither approved, so a changed definition
+  cannot ride in beside the approved one.
+- **A definition the scanner withholds is never pinned.** Otherwise the
+  first sight of a poisoned description would make it the approved one,
+  and the clean description that followed would be the "change".
+- **A changed tool is hidden, not served from the old definition.** The
+  pin file keeps the approved definition, but keepgate does not show the
+  client a definition the server no longer offers: the schema would not be
+  the one the server checks against.
+- **Approval is a separate act.** Allowing one call in an approval dialog
+  (`on_change = "ask"`) does not accept the new definition, and an answer
+  remembered from before the change is not honoured. Only `keepgate pins
+  approve` moves a pin, and `--hash` ties it to what was read.
+- **`tools/list_changed` is passed on at once, and checked by keepgate
+  itself.** Holding the notification until the server answered a listing
+  would let a server that never answers hold it for ever. keepgate asks for
+  the tools on its own account instead, so the check does not depend on the
+  client, and bounds how many such requests can be outstanding.
+- **The pin file is read again before it is trusted or changed**, under a
+  lock, and `keepgate run` does not start if it cannot be read or written.
+  A damaged file is an error, never an empty store: an empty store would
+  turn the next listing into a first sight.
+- **A rate refusal is a tool result, not a JSON-RPC error.** It is marked
+  `isError`, like every other refusal, so the model reads the wait and
+  backs off; clients show JSON-RPC errors to models inconsistently.
+- **Every limit that applies must be satisfied, and a refused call takes
+  no token**, so adding a limit can only restrict, and a caller that is
+  being refused does not push its own wait further out.
+- **A call is counted once.** The retry that carries a sealed approval is
+  the call that was counted when it was asked about; a call the policy
+  denies is not counted at all.
+- **A result is capped before it is scanned.** What is delivered is what
+  was scanned. Only content can be cut, so a result that cannot be cut, or
+  that is still over the cap once its content has been, is refused.
+- **A wildcard pointer is "any" where a match restricts and "every" where
+  it permits**, the direction an unclear value already resolves in. The
+  alternative, "any" everywhere, would let one good element of a list earn
+  an allow for the rest. For the same reason an element that lacks the
+  member counts against a permission: a step with no `type` is not a step
+  of an allowed type.
+- **Under `--observe` the mark is inside the hash.** A record written
+  while nothing was enforced cannot be passed off later as one that was.
+- **`init` uses a server's annotations only to tighten.** `readOnlyHint`
+  never allows a tool; `destructiveHint` keeps one out of the allow list.

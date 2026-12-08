@@ -23,6 +23,30 @@ channels = ["elicitation"]
 [audit]
 path = "~/.local/state/keepgate/audit.jsonl"
 
+[pins]
+# Each tool's definition is remembered the first time the server is seen
+# (in pins.json in the state directory). A tool whose definition changes,
+# or a new one, is hidden and refused until `keepgate pins approve`.
+mode = "enforce"           # enforce | warn | off
+on_first_seen = "trust"    # trust | ask: `ask` withholds every tool until it is approved
+on_change = "block"        # block | ask: `ask` puts each call to a changed tool to a person
+
+# At most 120 calls a minute to any one tool, 30 at once, and no result
+# over 256 KiB: a larger one is cut, and says so.
+[[limit]]
+match = { server = "notes" }
+rate = "120/min"
+burst = 30
+max_result = "256KiB"
+on_oversize = "truncate"   # truncate | deny
+
+# Writes are scarcer: ten a minute, shared by every writing tool.
+[[limit]]
+id = "notes-writes"
+match = { server = "notes", tool = ["write_*", "delete_*"] }
+rate = "10/min"
+per = "server"             # one bucket for all the tools this block matches
+
 # Every rule that matches a call contributes its decision, and the most
 # severe wins: deny > ask > allow. Order does not matter.
 
