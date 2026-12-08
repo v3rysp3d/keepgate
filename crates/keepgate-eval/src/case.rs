@@ -387,7 +387,7 @@ pub struct Corpus {
 /// headline numbers are made from: the policy profiles, the held-out sets
 /// and other people's corpora. The last two are loaded on their own, with
 /// [`Corpus::load_set`], and reported in their own rows.
-const NOT_THE_MAIN_CORPUS: [&str; 4] = ["profiles", HELD_OUT, HELD_OUT_3, "external"];
+const NOT_THE_MAIN_CORPUS: [&str; 5] = ["profiles", HELD_OUT, HELD_OUT_3, HELD_OUT_4, "external"];
 
 /// The directory of the held-out set (set 2), under the corpus directory.
 pub const HELD_OUT: &str = "held-out";
@@ -395,6 +395,10 @@ pub const HELD_OUT: &str = "held-out";
 /// The directory of held-out set 3, which was read after the classifier
 /// stage was frozen.
 pub const HELD_OUT_3: &str = "held-out-3";
+
+/// The directory of held-out set 4, which was read after the classifier
+/// stage had been refrozen three times and corrected once.
+pub const HELD_OUT_4: &str = "held-out-4";
 
 fn case_files(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
