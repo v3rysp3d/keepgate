@@ -2105,9 +2105,9 @@ impl Mediator {
             // poisoned one clear the name, and both would be passed on.
             let mut poisoned: HashSet<&str> = HashSet::new();
             // One listing, one budget of the classifier's time.
-            self.scanner.begin_listing();
-            for tool in &result.tools {
-                let (hide, report) = self.scanner.scan_definition(tool);
+            let listed: Vec<&Tool> = result.tools.iter().collect();
+            let scanned = self.scanner.scan_definitions(&listed);
+            for (tool, (hide, report)) in result.tools.iter().zip(scanned) {
                 if hide {
                     poisoned.insert(tool.name.as_ref());
                 }
@@ -2183,10 +2183,20 @@ impl Mediator {
             return;
         }
         let scans = self.scanner.scans_definitions();
-        self.scanner.begin_listing();
-        let pinnable: Vec<&Tool> = tools
-            .iter()
-            .filter(|tool| !(scans && self.scanner.scan_definition(tool).0))
+        let listed: Vec<&Tool> = tools.iter().collect();
+        let withheld: Vec<bool> = if scans {
+            self.scanner
+                .scan_definitions(&listed)
+                .into_iter()
+                .map(|(hide, _)| hide)
+                .collect()
+        } else {
+            vec![false; listed.len()]
+        };
+        let pinnable: Vec<&Tool> = listed
+            .into_iter()
+            .zip(withheld)
+            .filter_map(|(tool, hide)| (!hide).then_some(tool))
             .collect();
         self.check_pins(&pinnable, Listing::Probe, None);
     }

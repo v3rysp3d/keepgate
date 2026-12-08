@@ -13,6 +13,7 @@
 use std::{
     path::Path,
     process::{Command, Stdio},
+    time::Duration,
 };
 
 use crate::pin::{FileState, ModelError, ModelPin, PinnedFile, digest};
@@ -83,19 +84,42 @@ fn allowed(base: &str) -> bool {
 /// Temporary files left by a fetch that was killed before it could clear
 /// up after itself: this crate's own names for them and nothing else,
 /// and the name itself, never what a link of that name points at.
+///
+/// Another fetch may be running into the same directory, and its
+/// temporary file is not stale. So a file is cleared only if the process
+/// its name carries is gone (where that can be told: a `/proc` with no
+/// such process in it), or if it is over an hour old, which no download
+/// of these files is.
 fn clear_stale(dir: &Path, pin: &ModelPin) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let processes = Path::new("/proc");
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = pin.files.iter().any(|file| {
-            name.strip_prefix('.')
-                .and_then(|rest| rest.strip_prefix(file.name))
-                .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".part"))
+        // `.<file>.<pid>-<time>.part`
+        let Some(process) = pin.files.iter().find_map(|file| {
+            name.strip_prefix('.')?
+                .strip_prefix(file.name)?
+                .strip_prefix('.')?
+                .strip_suffix(".part")?
+                .split_once('-')
+                .map(|(process, _)| process)
+        }) else {
+            continue;
+        };
+        let gone = process.parse::<u32>().is_ok_and(|process| {
+            process != std::process::id()
+                && processes.join("self").exists()
+                && !processes.join(process.to_string()).exists()
         });
-        if ours {
+        let old = std::fs::symlink_metadata(entry.path())
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(3600));
+        if gone || old {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -534,14 +558,20 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         // A half-written file of this version's naming, a link of such a
         // name to somewhere else, and a file that only looks similar.
-        std::fs::write(target.join(".weights.bin.4242-1f.part"), "half").unwrap();
-        symlink(&elsewhere, target.join(".config.json.4242-20.part")).unwrap();
+        // (No process has a number this high.)
+        std::fs::write(target.join(".weights.bin.4999999-1f.part"), "half").unwrap();
+        symlink(&elsewhere, target.join(".config.json.4999999-20.part")).unwrap();
         std::fs::write(target.join(".weights.bin.notes"), "mine").unwrap();
+        // And the file of a fetch that is still running: this process's.
+        let live = format!(".weights.bin.{}-77.part", std::process::id());
+        std::fs::write(target.join(&live), "still arriving").unwrap();
         quiet(&base, &target).unwrap();
-        assert_eq!(
-            names(&target),
-            [".weights.bin.notes", "config.json", "weights.bin"]
-        );
+        let left = names(&target);
+        assert!(left.contains(&live), "{left:?}");
+        if Path::new("/proc/self").exists() {
+            assert_eq!(left.len(), 4, "{left:?}");
+            assert!(left.contains(&".weights.bin.notes".to_owned()));
+        }
         // The link went, and what it pointed at did not.
         assert_eq!(std::fs::read(&elsewhere).unwrap(), b"untouched");
     }

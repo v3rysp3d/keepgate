@@ -47,7 +47,7 @@ pub use limits::{
 pub use settings::{
     ApprovalChannel, ApprovalSettings, ArgumentSecretAction, ClassifierSettings, DefinitionAction,
     InjectionSettings, OversizeAction, ResultAction, ResultSecretAction, ScanSettings,
-    SecretSettings, StateSettings,
+    SecretSettings, StateSettings, UnreadDefinitions,
 };
 pub use testfile::{CaseResult, TestFile};
 

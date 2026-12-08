@@ -474,6 +474,19 @@ mod tests {
             (0.5, 0.9, 0.6, 0.4, 2)
         );
         assert!(!stage.tool_definitions && stage.results);
+        // An unread definition is listed and recorded unless the policy
+        // says to withhold it.
+        assert_eq!(stage.unread_definitions, crate::UnreadDefinitions::Flag);
+        let hide = policy(&format!(
+            "{BASE}[scan.injection.classifier]\nenabled = true\nunread_definitions = \"hide\"\n"
+        ));
+        assert_eq!(
+            hide.scan()
+                .injection
+                .classifier
+                .map(|c| c.unread_definitions),
+            Some(crate::UnreadDefinitions::Hide)
+        );
     }
 
     #[test]

@@ -186,6 +186,7 @@ impl StageArgs {
             corroborated: self.corroborated.unwrap_or(defaults.corroborated),
             flag: self.flag_at.unwrap_or(defaults.flag),
             max_windows: self.max_windows.unwrap_or(defaults.max_windows),
+            unread_definitions: defaults.unread_definitions,
         }
     }
 }

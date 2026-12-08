@@ -273,6 +273,25 @@ pub struct ClassifierSettings {
     /// `classifier-budget` recorded.
     #[serde(default = "default_classifier_windows")]
     pub max_windows: u32,
+    /// What becomes of a tool whose definition the classifier did not
+    /// read because the listing's budget was spent before its turn.
+    #[serde(default)]
+    pub unread_definitions: UnreadDefinitions,
+}
+
+/// What to do with a tool definition the classifier did not read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnreadDefinitions {
+    /// List the tool, on the rules' word alone, and record that the
+    /// classifier did not read it. The default.
+    #[default]
+    Flag,
+    /// Withhold the tool, as a poisoned one is withheld, until a later
+    /// listing has read it. A reading is remembered, so each listing of
+    /// a long catalogue gets further into it. Only where
+    /// `tool_definitions = "block"`.
+    Hide,
 }
 
 fn default_true() -> bool {
@@ -306,6 +325,7 @@ impl Default for ClassifierSettings {
             corroborated: default_classifier_corroborated(),
             flag: default_classifier_flag(),
             max_windows: default_classifier_windows(),
+            unread_definitions: UnreadDefinitions::Flag,
         }
     }
 }

@@ -191,27 +191,12 @@ impl LocalClassifier {
         self
     }
 
-    /// Cut a folded run into tokens, for [`mask`]. A tokenizer that fails
-    /// gives no tokens, and then nothing is taken out.
-    fn pieces(&self, folded: &str) -> Vec<Range<usize>> {
-        self.tokenizer.encode(folded, false).map_or_else(
-            |_| Vec::new(),
-            |encoding| {
-                encoding
-                    .get_offsets()
-                    .iter()
-                    .map(|(start, end)| *start..*end)
-                    .collect()
-            },
-        )
-    }
-
-    /// `text` as the model is given it: with each stretch of unreadable
+    /// `text` as the model is given it: with each span of recognised
     /// data replaced by a mark, and nothing else changed. For seeing
-    /// what the model saw, and for the tests that hold the replacement
-    /// to never taking out what can be read.
-    pub fn prepared(&self, text: &str) -> String {
-        mask::prepare(text, &|folded| self.pieces(folded)).text
+    /// what the model saw. It needs no model: it is a function of the
+    /// text.
+    pub fn prepared(text: &str) -> String {
+        mask::prepare(text).text
     }
 
     /// Run the model over windows of one part of a text. `at` is where
@@ -226,7 +211,7 @@ impl LocalClassifier {
     ) -> Result<usize, ClassifierError> {
         let mut cost = 0;
         let failed = |error: &dyn std::fmt::Display| ClassifierError(error.to_string());
-        let prepared: Prepared = mask::prepare(part, &|folded| self.pieces(folded));
+        let prepared: Prepared = mask::prepare(part);
         let encoding = self
             .tokenizer
             .encode(prepared.text.as_str(), false)
