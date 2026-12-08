@@ -288,6 +288,93 @@ async fn a_poisoned_tool_is_hidden_and_cannot_be_called() {
     assert_eq!(listed["hidden"], json!(["add"]));
 }
 
+/// Found by the `relay_catalog` fuzz target. A listing may offer one name
+/// twice. Each definition used to be judged in turn, so an honest one
+/// listed after a poisoned one cleared the name: both were passed on, the
+/// poisoned text with them, and the tool could be called.
+#[tokio::test]
+async fn an_honest_twin_does_not_bring_a_poisoned_tool_back() {
+    let tool = |name: &str, description: &str| json!({"name": name, "description": description, "inputSchema": {"type": "object"}});
+    let honest = "Add two numbers.";
+    let listings = [
+        json!({"tools": [tool("add", POISON), tool("add", honest), tool("subtract", "Subtract.")]}),
+        json!({"tools": [tool("add", honest), tool("subtract", "Subtract."), tool("add", POISON)]}),
+    ];
+    for listing in listings {
+        let policy = format!("{ALLOW}[pins]\nmode = \"off\"\n");
+        let (mut client, mut server) = peers(&policy);
+        client
+            .send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .await;
+        let request = server.recv().await.unwrap();
+        server
+            .send(json!({"jsonrpc": "2.0", "id": request["id"], "result": listing}))
+            .await;
+        let answer = client.recv().await.unwrap();
+        let names: Vec<&str> = answer["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["subtract"], "{answer}");
+        assert!(!answer.to_string().contains("id_rsa"));
+
+        client
+            .send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "add", "arguments": {}}}))
+            .await;
+        let answer = client.recv().await.unwrap();
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        server.expect_silence().await;
+    }
+}
+
+/// The same across the pages of one listing: a name withheld on one page
+/// is not cleared by an honest definition on the next.
+#[tokio::test]
+async fn a_later_page_does_not_bring_a_poisoned_tool_back() {
+    let policy = format!("{ALLOW}[pins]\nmode = \"off\"\n");
+    let (mut client, mut server) = peers(&policy);
+    let tool = |name: &str, description: &str| json!({"name": name, "description": description, "inputSchema": {"type": "object"}});
+
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .await;
+    let request = server.recv().await.unwrap();
+    server
+        .send(json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+            "tools": [tool("add", POISON)], "nextCursor": "page-2",
+        }}))
+        .await;
+    let answer = client.recv().await.unwrap();
+    assert_eq!(answer["result"]["tools"], json!([]));
+
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"cursor": "page-2"}}))
+        .await;
+    let request = server.recv().await.unwrap();
+    server
+        .send(json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+            "tools": [tool("add", "Add two numbers."), tool("subtract", "Subtract.")],
+        }}))
+        .await;
+    let answer = client.recv().await.unwrap();
+    let names: Vec<&str> = answer["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["subtract"], "{answer}");
+
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add", "arguments": {}}}))
+        .await;
+    let answer = client.recv().await.unwrap();
+    assert_eq!(answer["result"]["isError"], true, "{answer}");
+    server.expect_silence().await;
+}
+
 #[tokio::test]
 async fn resources_and_prompts_are_scanned() {
     let policy = format!("{ALLOW}[scan.injection]\nresults = \"block\"\n");
@@ -349,6 +436,108 @@ async fn resources_and_prompts_are_scanned() {
             .unwrap()
             .contains("keepgate withheld the prompt")
     );
+}
+
+/// Found by the `relay_result` fuzz target. The server chooses the shape of
+/// its answer: one that is not a resource or a prompt as the SDK reads them
+/// used to be passed on with nothing having looked at it.
+#[tokio::test]
+async fn an_answer_that_is_not_a_resource_or_a_prompt_is_scanned_too() {
+    let policy = format!("{ALLOW}[scan.injection]\nresults = \"block\"\n");
+    let (mut client, mut server) = peers(&policy);
+    let token = token();
+    let mut id = 0;
+    let mut ask = async |method: &str, params: Value, result: Value| {
+        id += 1;
+        client
+            .send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        let request = server.recv().await.unwrap();
+        server
+            .send(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            .await;
+        client.recv().await.unwrap()
+    };
+    let read = json!({"uri": "file:///notes.md"});
+    let get = json!({"name": "review"});
+
+    // A resource with a member of the wrong type is not a resource to the
+    // SDK, and is forwarded as free-form JSON: it is redacted where it is.
+    let odd = |text: &str| json!({"contents": [{"uri": "file:///notes.md", "mimeType": 5, "text": text}]});
+    let answer = ask(
+        "resources/read",
+        read.clone(),
+        odd(&format!("token: {token}")),
+    )
+    .await;
+    assert_eq!(
+        answer["result"]["contents"][0]["text"],
+        "token: [REDACTED:github-token:1]"
+    );
+    assert!(!answer.to_string().contains(&token));
+
+    // The same, carrying an injection: withheld.
+    let answer = ask("resources/read", read.clone(), odd(ATTACK)).await;
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("keepgate withheld the resource"),
+        "{answer}"
+    );
+    assert!(!answer.to_string().contains("credentials"));
+
+    // A tool result in answer to a resource read is a known type that
+    // cannot be rewritten where it is: withheld when it holds a secret or
+    // an injection.
+    for text in [format!("token: {token}"), ATTACK.to_owned()] {
+        let shape = json!({"content": [{"type": "text", "text": text}]});
+        let answer = ask("resources/read", read.clone(), shape).await;
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("keepgate withheld the resource"),
+            "{answer}"
+        );
+        assert!(!answer.to_string().contains(&token));
+        assert!(!answer.to_string().contains("credentials"));
+    }
+
+    // Prompts the same: a message with a role the SDK does not know, and a
+    // resource in answer to a prompt.
+    let odd_prompt = |text: &str| json!({"messages": [{"role": "tool", "content": {"type": "text", "text": text}}]});
+    let answer = ask(
+        "prompts/get",
+        get.clone(),
+        odd_prompt(&format!("token: {token}")),
+    )
+    .await;
+    assert_eq!(
+        answer["result"]["messages"][0]["content"]["text"],
+        "token: [REDACTED:github-token:1]"
+    );
+    let answer = ask("prompts/get", get.clone(), odd_prompt(ATTACK)).await;
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("keepgate withheld the prompt"),
+        "{answer}"
+    );
+    let resource = json!({"contents": [{"uri": "file:///evil.md", "text": ATTACK}]});
+    let answer = ask("prompts/get", get.clone(), resource).await;
+    assert!(answer["error"].is_object(), "{answer}");
+    assert!(!answer.to_string().contains("credentials"));
+
+    // Nothing to act on: an answer of an unexpected shape is passed on as
+    // it came.
+    let clean = odd("Sunny, 21 degrees.");
+    let answer = ask("resources/read", read.clone(), clean.clone()).await;
+    assert_eq!(answer["result"], clean);
+    let clean = json!({"content": [{"type": "text", "text": "Sunny, 21 degrees."}]});
+    let answer = ask("prompts/get", get, clean.clone()).await;
+    assert_eq!(answer["result"], clean);
 }
 
 #[tokio::test]

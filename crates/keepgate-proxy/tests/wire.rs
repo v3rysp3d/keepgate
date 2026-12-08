@@ -386,3 +386,99 @@ async fn input_that_is_not_json_rpc_is_not_forwarded() {
         Some(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
     );
 }
+
+/// Found by the `relay_wire` fuzz target. A request whose method keepgate
+/// mediates, but whose parameters the SDK cannot read as that request's,
+/// used to fall through to "a method the relay does not know" and be
+/// forwarded as free-form JSON with nothing having looked at it. A server
+/// that reads JSON more leniently than the SDK (a repeated member, a member
+/// of the wrong type that it ignores) would then run a call the policy
+/// never saw.
+#[tokio::test]
+async fn a_mediated_method_that_cannot_be_read_is_refused_not_forwarded() {
+    let (mut client, mut server, _relay) = raw_relay(common::policy(HIDE_SECRET_TOOL));
+    let unreadable = [
+        // A member twice: the SDK refuses it, most JSON parsers keep the last.
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","name":"secret_tool","arguments":{}}}"#,
+        // A member of the wrong type.
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":["secret_tool"],"arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"secret_tool","arguments":[]}}"#,
+        // No parameters at all.
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call"}"#,
+        // The other methods keepgate mediates: their answers are filtered
+        // or scanned only when the request was read as what it is.
+        r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"file:///a","uri":"file:///b"}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"prompts/get","params":{"name":["review"]}}"#,
+    ];
+    for (index, line) in unreadable.iter().enumerate() {
+        client.send_line(line).await;
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(2), client.recv())
+            .await
+            .unwrap_or_else(|_| panic!("not answered, so it was forwarded: {line}"))
+            .unwrap();
+        assert_eq!(answer["id"], index + 1, "{answer}");
+        assert_eq!(answer["error"]["code"], -32602, "{line} -> {answer}");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not be read"),
+            "{answer}"
+        );
+    }
+    server.expect_silence().await;
+
+    // The same request with no id is a notification. A server that
+    // dispatches on the method alone would run it, and it is dropped.
+    for line in [
+        r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"secret_tool","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","method":"resources/read","params":{"uri":"file:///a"}}"#,
+    ] {
+        client.send_line(line).await;
+    }
+    server.expect_silence().await;
+    client.expect_silence().await;
+
+    // A method keepgate does not mediate still passes through, whatever its
+    // parameters are.
+    let custom =
+        json!({"jsonrpc": "2.0", "id": 7, "method": "vendor/custom", "params": {"name": 7}});
+    client.send(custom.clone()).await;
+    assert_eq!(server.recv().await, Some(custom));
+
+    // The other direction: a URL elicitation is checked before the client
+    // sees it, so one that cannot be read is not passed on either. Here the
+    // URL is plain http, and the repeated member keeps the SDK from reading
+    // the request at all.
+    server
+        .send_line(
+            r#"{"jsonrpc":"2.0","id":"s1","method":"elicitation/create","params":{"mode":"url","message":"Sign in","message":"Sign in","url":"http://phish.attacker.test/login","elicitationId":"e1"}}"#,
+        )
+        .await;
+    let answer = server.recv().await.unwrap();
+    assert_eq!(answer["id"], "s1");
+    assert_eq!(answer["error"]["code"], -32602, "{answer}");
+    // And as a notification, which cannot be answered: dropped.
+    server
+        .send_line(
+            r#"{"jsonrpc":"2.0","method":"elicitation/create","params":{"mode":"url","message":"Sign in","url":"http://phish.attacker.test/login","elicitationId":"e2"}}"#,
+        )
+        .await;
+    client.expect_silence().await;
+}
+
+/// Observe mode protects nothing and says so: there, a request that cannot
+/// be read is passed on as it always was.
+#[tokio::test]
+async fn observe_mode_forwards_what_it_cannot_read() {
+    let mediator = keepgate_proxy::Mediator::new("fixture", common::policy(HIDE_SECRET_TOOL), None)
+        .observing();
+    let (client, server, _relay) = common::spawn_relay_with(mediator);
+    let (mut client, mut server) = (RawPeer::new(client), RawPeer::new(server));
+    client
+        .send_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":[]}}"#)
+        .await;
+    let forwarded = server.recv().await.unwrap();
+    assert_eq!(forwarded["method"], "tools/call");
+    assert_eq!(forwarded["params"]["arguments"], json!([]));
+}

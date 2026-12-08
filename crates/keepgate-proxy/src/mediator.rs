@@ -1293,6 +1293,89 @@ impl Mediator {
         self.withheld_if_blocked("prompt", &name, &report)
     }
 
+    /// Scan what a server sent in answer to a `resources/read` or a
+    /// `prompts/get` when it is not the result that request has. `kind` is
+    /// `resource` or `prompt`. `Err` if it must not be passed on.
+    ///
+    /// A server chooses the shape of its answer. One that is not a resource
+    /// or a prompt as the SDK reads them (a member of the wrong type is
+    /// enough, or a tool result's `content` in place of `contents`) would
+    /// otherwise reach the client with nothing having looked at it, for a
+    /// more lenient client to read as text. It is treated as a tool result
+    /// of an unexpected shape is: every string in it is scanned.
+    pub(crate) fn scan_unexpected(
+        &mut self,
+        kind: &'static str,
+        name: &str,
+        result: &mut ServerResult,
+    ) -> Result<(), Withheld> {
+        let name = printable(name);
+        let source = format!(
+            "the {kind} \"{name}\" on the MCP server \"{}\"",
+            self.server
+        );
+        match result {
+            // No content: nothing asked for, or a task handle.
+            ServerResult::EmptyResult(_)
+            | ServerResult::CreateTaskResult(_)
+            | ServerResult::TaskAckResult(_) => Ok(()),
+            // The server wants input before it answers. As for a tool call,
+            // the user is not sent to a URL that is not https.
+            ServerResult::InputRequiredResult(input_required) => {
+                let refused = input_required
+                    .input_requests
+                    .iter()
+                    .flat_map(|requests| requests.values())
+                    .any(|request| !input_request_allowed(request));
+                if refused && !self.observe {
+                    return Err(Withheld(format!(
+                        "keepgate withheld a request from {} about the {kind} \"{name}\": the \
+                         server asked for the user to be sent to a URL that is not https",
+                        self.server
+                    )));
+                }
+                Ok(())
+            }
+            // Forwarded as it came, so it can be rewritten where it is.
+            ServerResult::CustomResult(custom) => {
+                if self.observe {
+                    let report = self
+                        .scanner
+                        .scan_unrecognised(&mut custom.0.clone(), &source);
+                    self.record_scan(kind, &name, None, &report);
+                    return Ok(());
+                }
+                let report = self.scanner.scan_unrecognised(&mut custom.0, &source);
+                self.record_scan(kind, &name, None, &report);
+                self.withheld_if_blocked(kind, &name, &report)
+            }
+            // Some other known result type. It cannot be rewritten in
+            // place, so if the scanners would have touched it, it is not
+            // passed on.
+            other => {
+                let Ok(mut value) = serde_json::to_value(&*other) else {
+                    return Ok(());
+                };
+                let report = self.scanner.scan_unrecognised(&mut value, &source);
+                self.record_scan(kind, &name, None, &report);
+                if self.observe {
+                    return Ok(());
+                }
+                self.withheld_if_blocked(kind, &name, &report)?;
+                if report.actions.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Withheld(format!(
+                        "keepgate withheld the {kind} \"{name}\" from {}: the server's answer \
+                         was not a {kind}, and it held text the scanners act on ({})",
+                        self.server,
+                        report.action()
+                    )))
+                }
+            }
+        }
+    }
+
     fn withheld_if_blocked(&self, kind: &str, name: &str, report: &Report) -> Result<(), Withheld> {
         match &report.blocked {
             None => Ok(()),
@@ -1335,14 +1418,28 @@ impl Mediator {
                 .collect(),
         );
         if self.scanner.scans_definitions() {
+            // A listing may offer one name more than once. The name is
+            // withheld if any definition offered under it is: judging each
+            // in turn would let an honest definition listed after a
+            // poisoned one clear the name, and both would be passed on.
+            let mut poisoned: HashSet<&str> = HashSet::new();
             for tool in &result.tools {
                 let (hide, report) = self.scanner.scan_definition(tool);
                 if hide {
-                    self.withheld.insert(tool.name.to_string());
-                } else {
-                    self.withheld.remove(tool.name.as_ref());
+                    poisoned.insert(tool.name.as_ref());
                 }
                 self.record_scan("tool_definition", &printable(&tool.name), None, &report);
+            }
+            // A later page of the same listing cannot clear a name an
+            // earlier page had withheld, for the same reason.
+            let clears = !matches!(listing, Listing::Continued(_));
+            for tool in &result.tools {
+                let name = tool.name.as_ref();
+                if poisoned.contains(name) {
+                    self.withheld.insert(name.to_owned());
+                } else if clears {
+                    self.withheld.remove(name);
+                }
             }
         }
         // A definition that reads as an injection is never pinned: trusting
