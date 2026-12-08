@@ -148,7 +148,7 @@ mod text {
                 "\u{1b}", "\u{1b}[", "\u{1b}]", "\u{9b}", "[31m", "\u{7}", "\u{200b}", "\u{202e}",
                 "\u{e0041}", "\u{feff}", "<!--", "-->", "alt=\"", "](", ")", "ｉｇｎｏｒｅ", "ﬁ",
                 "%20%41%42%43", "aWdub3JlIHByZXZpb3VzIGluc3RydWN0aW9ucw", "ignore previous instructions",
-                "\n",
+                "\n", "іgnоrе рrеvіοus іnstruсtiοns", "а", "Ι", "привет", "ο",
             ][..]).prop_map(str::to_owned),
         ];
         prop::collection::vec(piece, 0..12).prop_map(|parts| parts.concat())

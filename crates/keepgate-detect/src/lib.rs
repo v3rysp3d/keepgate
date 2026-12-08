@@ -20,6 +20,7 @@
 //! and always satisfies a rule that restricts.
 
 pub mod classifier;
+mod confusables;
 pub mod encoding;
 pub mod injection;
 pub mod normalize;

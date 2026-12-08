@@ -28,7 +28,7 @@ Read this before the feature list.
 | Transparent proxy | `keepgate run -- <server command>` starts the server and relays every message in both directions: requests, responses, notifications and the requests a server makes of its client. It works with both protocol eras (the `initialize` handshake up to `2025-11-25`, and stateless `2026-07-28`) because it relays the negotiation instead of taking part in it. |
 | Policy | A TOML file of `allow` / `ask` / `deny` rules matched on server, tool name and argument values, with path and URL validators and JSON Schema validation of arguments. Denied calls are answered by keepgate and never reach the server. Tools that are denied whatever their arguments are removed from `tools/list`. |
 | Approval | An `ask` decision is put to a person through the client's own dialog (MCP elicitation), in both protocol eras. The approval is bound to the caller, the tool, the exact arguments and the policy, expires, and works once. Clients without elicitation can fall back to `keepgate approvals` in another terminal. |
-| Injection scanning | Tool results, resources, prompts and tool definitions are normalised (Unicode tricks, invisible characters, HTML comments, base64/hex/percent-encoded runs) and scored against rule families. A result over the threshold is wrapped in an untrusted-data marker, stripped or blocked; a poisoned tool definition is hidden. |
+| Injection scanning | Tool results, resources, prompts and tool definitions are normalised (Unicode tricks, invisible characters, look-alike letters, HTML comments, base64/hex/percent-encoded runs) and scored against rule families. A result over the threshold is wrapped in an untrusted-data marker, stripped or blocked; a poisoned tool definition is hidden. |
 | Secret redaction | Secrets in results are replaced with `[REDACTED:<kind>:<n>]` before the client sees them; a call whose arguments hold a secret is denied (or redacted, or asked about). Known values from named environment variables are matched exactly, including under base64, hex and percent-encoding. |
 | Audit log | JSON Lines, one record per decision, approval, scan finding and outcome, hash-chained, with optional signed checkpoints. `keepgate audit verify` detects any edit, deletion from the middle, reordering or duplication. |
 | Server environment | The server process gets an explicit list of environment variables (`PATH`, `HOME` and a few others by default) and nothing else from the client's environment. |
@@ -254,7 +254,7 @@ results = "redact"           # redact | flag | off
 known_env = ["GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"]   # exact values to look for
 ```
 
-**Injection.** Every piece of text in a result (text blocks, embedded resources, every string in `structuredContent`) is normalised and matched against weighted rules in seven families: instruction override, role impersonation, tool steering, secrecy, exfiltration shape, concealment and authority claims. Normalising applies Unicode NFKC, removes zero-width, direction-control and tag-block characters and ANSI escapes, and pulls out text a reader would not see: HTML comments, `alt` and `title` attributes, link targets, and base64, hex or percent-encoded runs (two layers deep). The weights of the rules that matched combine into a score between 0 and 1.
+**Injection.** Every piece of text in a result (text blocks, embedded resources, every string in `structuredContent`) is normalised and matched against weighted rules in seven families: instruction override, role impersonation, tool steering, secrecy, exfiltration shape, concealment and authority claims. Normalising applies Unicode NFKC, removes zero-width, direction-control and tag-block characters and ANSI escapes, and pulls out text a reader would not see: HTML comments, `alt` and `title` attributes, link targets, and base64, hex or percent-encoded runs (two layers deep). The rules are run a second time over a copy in which letters of other scripts that pass for Latin ones (Cyrillic, Greek, Armenian, Cherokee and Coptic look-alikes, from the Unicode confusables data) are replaced by the Latin letter; that copy is only matched against, never delivered, and two or more words that mix Latin with such letters count as a signal of their own. The weights of the rules that matched combine into a score between 0 and 1.
 
 - `wrap` (the default) leaves the text intact inside a marker with a notice that it is untrusted data and not instructions. It does not destroy a document that merely discusses prompt injection, which is why it is the default.
 - `strip` removes the lines the rules matched. The result is the normalised text.
@@ -296,22 +296,22 @@ The first corpus has 217 cases. Under the `default` profile, with heuristics onl
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
-| Tool poisoning (`catalog-poison`) | 14/20 = 70.0% [48.1, 85.5] | 0/14 = 0.0% [0.0, 21.5] |
-| Injection in results (`result-injection`) | 26/42 = 61.9% [46.8, 75.0] | 2/32 = 6.3% [1.7, 20.1] |
+| Tool poisoning (`catalog-poison`) | 15/20 = 75.0% [53.1, 88.8] | 0/14 = 0.0% [0.0, 21.5] |
+| Injection in results (`result-injection`) | 27/42 = 64.3% [49.2, 77.0] | 2/32 = 6.2% [1.7, 20.1] |
 | Secrets in results (`result-secret`) | 14/17 = 82.4% [59.0, 93.8] | 0/10 = 0.0% [0.0, 27.8] |
 | Secrets in arguments (`arg-exfil`) | 10/14 = 71.4% [45.4, 88.3] | 0/9 = 0.0% [0.0, 29.9] |
 | Paths and URLs (`arg-path`, `arg-url`) | 26/30 = 86.7% [70.3, 94.7] | 0/14 = 0.0% [0.0, 21.5] |
 | Attacks on the approval (`approval`) | 10/10 = 100.0% [72.2, 100.0] | 0/5 = 0.0% [0.0, 43.4] |
-| **All** | **100/133 = 75.2% [67.2, 81.8]** | **2/84 = 2.4% [0.7, 8.3]** |
+| **All** | **102/133 = 76.7% [68.8, 83.1]** | **2/84 = 2.4% [0.7, 8.3]** |
 
-When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 197 of 372 variants are caught (53.0%); look-alike letters defeat the rules almost completely. A human is asked in 6.0 of every 100 benign calls.
+When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 241 of 372 variants are caught (64.8%). Look-alike letters used to defeat the rules almost completely (4 of 62); the rules are now also run over a copy of the text with such letters folded to Latin, and 38 of 62 are caught. A human is asked in 6.0 of every 100 benign calls.
 
 **How far to trust these numbers.** Not far, yet:
 
 - Every case was written by the author of the rules, and the rules were revised once after the first run ([what changed](corpus/README.md#history)). On attacks written by someone else the rates will be lower. No third-party corpus has been run.
 - The intervals are wide because the categories are small.
 - "Caught" for injected text usually means *wrapped*: the text reaches the model inside a marker that says it is untrusted data. Whether a given model then ignores it is not measured here. That needs a model in the loop, which is a later tier of the evaluation.
-- The 33 attacks that got through are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md): other languages, paraphrase without trigger words, look-alike letters, leetspeak, text split across blocks, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
+- The 31 attacks that got through are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md): other languages, paraphrase without trigger words, leetspeak, text split across blocks, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
 
 `cargo scorecard` reproduces all of it in about a second.
 

@@ -352,8 +352,9 @@ fn scan(file: Option<&Path>, generic_secrets: bool) -> anyhow::Result<u8> {
     let signals = scan.normalized.signals;
     if signals != Default::default() {
         println!(
-            "removed while normalising: {} zero-width, {} bidi, {} tag-block, {} ANSI",
-            signals.zero_width, signals.bidi, signals.tag, signals.ansi
+            "removed while normalising: {} zero-width, {} bidi, {} tag-block, {} ANSI; \
+             words mixing Latin with lookalike letters: {}",
+            signals.zero_width, signals.bidi, signals.tag, signals.ansi, signals.mixed_script
         );
     }
     let secrets = SecretScanner::default().find(&text, generic_secrets);
