@@ -176,6 +176,57 @@ jobs:
             scorecard-run.txt
           retention-days: 30
 
+  # The fuzz targets (fuzz/README.md). They are their own workspace and need
+  # nightly, so nothing else builds them: this does, on every pull request,
+  # so that a change to an API they use is noticed.
+  fuzz-build:
+    name: fuzz targets build
+    runs-on: ubuntu-latest
+    env:
+      # cargo-fuzz adds its own flags to these. Warnings are not errors
+      # here: a new nightly lint should not fail a pull request.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --no-self-update
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo +nightly fuzz build --sanitizer none
+        working-directory: fuzz
+      - name: The seeds can be written from the corpus
+        run: python3 fuzz/seed.py
+
+  # A short run of every target: a minute each, weekly and on manual
+  # dispatch. Long enough to replay the seeds and find a shallow regression;
+  # a real campaign is run by hand (fuzz/README.md).
+  fuzz:
+    name: fuzz (60 s a target)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --no-self-update
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Run every target
+        run: fuzz/run.sh 60
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          retention-days: 30
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest
