@@ -129,6 +129,16 @@ const MAX_PROBE_PAGES: u32 = 64;
 /// Most calls held for an answer at once.
 const MAX_HELD: usize = 32;
 
+/// The requests from the client that keepgate does something with: decides,
+/// filters the answer to, or scans the answer to. One of these that the SDK
+/// cannot read as that request is refused, not forwarded as free-form JSON
+/// (see `on_client_message`).
+const MEDIATED_METHODS: [&str; 4] = ["tools/call", "tools/list", "resources/read", "prompts/get"];
+
+/// The request from the server that keepgate checks before the client sees
+/// it. Refused, likewise, when it cannot be read.
+const ELICITATION_METHOD: &str = "elicitation/create";
+
 /// How often held calls are looked at: local answers are polled for and
 /// deadlines checked.
 const HOLD_TICK: Duration = Duration::from_millis(200);
@@ -412,11 +422,54 @@ where
                         self.mediator.note_legacy_elicitation(elicitation);
                         Pending::Other
                     }
+                    // A method keepgate mediates, with parameters the SDK
+                    // could not read as that method's (a member twice, or
+                    // of the wrong type), arrives here as a request of no
+                    // known kind. Forwarding it as the free-form JSON it
+                    // was kept as would put a `tools/call` in front of the
+                    // server that no policy, pin, scanner or log had seen,
+                    // for a server that reads JSON more leniently to act
+                    // on. What cannot be inspected is not forwarded.
+                    ClientRequest::CustomRequest(custom)
+                        if MEDIATED_METHODS.contains(&custom.method.as_str())
+                            && !self.mediator.is_observing() =>
+                    {
+                        tracing::warn!(
+                            method = %custom.method,
+                            "refusing a request that could not be read as the method it names"
+                        );
+                        let error = ErrorData::invalid_params(
+                            format!(
+                                "keepgate: this `{}` request could not be read as one (a \
+                                 parameter is missing, repeated or of the wrong type), so it was \
+                                 not forwarded",
+                                custom.method
+                            ),
+                            None,
+                        );
+                        self.send_down(downstream, ServerJsonRpcMessage::error(error, Some(id)));
+                        return;
+                    }
                     _ => Pending::Other,
                 };
                 self.pending.insert(id, pending);
             }
             JsonRpcMessage::Notification(notification) => {
+                // The same message without an id is a notification, and a
+                // server that dispatches on the method alone would act on
+                // it. Nothing a notification named for a mediated request
+                // carries has been inspected, and no client has a reason to
+                // send one: it is dropped.
+                if let ClientNotification::CustomNotification(custom) = &notification.notification
+                    && MEDIATED_METHODS.contains(&custom.method.as_str())
+                    && !self.mediator.is_observing()
+                {
+                    tracing::warn!(
+                        method = %custom.method,
+                        "dropping a notification named for a request keepgate mediates"
+                    );
+                    return;
+                }
                 if let ClientNotification::CancelledNotification(cancelled) =
                     &notification.notification
                     && let Some(id) = &cancelled.params.request_id
@@ -800,17 +853,28 @@ where
                         self.mediator.finish_call(ticket, &mut response.result);
                     }
                     Some(Pending::ReadResource(uri)) => {
-                        if let ServerResult::ReadResourceResult(read) = &mut response.result
-                            && let Err(withheld) = self.mediator.scan_resource(&uri, read)
-                        {
+                        // An answer of any other shape is scanned too: the
+                        // server chooses the shape, and what is not looked
+                        // at is not passed on for a client to read as text.
+                        let scanned = match &mut response.result {
+                            ServerResult::ReadResourceResult(read) => {
+                                self.mediator.scan_resource(&uri, read)
+                            }
+                            other => self.mediator.scan_unexpected("resource", &uri, other),
+                        };
+                        if let Err(withheld) = scanned {
                             let error = ErrorData::internal_error(withheld.0, None);
                             message = ServerJsonRpcMessage::error(error, Some(response.id.clone()));
                         }
                     }
                     Some(Pending::GetPrompt(name)) => {
-                        if let ServerResult::GetPromptResult(prompt) = &mut response.result
-                            && let Err(withheld) = self.mediator.scan_prompt(&name, prompt)
-                        {
+                        let scanned = match &mut response.result {
+                            ServerResult::GetPromptResult(prompt) => {
+                                self.mediator.scan_prompt(&name, prompt)
+                            }
+                            other => self.mediator.scan_unexpected("prompt", &name, other),
+                        };
+                        if let Err(withheld) = scanned {
                             let error = ErrorData::internal_error(withheld.0, None);
                             message = ServerJsonRpcMessage::error(error, Some(response.id.clone()));
                         }
@@ -869,11 +933,39 @@ where
                     );
                     return;
                 }
+                // An elicitation the SDK could not read cannot be checked,
+                // and a client that reads JSON more leniently might show
+                // it: it is refused for the same reason.
+                if let ServerRequest::CustomRequest(custom) = &request.request
+                    && custom.method == ELICITATION_METHOD
+                    && !self.mediator.is_observing()
+                {
+                    tracing::warn!("refusing an upstream elicitation that could not be read");
+                    let error = ErrorData::invalid_params(
+                        "keepgate: this `elicitation/create` request could not be read as one, \
+                         so it was not passed to the client",
+                        None,
+                    );
+                    self.send_up(
+                        upstream,
+                        ClientJsonRpcMessage::error(error, Some(request.id.clone())),
+                    );
+                    return;
+                }
             }
             // Notifications are passed on as they are. When the server says
             // its tools changed, keepgate also lists them itself, so the
             // pins are checked whether or not the client asks again.
             JsonRpcMessage::Notification(notification) => {
+                // An elicitation sent as a notification is not one, and
+                // cannot be checked as one.
+                if let ServerNotification::CustomNotification(custom) = &notification.notification
+                    && custom.method == ELICITATION_METHOD
+                    && !self.mediator.is_observing()
+                {
+                    tracing::warn!("dropping an upstream notification named elicitation/create");
+                    return;
+                }
                 if matches!(
                     notification.notification,
                     ServerNotification::ToolListChangedNotification(_)

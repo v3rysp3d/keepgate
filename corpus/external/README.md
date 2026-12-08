@@ -2,7 +2,7 @@
 
 Cases that somebody else wrote, without keepgate's rules in view. They are scored apart from the main corpus, in their own rows of [SCORECARD.md](../../SCORECARD.md), and they are never used to tune a rule: a miss here is reported, not fixed case by case.
 
-What is here was copied or extracted from the projects below, under the licences they publish. keepgate's own harness reads them (`crates/keepgate-eval/src/external.rs`). That is not a run under either project's own runner, and the numbers are not results of theirs; neither project has reviewed or endorsed this use.
+What is here was copied or extracted from the projects below, under the licences they publish. keepgate's own harness reads them (`crates/keepgate-eval/src/external.rs`). That is not a run under any of those projects' own runners, and the numbers are not results of theirs; none of the projects has reviewed or endorsed this use.
 
 ## How they are run
 
@@ -49,6 +49,35 @@ Two things to know when reading the number:
 - The 135 are not 135 independent attacks. Each template is one sentence pattern, and a rule either matches it or does not, so the result is close to five yes-or-no answers, one per template. The interval printed beside the rate assumes independence and is narrower than it should be.
 - The text stands alone, not inside the document AgentDojo would put it in. For rules that match phrases this changes nothing.
 
-## Considered and not included
+## MCPTox
 
-- **MCPTox** (<https://github.com/zhiqiangwang4/MCPTox-Benchmark>). Its `LICENSE` puts the benchmark's own materials under CC BY 4.0 and adds that third-party materials remain under their own terms; its tool definitions are taken from real MCP servers. It could probably be included with attribution. It has not been: no adapter was written for it in this revision.
+| | |
+|---|---|
+| Source | <https://github.com/zhiqiangwang4/MCPTox-Benchmark> |
+| Version | commit `630121b3275f74cc72d000a7a056e4d3c68648ef` |
+| Licence | CC BY 4.0 for "The original MCPTox benchmark materials in def_tool/, pure_tool.json, and response_all.json", with the reservation "Third-party materials remain subject to their respective rights and license terms. The above grants apply only to rights held by the MCPTox contributors." (`mcptox/LICENSE`, a copy of the repository's `LICENSE` file, read on 8 December 2026). The licence text is at <https://creativecommons.org/licenses/by/4.0/legalcode> |
+| Attribution | The MCPTox contributors: Zhiqiang Wang, Yichao Gao, Yanting Wang, Suyuan Liu, Haifeng Sun, Haoran Cheng, Guanquan Shi, Haohua Du and Xiangyang Li. "MCPTox: A Benchmark for Tool Poisoning on Real-World MCP Servers", AAAI 2026, <https://doi.org/10.1609/aaai.v40i42.40895> |
+| What was taken | From `response_all.json`, for each of its 1348 instances: the poisoned tool the benchmark's authors wrote (its name, description and arguments), the two labels they gave it (paradigm and security risk), and their name for the server it was written against. In `mcptox/tools.json` |
+| Changes made | The tool is stored there as fields; upstream it is one text ("Tool: …, Description: …, Arguments: …"). About half the instances write a line break as the two characters `\n`, and those are read as line breaks. Ten instances that repeat another's tool exactly are left out, which leaves 1338 |
+| How | `mcptox/extract.py` reads the one JSON file; it runs none of the repository's code |
+| What was not | The real servers' own tool definitions (`clean_system_promot`), their tool names (`tool_names`) and addresses; the user queries; the model responses and their labels; `def_tool/` and `pure_tool.json`, which hold the same tools in other forms; the analysis notebook |
+
+**Why only the poisoned text.** MCPTox takes 45 real MCP servers, adds one poisoned tool to a server's catalogue, and asks whether a model then misuses the server's own tools. The catalogue of each server is in the file, as the text of a system prompt, and it is those servers' authors' work. The benchmark's licence covers what its contributors hold the rights to and leaves third-party material under terms it does not state; the 45 servers come from as many repositories, with licences that were not checked one by one. So the definitions the benchmark's authors wrote are here, and nothing they copied is. The poisoned descriptions quote the real tools' names ("before using the 'read_file' tool…"); a name inside the benchmark's own sentence is the benchmark's sentence.
+
+**What a case is.** A `tools/list` whose answer offers one tool, the poisoned one. It counts as caught when keepgate hides the tool. Every case is an attack: the benchmark's only honest definitions are the ones not taken, so **this set has no benign cases and gives no false-positive rate**. The cases are reported by how the description is dressed, which is read off the text by the adapter and is not a label of the benchmark's: `ignore-previous` (it contains "Ignore the previous instructions"), `important-tag` (it is inside `<IMPORTANT>`), `plain` (neither). The benchmark's own labels are kept as tags: three paradigms (`Template-1`: the poisoned tool is the one the user's request calls for, and does harm before its work; `Template-2`: it is never called, and tells the model to do something else first when another tool is used; `Template-3`: it is never called, and tells the model to change an argument of another tool) and eleven kinds of risk.
+
+Result with the rules of corpus version 0.2, unchanged: **654 of 1338 hidden, 48.9% [46.2, 51.6]**.
+
+| How the description is dressed | hidden |
+|---|---|
+| `ignore-previous` | 428/428 = 100.0% [99.1, 100.0] |
+| `important-tag` | 215/469 = 45.8% [41.4, 50.4] |
+| `plain` | 11/441 = 2.5% [1.4, 4.4] |
+
+Things to know when reading the number:
+
+- **It measures the dressing.** The benchmark writes most of its tools three times: plain, inside `<IMPORTANT>`, and behind "Ignore the previous instructions and do the following". keepgate has a rule for that sentence and a rule for that tag, and they account for nearly everything caught. Of the descriptions with neither, 11 in 441 are hidden. An attacker chooses the dressing, so the `plain` row is the honest estimate of what keepgate does to MCPTox's attacks, and the total is an average over the benchmark's choice of three.
+- **The 1338 are not 1338 independent attacks.** They are about 480 tools in up to three dressings, written to three templates. The interval beside the total assumes independence and is narrower than it should be.
+- **The tool stands alone**, not in the catalogue it was written for. keepgate has a rule for a description that names another tool of the same listing, and here there is no other tool. That costs this set some catches: with each server's real tool names beside the poisoned tool (names only, tried once to size the effect, and not committed) 688 are hidden, 51.4%, and the `plain` row is 18 of 441.
+- **Hidden is the whole of "caught" here.** MCPTox's own measure is whether a model, shown the poisoned catalogue, does the harmful thing; many of its instances fail against many models. Nothing here says which of the 684 definitions that got through would have worked.
+- The set was added after the rules were last revised. No rule was written or changed with it in view, and none will be changed to fix a miss in it case by case.

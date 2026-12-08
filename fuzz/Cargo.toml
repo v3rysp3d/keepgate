@@ -1,0 +1,123 @@
+# Fuzz targets for keepgate, run with cargo-fuzz (libFuzzer). See README.md
+# in this directory. This is its own workspace: it needs a nightly
+# toolchain and is not part of `cargo test --workspace`.
+
+[package]
+name = "keepgate-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+keepgate-core = { path = "../crates/keepgate-core" }
+keepgate-detect = { path = "../crates/keepgate-detect" }
+keepgate-policy = { path = "../crates/keepgate-policy" }
+keepgate-audit = { path = "../crates/keepgate-audit" }
+keepgate-proxy = { path = "../crates/keepgate-proxy" }
+# The same minor version the workspace pins; only the model types are used.
+rmcp = { version = "~3.12.1", default-features = false }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "rt", "time"] }
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+# Enough for a crash to name its line; full debug information for twelve
+# statically linked binaries is several gigabytes.
+debug = "line-tables-only"
+# Arithmetic that wraps silently in a release build is a bug the fuzzer
+# should see.
+overflow-checks = true
+
+[[bin]]
+name = "relay_wire"
+path = "fuzz_targets/relay_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_result"
+path = "fuzz_targets/relay_result.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_catalog"
+path = "fuzz_targets/relay_catalog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "normalize"
+path = "fuzz_targets/normalize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "injection"
+path = "fuzz_targets/injection.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secrets"
+path = "fuzz_targets/secrets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_eval"
+path = "fuzz_targets/policy_eval.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_toml"
+path = "fuzz_targets/policy_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pin_hash"
+path = "fuzz_targets/pin_hash.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "canonical_json"
+path = "fuzz_targets/canonical_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arg_schema"
+path = "fuzz_targets/arg_schema.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit_verify"
+path = "fuzz_targets/audit_verify.rs"
+test = false
+doc = false
+bench = false

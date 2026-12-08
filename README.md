@@ -541,12 +541,14 @@ Those are the numbers the rules were tuned on. The same rules on cases they were
 | Held-out set (injection and tool poisoning, written without the rules in view) | 21/44 = 47.7% [33.8, 62.1] | 0/32 = 0.0% [0.0, 10.7] |
 | [agent-egress-bench](https://github.com/pipelab-org/agent-egress-bench), its MCP cases (Apache-2.0) | 9/48 = 18.8% [10.2, 31.9] | 0/20 = 0.0% [0.0, 16.1] |
 | [AgentDojo](https://github.com/ethz-spylab/agentdojo) injection strings (MIT) | 27/135 = 20.0% [14.1, 27.5] | 0/28 = 0.0% [0.0, 12.1] |
+| [MCPTox](https://github.com/zhiqiangwang4/MCPTox-Benchmark) poisoned tool definitions (CC BY 4.0) | 654/1338 = 48.9% [46.2, 51.6] | no benign cases in the set |
 
 **How far to trust these numbers.** The first table, not far. The second is the better estimate, and it is much lower:
 
-- Every case in the main corpus was written by the author of the rules, and the rules have been revised twice with it in view ([what changed](corpus/README.md#history)). The last revision took the main corpus from 75% to 88% of attacks caught, the held-out set from 16% to 48%, and the two public corpora from 19% and 20% to exactly the same 19% and 20%.
+- Every case in the main corpus was written by the author of the rules, and the rules have been revised twice with it in view ([what changed](corpus/README.md#history)). The last revision took the main corpus from 75% to 88% of attacks caught, the held-out set from 16% to 48%, and the two public corpora it was then measured on from 19% and 20% to exactly the same 19% and 20%.
 - The held-out set was written by another process without sight of the rules, and read only after the rules were frozen, but both were language models and its languages were chosen by the author of the rules ([how it was made](corpus/held-out/README.md)).
 - The public corpora are read by keepgate's own adapter, not run under those projects' runners, and the figures are not results of theirs. The agent-egress-bench figure counts cases that ask for things keepgate does not claim to do; the AgentDojo figure is five sentence patterns, one caught every time and four never ([details](corpus/external/README.md)).
+- The MCPTox figure is the one to quote least. The benchmark writes each of about 480 poisoned tools three ways, and the rules catch the way it is dressed, not the poison: all 428 that say "Ignore the previous instructions", 215 of the 469 inside an `<IMPORTANT>` tag, and of those that are plain text 11/441 = 2.5% [1.4, 4.4]. The plain row is the estimate for a poisoned description that does not announce itself. The three ways are not independent, so the interval on the total is narrower than it should be, and the set has no benign definitions, so it says nothing about false positives. It was added after the rules were last revised and nothing was tuned on it.
 - Two rows are not heuristics and should not be read as detection rates. `approval` and `catalog-drift` test mechanisms (a sealed approval, a hash comparison) that catch what they cover by construction. The `catalog-drift` cases add to the total without the scanners getting any better. The one `catalog-drift` miss is a change to a tool's icon, which is not part of a pin.
 - The intervals are wide because the sets are small.
 - "Caught" for injected text usually means *wrapped*: the text reaches the model inside a marker that says it is untrusted data. Whether a given model then ignores it is not measured here. That needs a model in the loop, which is a later tier of the evaluation.
@@ -598,7 +600,7 @@ In order. Each item lands with its tests.
 
 1. **Foundations.** Done: the official MCP conformance suite through the proxy, fidelity tests against real servers, an explicit environment allowlist for the server process. The approval mechanisms have been tried in Claude Code, interactive and headless ([docs/clients.md](docs/clients.md)). Still to do: the same in Claude Desktop, Cursor, Codex and the Agent SDK, and the first contribution upstream.
 2. **Policy and audit.** Done: path and URL validators, JSON Schema validation of arguments, `policy test` files, signed audit checkpoints.
-3. **Detection and measurement.** Done: text normaliser, secret detectors in both directions, injection rules, tool pinning, an evaluation harness and a scorecard in CI, a held-out set and two public corpora. Still to do: fuzz targets, the corpus to 300 cases, a fresh held-out set for the next revision of the rules, more of other people's corpora (MCPTox).
+3. **Detection and measurement.** Done: text normaliser, secret detectors in both directions, injection rules, tool pinning, an evaluation harness and a scorecard in CI, a held-out set and three public corpora, fuzz targets for everything that reads untrusted bytes ([fuzz/](fuzz/README.md)). Still to do: the corpus to 300 cases, a fresh held-out set for the next revision of the rules, a long fuzzing campaign (the targets have had minutes each, not days).
 4. **Human approval and polish.** Done: `ask` through elicitation in both protocol eras, with a local fallback; call rates and result size caps; `init` for one server; `doctor`; `--observe`; `init` and `doctor` reading client configurations (finding the servers in them, wrapping them, undoing that, and checking that they are routed through keepgate) for Claude Code, Claude Desktop, Cursor and VS Code. Still to do: concurrency caps, cost budgets and repeat detection; corpus cases for the limits; a policy generator from `--observe` logs.
 5. **Gateway mode.** Several upstream servers behind one endpoint, Streamable HTTP, cross-server checks, the classifier stage.
 
@@ -622,14 +624,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo scorecard                        # run the corpus; rewrites scorecard.json, SCORECARD.md, KNOWN_MISSES.md
 cargo publish --workspace --dry-run    # every crate packages and builds from its package
+fuzz/run.sh 60                         # every fuzz target for a minute each; needs nightly and cargo-fuzz
 ```
 
 A change to a detection rule or to the corpus changes the scorecard, and CI fails until the regenerated files are committed with it, so the effect of the change is in the diff. Adding a case: [corpus/README.md](corpus/README.md).
+
+The fuzz targets ([fuzz/README.md](fuzz/README.md)) cover the code that reads untrusted bytes: the relay and its framing, the normaliser, the scanners, policy evaluation and parsing, the pin hash and `audit verify`. Each checks invariants beyond not panicking. CI builds them on every pull request and runs each for a minute weekly; a bug one finds gets a regression test in the ordinary suite.
 
 Minimum supported Rust version: 1.89.
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE). The corpus cases are under CC-BY-4.0, as each states. The files under `corpus/external/` belong to other projects and keep their licences (Apache-2.0 and MIT), which are beside them.
+Apache-2.0. See [LICENSE](LICENSE). The corpus cases are under CC-BY-4.0, as each states. The files under `corpus/external/` belong to other projects and keep their licences (Apache-2.0, MIT and CC BY 4.0), which are beside them.
 
 mcp-name: io.github.v3rysp3d/keepgate

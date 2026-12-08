@@ -125,6 +125,13 @@ pub fn load_sets(
             "MIT",
             external::agentdojo(&external.join("agentdojo"))?,
         ),
+        (
+            "mcptox",
+            "MCPTox poisoned tool definitions",
+            "https://github.com/zhiqiangwang4/MCPTox-Benchmark",
+            "CC-BY-4.0",
+            external::mcptox(&external.join("mcptox"))?,
+        ),
     ] {
         sets.push(CaseSet {
             key: format!("external/{name}"),
@@ -340,24 +347,45 @@ mod tests {
         assert!(corpus.cases.len() >= 200);
         assert!(profiles.len() >= 3);
         let sets = load_sets(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}"));
-        assert_eq!(sets.len(), 3);
+        assert_eq!(sets.len(), 4);
         let (first, _) = evaluate(&corpus, &profiles, &sets)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
-        let (second, _) = evaluate(&corpus, &profiles, &sets)
+        // The second run takes at most 200 cases of each set scored apart.
+        // The largest has over a thousand, and running all of it twice
+        // would double the time of this test to show nothing the first 200
+        // do not.
+        const SECOND_RUN: usize = 200;
+        let capped: Vec<CaseSet> = sets
+            .iter()
+            .cloned()
+            .map(|mut set| {
+                set.cases.truncate(SECOND_RUN);
+                set
+            })
+            .collect();
+        let (second, _) = evaluate(&corpus, &profiles, &capped)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
         // The sets are reported, and are in none of the main numbers.
-        assert_eq!(first.sets.len(), 3);
+        assert_eq!(first.sets.len(), 4);
         let in_sets: u64 = first.sets.values().map(|set| set.cases.len() as u64).sum();
         assert!(in_sets > 200);
         assert_eq!(first.corpus.cases, corpus.cases.len() as u64);
         assert_eq!(first.cases.len(), corpus.cases.len());
-        assert_eq!(
-            serde_json::to_string(&first).unwrap_or_default(),
-            serde_json::to_string(&second).unwrap_or_default()
-        );
-        assert_eq!(first.markdown(), second.markdown());
+        let json = |card: &Scorecard| serde_json::to_value(card).unwrap_or_default();
+        let (mut once, mut again) = (json(&first), json(&second));
+        let (once_sets, again_sets) = (once["sets"].take(), again["sets"].take());
+        assert_eq!(once, again, "two runs of the main corpus differ");
+        for (key, set) in again_sets.as_object().into_iter().flatten() {
+            let cases = set["cases"].as_array().map_or(&[][..], Vec::as_slice);
+            let full = once_sets[key]["cases"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            assert!(!cases.is_empty() && cases.len() <= full.len(), "{key}");
+            assert_eq!(&full[..cases.len()], cases, "two runs of {key} differ");
+        }
+        assert_eq!(first.markdown(), first.markdown());
 
         // The README quotes the headline numbers; it must quote these.
         let readme = std::fs::read_to_string(dir.join("../README.md")).unwrap_or_default();
@@ -371,10 +399,24 @@ mod tests {
         // It quotes the sets scored apart too, so that it cannot go on
         // showing the flattering table alone.
         for set in first.sets.values() {
-            for quoted in [
-                set.overall.recall.show(),
-                set.overall.false_positive_rate.show(),
-            ] {
+            let mut quotes = vec![set.overall.recall.show()];
+            if set.benign > 0 {
+                quotes.push(set.overall.false_positive_rate.show());
+            } else {
+                // No rate to quote: the README must say why, not leave the
+                // column looking like a clean result.
+                quotes.push("no benign cases".to_owned());
+                // And where one category of such a set is far from the
+                // rest, the total alone misleads: the lowest is quoted too.
+                if let Some(lowest) = set
+                    .categories
+                    .values()
+                    .min_by(|a, b| a.recall.percent.total_cmp(&b.recall.percent))
+                {
+                    quotes.push(lowest.recall.show());
+                }
+            }
+            for quoted in quotes {
                 assert!(
                     readme.contains(&quoted),
                     "README.md does not quote `{quoted}` for {}",

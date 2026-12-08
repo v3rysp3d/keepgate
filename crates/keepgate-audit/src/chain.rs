@@ -47,11 +47,23 @@ impl Chain {
     }
 
     /// Continue a chain whose last record had this sequence number and hash.
+    ///
+    /// The highest sequence number there is (`u64::MAX`) is never given to a
+    /// record. A chain resumed at or beside it is full: see
+    /// [`Chain::is_full`].
     pub fn resume(last_seq: u64, head: String) -> Self {
         Chain {
-            next_seq: last_seq + 1,
+            // The sequence number comes from a file. A log cannot get this
+            // long by being written, but a record can claim anything.
+            next_seq: last_seq.saturating_add(1),
             head,
         }
+    }
+
+    /// Whether the chain has run out of sequence numbers, so that nothing
+    /// more can be sealed onto it.
+    pub fn is_full(&self) -> bool {
+        self.next_seq == u64::MAX
     }
 
     /// The hash of the last record, or [`GENESIS`] for an empty chain.
@@ -83,6 +95,11 @@ impl Chain {
         at: SystemTime,
         observe: bool,
     ) -> Result<(String, Receipt), serde_json::Error> {
+        if self.is_full() {
+            return Err(serde::ser::Error::custom(
+                "the chain has run out of sequence numbers",
+            ));
+        }
         let Value::Object(mut record) = serde_json::to_value(event)? else {
             unreachable!("every Event variant serialises as an object");
         };
@@ -215,5 +232,35 @@ mod tests {
         assert_ne!(a.hash, later.hash);
         assert_ne!(a.hash, other_prev.hash);
         assert_eq!(other_prev.seq, 42);
+    }
+
+    /// Found by the `audit_verify` fuzz target: a last record claiming the
+    /// highest sequence number made resuming overflow.
+    #[test]
+    fn a_chain_resumed_at_the_last_sequence_number_is_full_and_does_not_overflow() {
+        let event = Event::ToolsList {
+            principal: "p".to_owned(),
+            server: "s".to_owned(),
+            offered: 0,
+            hidden: Vec::new(),
+            policy: "sha256:00".to_owned(),
+        };
+        for last in [u64::MAX, u64::MAX - 1] {
+            let mut chain = Chain::resume(last, "ab".repeat(32));
+            assert!(chain.is_full());
+            assert!(chain.seal(&event, at(0)).is_err());
+            assert_eq!(
+                chain.head(),
+                "ab".repeat(32),
+                "a failed seal moved the chain"
+            );
+        }
+        // The last number that is used, and then no more.
+        let mut chain = Chain::resume(u64::MAX - 2, "ab".repeat(32));
+        assert!(!chain.is_full());
+        let (_, receipt) = chain.seal(&event, at(0)).unwrap();
+        assert_eq!(receipt.seq, u64::MAX - 1);
+        assert!(chain.is_full());
+        assert!(chain.seal(&event, at(1)).is_err());
     }
 }
