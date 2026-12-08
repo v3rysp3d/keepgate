@@ -773,7 +773,11 @@ where
                         return;
                     }
                     Some(Pending::ListTools { continued }) => {
-                        if let ServerResult::ListToolsResult(list) = &mut response.result {
+                        if self.mediator.is_observing()
+                            && !matches!(response.result, ServerResult::ListToolsResult(_))
+                        {
+                            // Observing: passed on as it came.
+                        } else if let ServerResult::ListToolsResult(list) = &mut response.result {
                             let listing = if continued {
                                 Listing::Continued
                             } else {
@@ -854,6 +858,7 @@ where
                 // https, or http on this machine, is passed on.
                 if let ServerRequest::ElicitRequest(elicit) = &request.request
                     && !elicitation_allowed(&elicit.params)
+                    && !self.mediator.is_observing()
                 {
                     tracing::warn!("refusing an upstream elicitation whose URL is not https");
                     let error = ErrorData::invalid_request(

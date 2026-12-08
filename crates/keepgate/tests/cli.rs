@@ -1249,3 +1249,62 @@ fn init_writes_nothing_when_the_server_cannot_be_asked() {
     assert!(!marker.exists());
     assert!(!policy.exists() && !state.exists());
 }
+
+/// `--observe` through the real binary: the call the example policy denies
+/// is made, and the log says it would have been blocked.
+#[tokio::test]
+async fn observe_mode_enforces_nothing_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("audit.jsonl");
+    let errors = dir.path().join("stderr.txt");
+    let mut command = tokio::process::Command::new(KEEPGATE);
+    command
+        .args(["run", "--observe", "--server", "notes", "--config"])
+        .arg(example_policy())
+        .arg("--audit-log")
+        .arg(&audit)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .arg("--")
+        .arg(demo_server());
+    let (transport, _) = TokioChildProcess::builder(command)
+        .stderr(std::fs::File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
+    let client = ().serve(transport).await.expect("initialize");
+
+    // The tool the policy hides is listed, and the path it denies is read.
+    assert_eq!(listed(&client).await.len(), 4);
+    let result = client
+        .call_tool(call("read_note", json!({ "path": "notes/.env" })))
+        .await
+        .unwrap();
+    assert_eq!(text(&result), "API_KEY=not-a-real-key");
+    let result = client
+        .call_tool(call(
+            "write_note",
+            json!({ "path": "elsewhere/x", "content": "hi" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{}", text(&result));
+    client.cancel().await.unwrap();
+
+    let said = std::fs::read_to_string(&errors).unwrap();
+    assert!(
+        said.contains("OBSERVE MODE (--observe)") && said.contains("NOTHING is enforced"),
+        "{said}"
+    );
+    let output = keepgate(&["audit", "verify", audit.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let log = std::fs::read_to_string(&audit).unwrap();
+    let denied = log
+        .lines()
+        .find(|line| line.contains(r#""rules":["never-dotfiles"]"#))
+        .expect("the denial that was not enforced is recorded");
+    assert!(
+        denied.contains(r#""action":"blocked""#) && denied.contains(r#""observe":true"#),
+        "{denied}"
+    );
+    assert!(log.contains(r#""action":"asked""#), "{log}");
+}

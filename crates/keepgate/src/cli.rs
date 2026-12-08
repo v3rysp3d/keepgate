@@ -259,6 +259,13 @@ pub(crate) struct RunArgs {
     #[arg(long, env = "KEEPGATE_STATE_DIR", value_name = "DIR")]
     pub(crate) state_dir: Option<PathBuf>,
 
+    /// Decide and record everything, and enforce nothing: every call is
+    /// forwarded and every result passed on unchanged, and the audit log
+    /// says what the policy would have done. For building a policy from
+    /// real traffic. It protects nothing while it is on.
+    #[arg(long)]
+    pub(crate) observe: bool,
+
     /// The server command and its arguments, after `--`.
     #[arg(last = true, required = true, value_name = "COMMAND")]
     pub(crate) command: Vec<String>,

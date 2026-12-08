@@ -91,6 +91,11 @@ pub struct Mediator {
     withheld: HashSet<String>,
     /// The token buckets of the policy's rate limits.
     buckets: Buckets,
+    /// Decide and record everything, enforce nothing.
+    observe: bool,
+    /// `seq` of the last `tool_call` record written for the call being
+    /// decided.
+    last_call_seq: Option<u64>,
     /// The tool pins, unless `[pins] mode = "off"`.
     pins: Option<PinStore>,
     /// Tools the server last offered with a definition that is not approved.
@@ -212,6 +217,8 @@ impl Mediator {
             legacy_elicitation: false,
             withheld: HashSet::new(),
             buckets: Buckets::default(),
+            observe: false,
+            last_call_seq: None,
             pins,
             unapproved: HashMap::new(),
             first_sight: false,
@@ -228,6 +235,26 @@ impl Mediator {
             self.pins = Some(store);
         }
         self
+    }
+
+    /// Observe mode: evaluate the policy, the pins, the limits and the
+    /// scanners on everything and record what each would have done, and do
+    /// none of it. Every call is forwarded as the client sent it and every
+    /// result is passed on as the server sent it. Records written from
+    /// here on carry `"observe": true`.
+    ///
+    /// This is for building a policy from real traffic. It protects
+    /// nothing.
+    #[must_use]
+    pub fn observing(mut self) -> Self {
+        self.observe = true;
+        self.audit = self.audit.map(AuditLog::observing);
+        self
+    }
+
+    /// Whether this mediator is in observe mode.
+    pub(crate) fn is_observing(&self) -> bool {
+        self.observe
     }
 
     /// Whether tool definitions are being pinned.
@@ -300,7 +327,12 @@ impl Mediator {
             return Ok(None);
         };
         match audit.append(event) {
-            Ok(receipt) => Ok(Some(receipt.seq)),
+            Ok(receipt) => {
+                if matches!(event, Event::ToolCall { .. }) {
+                    self.last_call_seq = Some(receipt.seq);
+                }
+                Ok(Some(receipt.seq))
+            }
             Err(error) => {
                 tracing::error!(%error, "audit log unavailable; refusing the call");
                 Err(CallDecision::Block(blocked_result(
@@ -330,7 +362,35 @@ impl Mediator {
     /// Fails closed: if the decision cannot be written to the audit log, the
     /// call is blocked.
     pub(crate) fn decide_call(&mut self, call: CallInput<'_>) -> CallDecision {
-        self.decide(call).unwrap_or_else(|refusal| refusal)
+        self.last_call_seq = None;
+        let decision = self.decide(call).unwrap_or_else(|refusal| refusal);
+        if !self.observe {
+            return decision;
+        }
+        // Observing: whatever was decided has been recorded, and the call
+        // goes upstream as the client sent it.
+        match decision {
+            CallDecision::Forward { ticket, mrtr, .. } => CallDecision::Forward {
+                ticket,
+                arguments: None,
+                mrtr,
+            },
+            _ => CallDecision::Forward {
+                ticket: CallTicket {
+                    tool: printable(call.tool),
+                    call_seq: self.last_call_seq,
+                    forwarded_at: Instant::now(),
+                    approved: false,
+                    modern: call.modern,
+                    principal: self.principal(),
+                    raw_tool: call.tool.to_owned(),
+                    args_digest: String::new(),
+                    rules: Vec::new(),
+                },
+                arguments: None,
+                mrtr: None,
+            },
+        }
     }
 
     #[expect(
@@ -661,6 +721,12 @@ impl Mediator {
             ))?;
             approved = true;
         }
+        if decision == Decision::Ask && !approved && self.observe {
+            // Observing: nobody is asked. What would have been is recorded,
+            // and `decide_call` sends the call on.
+            self.log(&call_event(Decision::Ask, rules.clone(), Action::Asked))?;
+            return Ok(CallDecision::Block(CallToolResult::error(Vec::new())));
+        }
         if decision == Decision::Ask && !approved {
             // The prompt never shows a secret the scanner found, whatever
             // the policy does with the call itself.
@@ -929,11 +995,23 @@ impl Mediator {
     /// the state of an `input_required` round, and record the outcome. The
     /// result may be rewritten or replaced.
     pub(crate) fn finish_call(&mut self, ticket: CallTicket, result: &mut ServerResult) {
+        let outcome = if self.observe {
+            // What would have been done is done to a copy, and recorded.
+            let mut shadow = result.clone();
+            self.settle_result(&ticket, &mut shadow)
+        } else {
+            self.settle_result(&ticket, result)
+        };
+        let bytes = serde_json::to_vec(&*result).map_or(0, |json| json.len());
+        self.record_outcome(ticket, outcome, bytes);
+    }
+
+    fn settle_result(&mut self, ticket: &CallTicket, result: &mut ServerResult) -> Outcome {
         let source = format!(
             "the tool \"{}\" on the MCP server \"{}\"",
             ticket.tool, self.server
         );
-        let mut replacement = self.cap_result(&ticket, result);
+        let mut replacement = self.cap_result(ticket, result);
         let outcome = match &mut *result {
             // Already over the size cap and replaced below.
             _ if replacement.is_some() => Outcome::Result,
@@ -974,7 +1052,7 @@ impl Mediator {
                         }),
                     ));
                 } else {
-                    self.carry_upstream_round(&ticket, input_required);
+                    self.carry_upstream_round(ticket, input_required);
                 }
                 Outcome::InputRequired
             }
@@ -1010,8 +1088,7 @@ impl Mediator {
                 result.strip_result_type_for_legacy_peer();
             }
         }
-        let bytes = serde_json::to_vec(&*result).map_or(0, |json| json.len());
-        self.record_outcome(ticket, outcome, bytes);
+        outcome
     }
 
     /// Apply the size cap of the tool's `[[limit]]` blocks to a result: cut
@@ -1168,6 +1245,11 @@ impl Mediator {
             "the resource \"{name}\" on the MCP server \"{}\"",
             self.server
         );
+        if self.observe {
+            let report = self.scanner.scan_resource(&mut result.clone(), &source);
+            self.record_scan("resource", &name, None, &report);
+            return Ok(());
+        }
         let report = self.scanner.scan_resource(result, &source);
         self.record_scan("resource", &name, None, &report);
         self.withheld_if_blocked("resource", &name, &report)
@@ -1185,6 +1267,11 @@ impl Mediator {
             "the prompt \"{name}\" on the MCP server \"{}\"",
             self.server
         );
+        if self.observe {
+            let report = self.scanner.scan_prompt(&mut result.clone(), &source);
+            self.record_scan("prompt", &name, None, &report);
+            return Ok(());
+        }
         let report = self.scanner.scan_prompt(result, &source);
         self.record_scan("prompt", &name, None, &report);
         self.withheld_if_blocked("prompt", &name, &report)
@@ -1206,6 +1293,16 @@ impl Mediator {
     /// outright and the tools whose definitions scan as an injection, and
     /// record what was hidden.
     pub(crate) fn filter_tools(&mut self, result: &mut ListToolsResult, listing: Listing) {
+        if self.observe {
+            // The listing is looked at, pinned and recorded as usual, and
+            // passed on whole.
+            self.filter_listing(&mut result.clone(), listing);
+        } else {
+            self.filter_listing(result, listing);
+        }
+    }
+
+    fn filter_listing(&mut self, result: &mut ListToolsResult, listing: Listing) {
         let offered = result.tools.len();
         for tool in &result.tools {
             let compiled = ArgSchema::compile(&Value::Object((*tool.input_schema).clone()));
@@ -1359,6 +1456,7 @@ impl Mediator {
             }
             let target = format!("{}/{shown}", self.server);
             let consequence = match action {
+                _ if self.observe => "nothing is withheld (observe mode)",
                 "block" => "it is hidden and calls to it are refused",
                 "ask" => "every call to it needs approval",
                 _ => "nothing is withheld (`[pins] mode = \"warn\"`)",

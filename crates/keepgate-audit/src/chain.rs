@@ -12,7 +12,7 @@ pub const GENESIS: &str = "00000000000000000000000000000000000000000000000000000
 pub const RECORD_VERSION: u64 = 1;
 
 /// The fields every record has, which an event may not use.
-const ENVELOPE_FIELDS: [&str; 5] = ["v", "seq", "ts", "prev", "hash"];
+const ENVELOPE_FIELDS: [&str; 6] = ["v", "seq", "ts", "prev", "hash", "observe"];
 
 /// The position of a hash chain: the next sequence number and the hash of
 /// the last record. Pure state, no I/O; [`crate::AuditLog`] puts it on disk.
@@ -71,6 +71,18 @@ impl Chain {
         event: &Event,
         at: SystemTime,
     ) -> Result<(String, Receipt), serde_json::Error> {
+        self.seal_marked(event, at, false)
+    }
+
+    /// Like [`Chain::seal`]. With `observe`, the record also carries
+    /// `"observe": true`: it was written by a gateway that was deciding and
+    /// not enforcing, so what it says was done is what would have been.
+    pub fn seal_marked(
+        &mut self,
+        event: &Event,
+        at: SystemTime,
+        observe: bool,
+    ) -> Result<(String, Receipt), serde_json::Error> {
         let Value::Object(mut record) = serde_json::to_value(event)? else {
             unreachable!("every Event variant serialises as an object");
         };
@@ -84,6 +96,9 @@ impl Chain {
         record.insert("seq".to_owned(), self.next_seq.into());
         record.insert("ts".to_owned(), rfc3339_millis(at).into());
         record.insert("prev".to_owned(), self.head.clone().into());
+        if observe {
+            record.insert("observe".to_owned(), true.into());
+        }
 
         let hash = record_hash(&self.head, &record)?;
         record.insert("hash".to_owned(), hash.clone().into());

@@ -25,6 +25,8 @@ pub struct AuditLog {
     /// Records this process has written since its last checkpoint.
     since_checkpoint: u64,
     last_checkpoint: Instant,
+    /// Mark every record (but checkpoints) as written while observing.
+    observe: bool,
 }
 
 /// When checkpoints are written.
@@ -110,6 +112,7 @@ impl AuditLog {
             signer: None,
             since_checkpoint: 0,
             last_checkpoint: Instant::now(),
+            observe: false,
         };
         log.with_lock(|log| log.sync_with_file())?;
         Ok(log)
@@ -121,6 +124,16 @@ impl AuditLog {
     pub fn with_checkpoints(mut self, checkpoints: Checkpoints, signer: Option<Signer>) -> Self {
         self.checkpoints = Some(checkpoints);
         self.signer = signer;
+        self
+    }
+
+    /// Mark every record this handle writes with `"observe": true`: the
+    /// gateway is deciding and recording, and enforcing nothing, so a
+    /// record's `action` is what it would have done. Checkpoints are not
+    /// marked.
+    #[must_use]
+    pub fn observing(mut self) -> Self {
+        self.observe = true;
         self
     }
 
@@ -156,7 +169,8 @@ impl AuditLog {
         // Seal on a copy so that a failed write leaves the chain where the
         // file is.
         let mut chain = self.chain.clone();
-        let (mut line, receipt) = chain.seal(event, at)?;
+        let observe = self.observe && !matches!(event, Event::Checkpoint { .. });
+        let (mut line, receipt) = chain.seal_marked(event, at, observe)?;
         line.push('\n');
         // One write call per record: the file is in append mode, so the
         // record lands whole at the end.
@@ -313,6 +327,37 @@ mod tests {
             bytes: 10,
             upstream_ms: 1,
         }
+    }
+
+    #[test]
+    fn records_written_while_observing_say_so_and_the_chain_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(&result(0)).unwrap();
+        let mut log = log.observing();
+        log.append(&result(1)).unwrap();
+        log.checkpoint().unwrap();
+        drop(log);
+
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records[0].get("observe"), None);
+        assert_eq!(records[1]["observe"], true);
+        assert_eq!(records[2]["kind"], "checkpoint");
+        assert_eq!(
+            records[2].get("observe"),
+            None,
+            "a checkpoint is not marked"
+        );
+        // The mark is under the hash: removing it breaks the chain.
+        assert_eq!(verify_file(&path).unwrap().records, 3);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("\"observe\":true,", "")).unwrap();
+        assert!(verify_file(&path).is_err());
     }
 
     #[test]
