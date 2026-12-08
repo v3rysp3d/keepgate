@@ -23,10 +23,11 @@
 //!   (macOS), `%APPDATA%\Claude\claude_desktop_config.json` (Windows),
 //!   `~/.config/Claude/claude_desktop_config.json` (Linux); servers under
 //!   `mcpServers` with `command`, `args` and `env`.
-//! - Cursor, <https://cursor.com/docs/context/mcp>: `.cursor/mcp.json` in
-//!   the project and `~/.cursor/mcp.json`; servers under `mcpServers`;
-//!   stdio entries have `command`, `args`, `env` and `envFile`, remote ones
-//!   `url` and `headers`; `${env:NAME}` is expanded.
+//! - Cursor, <https://cursor.com/docs/context/mcp> (which redirected to
+//!   <https://docs.grok.com/build/agents-window/mcp> on that date):
+//!   `.cursor/mcp.json` in the project and `~/.cursor/mcp.json`; servers
+//!   under `mcpServers`; stdio entries have `command`, `args`, `env` and
+//!   `envFile`, remote ones `url` and `headers`; `${env:NAME}` is expanded.
 //! - VS Code,
 //!   <https://code.visualstudio.com/docs/copilot/reference/mcp-configuration>:
 //!   `.vscode/mcp.json` in the workspace; servers under `servers`, each

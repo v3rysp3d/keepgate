@@ -35,7 +35,7 @@ Read this before the feature list.
 | Secret redaction | Secrets in results are replaced with `[REDACTED:<kind>:<n>]` before the client sees them; a call whose arguments hold a secret is denied (or redacted, or asked about). Known values from named environment variables are matched exactly, including under base64, hex and percent-encoding. |
 | Audit log | JSON Lines, one record per decision, approval, scan finding and outcome, hash-chained, with optional signed checkpoints. `keepgate audit verify` detects any edit, deletion from the middle, reordering or duplication. |
 | Server environment | The server process gets an explicit list of environment variables (`PATH`, `HOME` and a few others by default) and nothing else from the client's environment. |
-| CLI | `run` (and `run --observe`), `init`, `doctor`, `policy check`, `policy explain`, `policy test`, `pins`, `approvals`, `scan`, `audit verify`. |
+| CLI | `run` (and `run --observe`), `init` (one server, or `--client` for every server in a client's configuration), `doctor` (and `doctor --client`), `policy check`, `policy explain`, `policy test`, `pins`, `approvals`, `scan`, `audit verify`. |
 
 **Transparency is tested, not asserted.** The official MCP conformance suite is run directly and through `keepgate run` on every pull request, for both protocol eras. Of the 96 scenarios in scope, 95 give identical results check by check; the one that differs is an unscored extension scenario where keepgate drops a request parameter the SDK's types do not model. [conformance/README.md](conformance/README.md) has the method, the tables and the limits. A second job plays scripted sessions to three published servers (the reference filesystem, everything and fetch servers) directly and through keepgate, and compares every message: of 69, all carry the same data, 61 with the protocol's own members in a different order and 8 with a whole number written back as a float (`1` as `1.0`). Tool schemas, arguments, structured content and `_meta` are forwarded byte for byte.
 
@@ -157,7 +157,48 @@ server
   warn the server is given the directory /home/me/project, and keepgate's policy file (keepgate.toml) is inside it. …
 ```
 
-It checks that the policy compiles and that some rule names the server, that the audit log verifies and can be written, that the state directory and the pin file are usable, that the server command exists, whether a runner (`npx`, `uvx`, …) names an exact version, what environment the server inherits, and whether a directory handed to the server contains keepgate's own files. With `--probe` it also starts the server and compares its tools with the pins. It changes nothing. It does not yet read client configurations to check that they route through keepgate.
+It checks that the policy compiles and that some rule names the server, that the audit log verifies and can be written, that the state directory and the pin file are usable, that the server command exists, whether a runner (`npx`, `uvx`, …) names an exact version, what environment the server inherits, and whether a directory handed to the server contains keepgate's own files. With `--probe` it also starts the server and compares its tools with the pins. It changes nothing.
+
+### Every server a client already has
+
+`keepgate init --client <name>` does the edit above for you, for each server in a client's configuration: `claude-code` (the project's `.mcp.json` and the user and local scopes in `~/.claude.json`), `claude-desktop`, `cursor` or `vscode`, or `--client-config FILE` for any JSON file with servers under `mcpServers` or `servers`. Without `--write` it only shows what it would do:
+
+```console
+$ keepgate init --client claude-code
+claude-code, project scope: /home/me/project/.mcp.json
+  `github` (stdio): would be put behind keepgate
+      - npx -y @modelcontextprotocol/server-github
+      + keepgate run --config /home/me/.config/keepgate/policies/github.toml --server github --inherit-env GITHUB_TOKEN -- npx -y @modelcontextprotocol/server-github
+      env: GITHUB_TOKEN (names only; passed on to the server with --inherit-env)
+      policy: /home/me/.config/keepgate/policies/github.toml (would be written from the server's tool list)
+  `db` (stdio): would be put behind keepgate
+      - npx -y some-db-server --api-key … postgres://…@db.example.com/prod?…
+      + keepgate run --config /home/me/.config/keepgate/policies/db.toml --server db -- npx -y some-db-server --api-key … postgres://…@db.example.com/prod?…
+      policy: /home/me/.config/keepgate/policies/db.toml (would be written from the server's tool list)
+  `sentry` (http): not covered: keepgate cannot stand in front of a server reached over the network until gateway mode, so its calls do not pass through keepgate
+Nothing was changed (a dry run). 2 server(s) would be put behind keepgate; run this again with --write. Each file is backed up first.
+```
+
+With `--write` it copies each file to `<file>.keepgate-backup-<time>`, starts each stdio server once to write it a starter policy like the one above (`--no-probe` skips that and writes a policy that asks about everything), and replaces the `command` and `args` of each entry, leaving every other byte of the file as it was. Each name in an entry's `env` is passed on with `--inherit-env`. A server already behind keepgate is left alone. Values of `env` and `headers` are never printed, and command lines are printed without the secrets in them.
+
+`keepgate init --client <name> --undo --write` puts the original entries back. The original command is what follows `--` in the entry, so this needs neither the backup nor anything keepgate stored.
+
+`keepgate doctor --client <name>` reports each server as routed through keepgate or not, and for the ones that are, checks that the policy exists and compiles, that the server's command can be found and that nothing in the entry's `env` is withheld. A stdio server that is not routed is a failure (exit 1); a missing or invalid policy exits 3; a remote server is a warning.
+
+```console
+$ keepgate doctor --client claude-code
+claude-code, project scope: /home/me/project/.mcp.json
+  ok   `github` (stdio) is routed through keepgate (/home/me/.cargo/bin/keepgate) as the server `github`
+  note `github` (stdio): approvals go through the client's own dialog only. …
+  ok   `github` (stdio): the policy /home/me/.config/keepgate/policies/github.toml exists and compiles
+  ok   `github` (stdio): the server command `npx` is /usr/bin/npx
+  warn `github` (stdio): `@modelcontextprotocol/server-github` is run without a pinned version, so the code behind the server can change between sessions
+  FAIL `db` (stdio) is NOT routed through keepgate: its calls are not checked or recorded. `keepgate init --client claude-code` shows the change that would route it
+  warn `sentry` (http) is not covered: keepgate cannot stand in front of a server reached over the network until gateway mode, so its calls do not pass through keepgate
+3 ok, 2 warning(s), 1 failure(s)
+```
+
+[docs/clients.md](docs/clients.md) has the files each client keeps its servers in, the steps for each client, and what has been tested in which.
 
 To try keepgate without a real server, the repository includes a small demo server and a policy for it:
 
@@ -303,7 +344,7 @@ The prompt is itself a way to attack the person, since a steered model chose the
 
 - A client can be set up to answer elicitations without a person (Claude Code has an `Elicitation` hook; headless runs cancel them). keepgate cannot tell. For anything that matters, list only `local`.
 - `local` trusts whatever can write to the state directory as you. Request ids are 128 random bits and are never sent to the client, so a model cannot name a pending request, but a tool that can list and write that directory can approve its own calls. Keep the state directory outside every path an agent's tools can write.
-- Which clients show an elicitation dialog, in which era, has been tested here only against the SDK's own client. A compatibility table for Claude Code, Claude Desktop, Codex and Cursor is still to do.
+- Which clients show an elicitation dialog has been tested in Claude Code only: an interactive session shows it, and `claude -p` cancels it at once, so a headless run needs `channels = ["local"]`. [docs/clients.md](docs/clients.md) has the table; Claude Desktop, Codex and Cursor are still to do.
 - Every prompt spends attention. A policy that asks too often trains people to click yes; the scorecard reports asks per 100 benign calls for that reason.
 
 ## Scanning
@@ -548,10 +589,10 @@ corpus/              attack and benign cases, one file each; a held-out set; oth
 
 In order. Each item lands with its tests.
 
-1. **Foundations.** Done: the official MCP conformance suite through the proxy, fidelity tests against real servers, an explicit environment allowlist for the server process. Still to do: try the approval mechanisms in each client, and the first contribution upstream.
+1. **Foundations.** Done: the official MCP conformance suite through the proxy, fidelity tests against real servers, an explicit environment allowlist for the server process. The approval mechanisms have been tried in Claude Code, interactive and headless ([docs/clients.md](docs/clients.md)). Still to do: the same in Claude Desktop, Cursor, Codex and the Agent SDK, and the first contribution upstream.
 2. **Policy and audit.** Done: path and URL validators, JSON Schema validation of arguments, `policy test` files, signed audit checkpoints.
 3. **Detection and measurement.** Done: text normaliser, secret detectors in both directions, injection rules, tool pinning, an evaluation harness and a scorecard in CI, a held-out set and two public corpora. Still to do: fuzz targets, the corpus to 300 cases, a fresh held-out set for the next revision of the rules, more of other people's corpora (MCPTox).
-4. **Human approval and polish.** Done: `ask` through elicitation in both protocol eras, with a local fallback; call rates and result size caps; `init` for one server; `doctor`; `--observe`. Still to do: concurrency caps, cost budgets and repeat detection; `init` and `doctor` reading client configurations (finding the servers in them, wrapping them, and checking that they are routed through keepgate); corpus cases for the limits; a policy generator from `--observe` logs.
+4. **Human approval and polish.** Done: `ask` through elicitation in both protocol eras, with a local fallback; call rates and result size caps; `init` for one server; `doctor`; `--observe`; `init` and `doctor` reading client configurations (finding the servers in them, wrapping them, undoing that, and checking that they are routed through keepgate) for Claude Code, Claude Desktop, Cursor and VS Code. Still to do: concurrency caps, cost budgets and repeat detection; corpus cases for the limits; a policy generator from `--observe` logs.
 5. **Gateway mode.** Several upstream servers behind one endpoint, Streamable HTTP, cross-server checks, the classifier stage.
 
 ## Exit codes
@@ -559,7 +600,7 @@ In order. Each item lands with its tests.
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | Failure (the server could not be started, a file could not be read, `doctor` found something that would stop a session) |
+| 1 | Failure (the server could not be started, a file could not be read, `doctor` found something that would stop a session, `doctor --client` found a stdio server that is not routed through keepgate, `init --client --write` could not wrap a server) |
 | 2 | Usage error |
 | 3 | The policy is invalid |
 | 4 | Audit verification failed |
