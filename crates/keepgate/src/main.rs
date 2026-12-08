@@ -4,6 +4,7 @@
 //! every diagnostic goes to standard error.
 
 mod cli;
+mod clients;
 mod commands;
 mod doctor;
 mod init;
@@ -16,7 +17,9 @@ mod exit {
     /// Something failed: the server could not be started, a file could not
     /// be read.
     pub(crate) const FAILURE: u8 = 1;
-    /// The policy is invalid. (Usage errors exit with 2, from clap.)
+    /// A usage error. Most come from clap, with the same code.
+    pub(crate) const USAGE: u8 = 2;
+    /// The policy is invalid.
     pub(crate) const POLICY: u8 = 3;
     /// The audit log did not verify.
     pub(crate) const AUDIT: u8 = 4;

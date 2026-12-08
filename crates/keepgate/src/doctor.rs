@@ -54,15 +54,16 @@ pub(crate) struct Finding {
     pub(crate) text: String,
 }
 
+/// Findings under headings, in the order they were made.
 #[derive(Debug, Default)]
-struct Report {
-    findings: Vec<(&'static str, Finding)>,
+pub(crate) struct Report {
+    findings: Vec<(String, Finding)>,
 }
 
 impl Report {
-    fn add(&mut self, section: &'static str, level: Level, text: impl Into<String>) {
+    pub(crate) fn add(&mut self, section: &str, level: Level, text: impl Into<String>) {
         self.findings.push((
-            section,
+            section.to_owned(),
             Finding {
                 level,
                 text: text.into(),
@@ -70,9 +71,37 @@ impl Report {
         ));
     }
 
-    fn extend(&mut self, section: &'static str, findings: Vec<Finding>) {
-        self.findings
-            .extend(findings.into_iter().map(|finding| (section, finding)));
+    pub(crate) fn extend(&mut self, section: &str, findings: Vec<Finding>) {
+        self.findings.extend(
+            findings
+                .into_iter()
+                .map(|finding| (section.to_owned(), finding)),
+        );
+    }
+
+    /// Print the findings and the count, and give the exit code: 3 if a
+    /// policy is invalid, 1 if anything failed, 0 otherwise.
+    pub(crate) fn finish(&self, invalid_policy: bool) -> u8 {
+        let mut section = "";
+        for (name, finding) in &self.findings {
+            if name != section {
+                section = name;
+                println!("{name}");
+            }
+            println!("  {} {}", finding.level, finding.text);
+        }
+        let (warnings, failures) = (self.count(Level::Warn), self.count(Level::Fail));
+        println!(
+            "{} ok, {warnings} warning(s), {failures} failure(s)",
+            self.count(Level::Ok)
+        );
+        if invalid_policy {
+            exit::POLICY
+        } else if failures > 0 {
+            exit::FAILURE
+        } else {
+            exit::SUCCESS
+        }
     }
 
     fn count(&self, level: Level) -> usize {
@@ -113,7 +142,7 @@ fn mode(_path: &Path) -> Option<u32> {
 }
 
 /// What the policy itself says that a person should know about.
-fn check_policy(config: &Config, server: &str) -> Vec<Finding> {
+pub(crate) fn check_policy(config: &Config, server: &str) -> Vec<Finding> {
     let policy = &config.policy;
     let defaults = policy.defaults();
     let mut out = Vec::new();
@@ -441,7 +470,7 @@ pub(crate) fn unpinned_package(command: &[String]) -> Option<String> {
 }
 
 /// Find a program the way the system would.
-fn resolve_program(program: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_program(program: &str) -> Option<PathBuf> {
     let direct = Path::new(program);
     if direct.components().count() > 1 {
         return direct.is_file().then(|| direct.to_owned());
@@ -548,6 +577,9 @@ fn check_command(
 }
 
 pub(crate) fn doctor(args: DoctorArgs) -> anyhow::Result<u8> {
+    if args.client.is_some() || args.client_config.is_some() {
+        return crate::clients::doctor(&args);
+    }
     let mut report = Report::default();
     let mut invalid_policy = false;
     let config = match &args.config {
@@ -690,26 +722,7 @@ pub(crate) fn doctor(args: DoctorArgs) -> anyhow::Result<u8> {
         );
     }
 
-    let mut section = "";
-    for (name, finding) in &report.findings {
-        if *name != section {
-            section = name;
-            println!("{name}");
-        }
-        println!("  {} {}", finding.level, finding.text);
-    }
-    let (warnings, failures) = (report.count(Level::Warn), report.count(Level::Fail));
-    println!(
-        "{} ok, {warnings} warning(s), {failures} failure(s)",
-        report.count(Level::Ok)
-    );
-    Ok(if invalid_policy {
-        exit::POLICY
-    } else if failures > 0 {
-        exit::FAILURE
-    } else {
-        exit::SUCCESS
-    })
+    Ok(report.finish(invalid_policy))
 }
 
 #[cfg(test)]

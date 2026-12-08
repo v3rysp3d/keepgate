@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///
 /// Hand-rolled to keep a date-time dependency out of a crate that needs
 /// exactly one format. Times before the Unix epoch are clamped to it.
-pub(crate) fn rfc3339_millis(time: SystemTime) -> String {
+pub fn rfc3339_millis(time: SystemTime) -> String {
     let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = since_epoch.as_secs();
     let millis = since_epoch.subsec_millis();

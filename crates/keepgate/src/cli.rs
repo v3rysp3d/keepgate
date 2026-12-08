@@ -18,18 +18,29 @@ pub(crate) enum Command {
     /// client that started keepgate, applies the policy to tool calls and
     /// tool listings, and writes the audit log.
     Run(RunArgs),
-    /// Write a starter policy for one server, from the tools it lists.
+    /// Write a starter policy for one server, from the tools it lists, or
+    /// put keepgate in front of every server in a client's configuration.
     ///
-    /// keepgate starts the server, asks for its tools, and writes a policy
-    /// that allows the ones whose names say they only read, asks about the
-    /// rest, and pins every definition as it was seen. Read the file
-    /// before using it: the tool list is the server's word about itself.
+    /// For one server (`init -- COMMAND`): keepgate starts the server, asks
+    /// for its tools, and writes a policy that allows the ones whose names
+    /// say they only read, asks about the rest, and pins every definition
+    /// as it was seen. Read the file before using it: the tool list is the
+    /// server's word about itself.
+    ///
+    /// For a client (`init --client NAME` or `--client-config FILE`):
+    /// keepgate lists the MCP servers in the client's configuration and
+    /// shows how each stdio server's entry would be rewritten to run
+    /// through `keepgate run`. Nothing is changed without --write, which
+    /// backs each file up first and writes a starter policy for each
+    /// server. --undo puts the original entries back.
     Init(InitArgs),
     /// Check an installation: the policy, the audit log, the state
-    /// directory and the server command.
+    /// directory and the server command; or, with --client, whether each
+    /// server in a client's configuration is routed through keepgate.
     ///
     /// Exits 0 if nothing would stop `keepgate run` or make it do other
-    /// than the policy says, 1 if something would, 3 if the policy is
+    /// than the policy says, 1 if something would (or, with --client, if a
+    /// stdio server is not routed through keepgate), 3 if a policy is
     /// invalid. Nothing is changed, and the server is started only with
     /// --probe.
     Doctor(DoctorArgs),
@@ -137,13 +148,104 @@ pub(crate) struct InitArgs {
     #[arg(long, default_value_t = 30, value_name = "SECONDS")]
     pub(crate) timeout: u64,
 
+    /// Read this client's MCP configuration instead of taking one server
+    /// command: list its servers and show how each stdio server would be
+    /// put behind keepgate.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "CLIENT",
+        conflicts_with_all = ["client_config", "server", "output", "force", "command"]
+    )]
+    pub(crate) client: Option<Client>,
+
+    /// Like --client, for one configuration file at this path: any JSON
+    /// file with servers under `mcpServers` or `servers`.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["server", "output", "force", "command"]
+    )]
+    pub(crate) client_config: Option<PathBuf>,
+
+    /// With --client: make the changes. Each file is backed up first, to
+    /// `<file>.keepgate-backup-<time>`.
+    #[arg(long, conflicts_with = "dry_run")]
+    pub(crate) write: bool,
+
+    /// With --client: put back the original entries of the servers that
+    /// run through keepgate (also a dry run without --write).
+    #[arg(long)]
+    pub(crate) undo: bool,
+
+    /// With --client: where the starter policies are written, one
+    /// `<server>.toml` each. A policy that is already there is kept.
+    #[arg(
+        long,
+        value_name = "DIR",
+        default_value = "~/.config/keepgate/policies"
+    )]
+    pub(crate) policy_dir: PathBuf,
+
+    /// With --client: only the servers with these names. Repeatable.
+    #[arg(long, value_name = "NAME", value_delimiter = ',')]
+    pub(crate) only: Vec<String>,
+
+    /// With --client --write: do not start the servers. Each policy then
+    /// asks a person about every tool, and nothing is pinned until the
+    /// first session.
+    #[arg(long)]
+    pub(crate) no_probe: bool,
+
+    /// With --client: the command the client will run keepgate by. Give a
+    /// full path for a client that does not start servers with your
+    /// shell's PATH.
+    #[arg(long, value_name = "COMMAND", default_value = "keepgate")]
+    pub(crate) keepgate_command: String,
+
     /// The server command and its arguments, after `--`.
-    #[arg(last = true, required = true, value_name = "COMMAND")]
+    #[arg(
+        last = true,
+        required_unless_present_any = ["client", "client_config"],
+        value_name = "COMMAND"
+    )]
     pub(crate) command: Vec<String>,
+}
+
+/// An MCP client whose configuration keepgate can read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Client {
+    /// Claude Code: `.mcp.json` here, and `~/.claude.json`.
+    ClaudeCode,
+    /// Claude Desktop: `claude_desktop_config.json`.
+    ClaudeDesktop,
+    /// Cursor: `.cursor/mcp.json` here and in the home directory.
+    Cursor,
+    /// VS Code: `.vscode/mcp.json` here.
+    Vscode,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct DoctorArgs {
+    /// Check this client's MCP configuration instead: say which of its
+    /// servers are routed through keepgate, and check the policy and the
+    /// server command of each one that is.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "CLIENT",
+        conflicts_with_all = ["client_config", "config", "server", "audit_log", "probe", "command"]
+    )]
+    pub(crate) client: Option<Client>,
+
+    /// Like --client, for one configuration file at this path.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["config", "server", "audit_log", "probe", "command"]
+    )]
+    pub(crate) client_config: Option<PathBuf>,
+
     /// Policy file.
     #[arg(long, short, env = "KEEPGATE_CONFIG", value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
@@ -265,6 +367,12 @@ pub(crate) struct RunArgs {
     /// real traffic. It protects nothing while it is on.
     #[arg(long)]
     pub(crate) observe: bool,
+
+    /// Written by `keepgate init --client` when the client's entry had no
+    /// `args` member, so that `--undo` puts the entry back exactly. It
+    /// changes nothing about the run.
+    #[arg(long, hide = true)]
+    pub(crate) init_bare: bool,
 
     /// The server command and its arguments, after `--`.
     #[arg(last = true, required = true, value_name = "COMMAND")]

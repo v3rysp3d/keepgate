@@ -52,6 +52,7 @@ pub use chain::{Chain, GENESIS, RECORD_VERSION, Receipt};
 pub use event::{Action, Event, Finding, Outcome};
 pub use log::{AuditError, AuditLog, Checkpoints};
 pub use sign::{KeyError, Signer, TrustedKey};
+pub use time::rfc3339_millis;
 pub use verify::{
     Verified, VerifyError, verify, verify_file, verify_file_with_key, verify_with_key,
 };

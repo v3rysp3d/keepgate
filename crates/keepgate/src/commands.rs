@@ -228,7 +228,7 @@ fn known_secrets(policy: &Policy) -> Vec<(String, String)> {
 /// Say on standard error which variables the server is not getting. Names
 /// only; a long list is cut short, since a shell's environment is mostly
 /// noise.
-fn report_environment(allowlist: &EnvAllowlist, withheld: &[String]) {
+pub(crate) fn report_environment(allowlist: &EnvAllowlist, withheld: &[String]) {
     const SHOWN: usize = 8;
     if withheld.is_empty() {
         return;
@@ -361,6 +361,16 @@ fn approvals(args: ApprovalsArgs) -> anyhow::Result<u8> {
 
 fn init(args: InitArgs) -> anyhow::Result<u8> {
     use crate::init::{is_plain_name, starter_policy};
+
+    if args.client.is_some() || args.client_config.is_some() {
+        return crate::clients::init(&args);
+    }
+    if args.write || args.undo || args.no_probe || !args.only.is_empty() {
+        eprintln!(
+            "keepgate: --write, --undo, --only and --no-probe go with --client or --client-config"
+        );
+        return Ok(exit::USAGE);
+    }
 
     // Everything that can be refused is refused before the server runs.
     if !args.dry_run && !args.force && args.output.exists() {
