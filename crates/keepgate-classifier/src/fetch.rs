@@ -34,15 +34,71 @@ pub enum Progress<'a> {
 /// Whether `base` is an address a model may be fetched from: `https`, or
 /// `http` on this machine (a mirror on the loopback interface, and the
 /// tests). Never a `file:` address or any other scheme `curl` knows.
+///
+/// The host is read out of the address and not looked for at its start:
+/// `http://127.0.0.1:80@evil.example/` begins with a loopback address and
+/// is a request to `evil.example`. An address with a user or a password
+/// in it is refused whatever its host, and so is one with a backslash or
+/// white space, which two readers of an address need not read alike.
 fn allowed(base: &str) -> bool {
-    let local = |host: &str| {
-        base.strip_prefix(host)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+    if base
+        .chars()
+        .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return false;
     };
-    base.starts_with("https://")
-        || local("http://127.0.0.1")
-        || local("http://localhost")
-        || local("http://[::1]")
+    // The authority: up to the path, the query or the fragment.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((inside, after)) = bracketed.split_once(']') else {
+            return false;
+        };
+        (inside, after)
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, &authority[authority.len() - port.len() - 1..]),
+            None => (authority, ""),
+        }
+    };
+    let port_is_one = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    if host.is_empty() || !port_is_one {
+        return false;
+    }
+    match scheme {
+        "https" => true,
+        "http" => matches!(host, "127.0.0.1" | "localhost" | "::1"),
+        _ => false,
+    }
+}
+
+/// Temporary files left by a fetch that was killed before it could clear
+/// up after itself: this crate's own names for them and nothing else,
+/// and the name itself, never what a link of that name points at.
+fn clear_stale(dir: &Path, pin: &ModelPin) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let ours = pin.files.iter().any(|file| {
+            name.strip_prefix('.')
+                .and_then(|rest| rest.strip_prefix(file.name))
+                .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".part"))
+        });
+        if ours {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// A file of our own making in `dir`, which nobody else can have put
@@ -136,6 +192,7 @@ pub fn fetch(
             ));
         }
     }
+    clear_stale(dir, pin);
     let states = pin.check(dir)?;
     for (file, state) in &states {
         if *state == FileState::Verified {
@@ -166,16 +223,18 @@ pub fn fetch(
         } else {
             curl.args(["--silent", "--show-error"]);
         }
-        // From an https address, nothing but https is spoken, whatever a
-        // redirect says. (The digest is what is relied on; this keeps
-        // the request itself off the clear, and `file:` and the rest of
-        // what curl can fetch out of it.)
-        let protocols = if url.starts_with("https://") {
+        // What curl may speak is what `allowed` let through and no
+        // more: https for an https address, http for one on this
+        // machine; and a redirect, from either, only to https. `file:`
+        // and the rest of what curl can fetch are out of it. (The digest
+        // is what is relied on; this keeps the request where it was
+        // meant to go.)
+        let protocol = if url.starts_with("https://") {
             "=https"
         } else {
-            "=http,https"
+            "=http"
         };
-        curl.args(["--proto", protocols, "--proto-redir", protocols]);
+        curl.args(["--proto", protocol, "--proto-redir", "=https"]);
         // More than the pinned size is not the pinned file: stop there.
         curl.arg("--max-filesize").arg(file.bytes.to_string());
         curl.arg("--").arg(&url);
@@ -374,6 +433,17 @@ mod tests {
             assert!(allowed(base), "{base}");
         }
         for base in [
+            "http://127.0.0.1:80@evil.example/",
+            "http://localhost@evil.example",
+            "https://user:pw@huggingface.co",
+            "https://huggingface.co@evil.example/x",
+            "http://127.0.0.1\\@evil.example/",
+            "http://127.0.0.1:80:90",
+            "http://127.0.0.1:x",
+            "http://[::1",
+            "http://[::1]evil.example",
+            "https:// huggingface.co",
+            "https://",
             "http://huggingface.co",
             "http://127.0.0.1.evil.example",
             "http://localhost.evil.example/",
@@ -447,6 +517,33 @@ mod tests {
         symlink(&target, &link).unwrap();
         let error = quiet(&base, &link).unwrap_err();
         assert!(error.to_string().contains("is a symbolic link"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_killed_fetch_left_behind_is_cleared_by_name() {
+        use std::os::unix::fs::symlink;
+        if !have_curl() {
+            return;
+        }
+        let base = serve(&[("config.json", "{}"), ("weights.bin", "abc")]);
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "untouched").unwrap();
+        let target = dir.path().join("models");
+        std::fs::create_dir(&target).unwrap();
+        // A half-written file of this version's naming, a link of such a
+        // name to somewhere else, and a file that only looks similar.
+        std::fs::write(target.join(".weights.bin.4242-1f.part"), "half").unwrap();
+        symlink(&elsewhere, target.join(".config.json.4242-20.part")).unwrap();
+        std::fs::write(target.join(".weights.bin.notes"), "mine").unwrap();
+        quiet(&base, &target).unwrap();
+        assert_eq!(
+            names(&target),
+            [".weights.bin.notes", "config.json", "weights.bin"]
+        );
+        // The link went, and what it pointed at did not.
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"untouched");
     }
 
     #[test]

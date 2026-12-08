@@ -49,6 +49,12 @@ pub struct Reading {
     /// How many windows of the text were not read, because reading them
     /// would have gone over the budget the caller gave.
     pub unread: usize,
+    /// What making this reading cost, in the units of
+    /// [`Classifier::window_cost`]. Nothing, for a reading that was
+    /// remembered and not made again. A caller that shares one budget
+    /// among several texts (the definitions of a tool listing) adds
+    /// these up.
+    pub cost: usize,
 }
 
 impl Reading {
@@ -86,6 +92,11 @@ pub trait Classifier: Send + Sync {
 
     /// Read `text`, in at most `max_windows` windows.
     fn classify(&self, text: &str, max_windows: usize) -> Result<Reading, ClassifierError>;
+
+    /// What reading one full window costs, in the units of
+    /// [`Reading::cost`]: a measure of time, in which a short text costs
+    /// less than a full window and more than nothing.
+    fn window_cost(&self) -> usize;
 }
 
 /// Where the windows of a text of `tokens` tokens are, for a model that
@@ -566,6 +577,7 @@ mod tests {
                 },
             ],
             unread: 0,
+            cost: 0,
         };
         assert_eq!(reading.score(), 0.97);
         assert_eq!(Reading::default().score(), 0.0);

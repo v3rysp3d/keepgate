@@ -48,6 +48,14 @@ pub const OVERLAP_TOKENS: usize = 64;
 /// with fewer tokens than they could hold, and is still bounded.
 pub const BYTES_PER_TOKEN: usize = 8;
 
+/// What one run of the model costs beyond its tokens, as a number of
+/// tokens. A run takes about 25 ms before it has read anything and about
+/// half a millisecond for each token, on the machine this was measured
+/// on, so a run of ten tokens costs what a run of sixty would by its
+/// tokens alone. A budget shared among many short texts has to count
+/// that, or a thousand tools of ten tokens are a thousand runs.
+pub const RUN_COST: usize = 48;
+
 /// The tokens of a window that are the text's own.
 const CONTENT: usize = WINDOW_TOKENS - 2;
 
@@ -215,7 +223,8 @@ impl LocalClassifier {
         at: usize,
         tokens: &dyn Fn(usize) -> Vec<Range<usize>>,
         out: &mut Vec<Window>,
-    ) -> Result<(), ClassifierError> {
+    ) -> Result<usize, ClassifierError> {
+        let mut cost = 0;
         let failed = |error: &dyn std::fmt::Display| ClassifierError(error.to_string());
         let prepared: Prepared = mask::prepare(part, &|folded| self.pieces(folded));
         let encoding = self
@@ -233,13 +242,30 @@ impl LocalClassifier {
             input.extend_from_slice(&ids[window.clone()]);
             input.push(self.end);
             let score = self.network.forward(&input).map_err(ClassifierError)?;
+            cost += input.len() + RUN_COST;
             let seen = prepared.original(bytes_of(&offsets[window], prepared.text.len()));
             out.push(Window {
                 range: at + seen.start.min(part.len())..at + seen.end.min(part.len()),
                 score,
             });
         }
-        Ok(())
+        Ok(cost)
+    }
+
+    /// The model's score for the first window of `text` exactly as it is
+    /// written, with nothing replaced. Not what the stage acts on: for
+    /// the tests that measure what the replacement of data changes.
+    #[doc(hidden)]
+    pub fn score_as_written(&self, text: &str) -> Result<f32, ClassifierError> {
+        let encoding = self
+            .tokenizer
+            .encode(text, false)
+            .map_err(|error| ClassifierError(error.to_string()))?;
+        let ids = encoding.get_ids();
+        let mut input = vec![self.start];
+        input.extend_from_slice(&ids[..ids.len().min(CONTENT)]);
+        input.push(self.end);
+        self.network.forward(&input).map_err(ClassifierError)
     }
 
     fn read(&self, text: &str, max_windows: usize) -> Result<Reading, ClassifierError> {
@@ -247,6 +273,7 @@ impl LocalClassifier {
             return Ok(Reading {
                 windows: Vec::new(),
                 unread: usize::from(!text.is_empty()),
+                cost: 0,
             });
         }
         let parts = parts(text, max_windows);
@@ -258,7 +285,7 @@ impl LocalClassifier {
         }) else {
             // The whole text is within what the budget could read.
             let unread = std::cell::Cell::new(0);
-            self.windows(
+            let cost = self.windows(
                 text,
                 0,
                 &|tokens| {
@@ -271,12 +298,13 @@ impl LocalClassifier {
             return Ok(Reading {
                 windows,
                 unread: unread.get(),
+                cost,
             });
         };
         // The start: as many windows as the budget leaves, one after
         // another from the first token.
         let run = CONTENT + (parts.head_windows - 1) * (CONTENT - OVERLAP_TOKENS);
-        self.windows(
+        let mut cost = self.windows(
             parts.head,
             0,
             &|tokens| plan_windows(tokens.min(run), CONTENT, OVERLAP_TOKENS, usize::MAX).windows,
@@ -284,7 +312,7 @@ impl LocalClassifier {
         )?;
         // The end: the last window's worth of its tokens.
         if !tail.is_empty() {
-            self.windows(
+            cost += self.windows(
                 tail,
                 from,
                 &|tokens| std::iter::once(tokens.saturating_sub(CONTENT)..tokens).collect(),
@@ -298,6 +326,7 @@ impl LocalClassifier {
         Ok(Reading {
             unread: text.len().saturating_sub(read).div_ceil(each).max(1),
             windows,
+            cost,
         })
     }
 }
@@ -312,6 +341,10 @@ fn bytes_of(offsets: &[(usize, usize)], len: usize) -> Range<usize> {
 impl Classifier for LocalClassifier {
     fn model(&self) -> &str {
         &self.name
+    }
+
+    fn window_cost(&self) -> usize {
+        WINDOW_TOKENS + RUN_COST
     }
 
     fn classify(&self, text: &str, max_windows: usize) -> Result<Reading, ClassifierError> {
@@ -331,7 +364,11 @@ impl Classifier for LocalClassifier {
         if let Ok(remembered) = remembered.lock()
             && let Some(reading) = remembered.readings.get(&key)
         {
-            return Ok(reading.clone());
+            // Remembered, and so free this time.
+            return Ok(Reading {
+                cost: 0,
+                ..reading.clone()
+            });
         }
         let reading = self.read(text, max_windows)?;
         if let Ok(mut remembered) = remembered.lock()

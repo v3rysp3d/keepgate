@@ -2104,6 +2104,8 @@ impl Mediator {
             // in turn would let an honest definition listed after a
             // poisoned one clear the name, and both would be passed on.
             let mut poisoned: HashSet<&str> = HashSet::new();
+            // One listing, one budget of the classifier's time.
+            self.scanner.begin_listing();
             for tool in &result.tools {
                 let (hide, report) = self.scanner.scan_definition(tool);
                 if hide {
@@ -2181,6 +2183,7 @@ impl Mediator {
             return;
         }
         let scans = self.scanner.scans_definitions();
+        self.scanner.begin_listing();
         let pinnable: Vec<&Tool> = tools
             .iter()
             .filter(|tool| !(scans && self.scanner.scan_definition(tool).0))

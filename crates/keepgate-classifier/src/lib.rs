@@ -83,5 +83,5 @@ mod network;
 mod pin;
 
 pub use fetch::{Progress, fetch};
-pub use model::{BYTES_PER_TOKEN, LocalClassifier, OVERLAP_TOKENS, WINDOW_TOKENS};
+pub use model::{BYTES_PER_TOKEN, LocalClassifier, OVERLAP_TOKENS, RUN_COST, WINDOW_TOKENS};
 pub use pin::{FileState, MODEL, ModelError, ModelPin, PinnedFile, default_root};
