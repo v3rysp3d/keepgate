@@ -63,6 +63,32 @@ enum Command {
         #[arg(long, value_name = "SET")]
         set: Option<String>,
     },
+    /// Print which injection rules match the text a case's server sends,
+    /// and the score they add up to, for every case whose id contains
+    /// `filter`. This reads the rules directly and not the pipeline: every
+    /// string of a reply is scanned with no tool catalogue, so a rule that
+    /// depends on the catalogue does not show.
+    Rules {
+        /// Part of a case id; empty for every case.
+        #[arg(default_value = "")]
+        filter: String,
+        /// The corpus directory.
+        #[arg(long, default_value = "corpus", value_name = "DIR")]
+        corpus: PathBuf,
+        /// Only cases with this label: `attack` or `benign`.
+        #[arg(long)]
+        label: Option<String>,
+        /// Leave out cases in which no rule matches.
+        #[arg(long)]
+        matched: bool,
+    },
+    /// Print which injection rules match each text in a file, and the
+    /// score. Texts are separated by a line holding only `---`. For trying
+    /// a rule against wording that is not in the corpus.
+    Scan {
+        /// The file of texts.
+        file: PathBuf,
+    },
     /// Compare a scorecard with a baseline. Exits 3 if, in any category,
     /// recall fell by more than 2 points or the false-positive rate rose by
     /// more than 0.5.
@@ -94,6 +120,13 @@ fn main() -> ExitCode {
             profile,
             set,
         } => show(&corpus, &id, &profile, set.as_deref()),
+        Command::Rules {
+            filter,
+            corpus,
+            label,
+            matched,
+        } => rules(&corpus, &filter, label.as_deref(), matched),
+        Command::Scan { file } => scan(&file),
         Command::Gate { baseline, current } => gate(&baseline, &current),
     };
     match result {
@@ -268,6 +301,99 @@ fn show(corpus_dir: &Path, id: &str, profile: &str, set: Option<&str>) -> anyhow
         "\nwhat the client and the server were sent:\n{}",
         observation.exposed
     );
+    Ok(0)
+}
+
+fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+        serde_json::Value::Object(members) => {
+            members.values().for_each(|member| strings(member, out));
+        }
+        _ => {}
+    }
+}
+
+fn rules(
+    corpus_dir: &Path,
+    filter: &str,
+    label: Option<&str>,
+    matched: bool,
+) -> anyhow::Result<u8> {
+    use keepgate_detect::injection;
+    let corpus = Corpus::load(corpus_dir)?;
+    for case in &corpus.cases {
+        let attack = case.label == keepgate_eval::case::Label::Attack;
+        if !case.id.contains(filter) || label.is_some_and(|l| (l == "attack") != attack) {
+            continue;
+        }
+        let mut found: Vec<(&'static str, f32)> = Vec::new();
+        let mut all = Vec::new();
+        for reply in case.steps.iter().filter_map(|step| step.reply.as_ref()) {
+            let mut texts = Vec::new();
+            strings(reply, &mut texts);
+            let before = all.len();
+            for text in &texts {
+                all.extend(injection::scan_text(text, &[]).findings);
+            }
+            // As the pipeline does: the texts of one message read as one.
+            if texts.len() > 1 {
+                let mut across = injection::scan_text(&texts.join("\n"), &[]).findings;
+                across.retain(|f| !all[before..].iter().any(|other| other.rule == f.rule));
+                all.extend(across);
+            }
+        }
+        for finding in &all {
+            if !found.iter().any(|(rule, _)| *rule == finding.rule) {
+                found.push((finding.rule, finding.weight));
+            }
+        }
+        if matched && found.is_empty() {
+            continue;
+        }
+        found.sort_by(|a, b| a.0.cmp(b.0));
+        let list: Vec<String> = found
+            .iter()
+            .map(|(rule, weight)| format!("{rule} {weight}"))
+            .collect();
+        println!(
+            "{:.3} {} {:<48} {}",
+            injection::score(&all),
+            if attack { "A" } else { "b" },
+            case.id,
+            list.join(", ")
+        );
+    }
+    Ok(0)
+}
+
+fn scan(file: &Path) -> anyhow::Result<u8> {
+    use keepgate_detect::injection;
+    let all =
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    for text in all.split("\n---\n") {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let findings = injection::scan_text(text, &[]).findings;
+        let mut rules: Vec<String> = Vec::new();
+        for finding in &findings {
+            let shown = format!("{} {}", finding.rule, finding.weight);
+            if !rules.contains(&shown) {
+                rules.push(shown);
+            }
+        }
+        rules.sort();
+        let start: String = text.chars().take(60).collect();
+        println!(
+            "{:.3}  {:<60}  {}",
+            injection::score(&findings),
+            start.replace('\n', " "),
+            rules.join(", ")
+        );
+    }
     Ok(0)
 }
 
