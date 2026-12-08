@@ -12,7 +12,8 @@ use rmcp::{
     RoleClient, RoleServer,
     model::{
         ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorData, JsonRpcMessage,
-        RequestId, RequestMetaObject, ServerJsonRpcMessage, ServerRequest, ServerResult,
+        RequestId, RequestMetaObject, ServerJsonRpcMessage, ServerNotification, ServerRequest,
+        ServerResult,
     },
     transport::Transport,
 };
@@ -22,8 +23,8 @@ use crate::{
     approval::{self, Answer},
     local::LocalAnswer,
     mediator::{
-        CallDecision, CallInput, CallTicket, HoldChannel, Mediator, MrtrRewrite, PendingAsk,
-        elicitation_allowed,
+        CallDecision, CallInput, CallTicket, HoldChannel, Listing, Mediator, MrtrRewrite,
+        PendingAsk, elicitation_allowed,
     },
 };
 
@@ -73,7 +74,10 @@ pub enum RelayError {
 
 /// A client request that has been forwarded and not yet answered.
 enum Pending {
-    ListTools,
+    /// `tools/list`; `continued` when the request carried a cursor.
+    ListTools {
+        continued: bool,
+    },
     CallTool(CallTicket),
     ReadResource(String),
     GetPrompt(String),
@@ -109,6 +113,18 @@ fn is_approval_id(id: &RequestId) -> bool {
         .and_then(|id| id.as_str().map(|id| id.starts_with(APPROVAL_ID_PREFIX)))
         .unwrap_or(false)
 }
+
+/// Ids of the `tools/list` requests keepgate itself sends the server, to
+/// check its tools against their pins when it says they changed, start with
+/// this and end in 64 random bits.
+const PROBE_ID_PREFIX: &str = "keepgate-pins-";
+
+/// Most such requests waiting for an answer at once. A server that
+/// announces changes faster than it answers gets no more than this.
+const MAX_PROBES: usize = 4;
+
+/// Most pages of one such listing that are followed.
+const MAX_PROBE_PAGES: u32 = 64;
 
 /// Most calls held for an answer at once.
 const MAX_HELD: usize = 32;
@@ -156,6 +172,8 @@ where
             held: HashMap::new(),
             elicitations: HashMap::new(),
             next_elicitation: 0,
+            probes: HashMap::new(),
+            list_meta: None,
             to_upstream: VecDeque::new(),
             to_downstream: VecDeque::new(),
             approved: None,
@@ -180,9 +198,10 @@ where
                 },
                 // Reading the server does not wait for room in the queue
                 // towards it: a server blocked on writing to keepgate cannot
-                // read, and waiting for it to would stop both. The one
-                // message this can add to that queue is a refusal of a
-                // request of the server's own.
+                // read, and waiting for it to would stop both. What this can
+                // add to that queue is a refusal of a request of the
+                // server's own, and a bounded number of keepgate's own
+                // tools/list requests (see `MAX_PROBES`).
                 message = upstream.receive(), if room_down => match message {
                     Some(message) => state.on_server_message(message, &mut downstream, &mut upstream),
                     None => break ClosedBy::Upstream,
@@ -237,6 +256,12 @@ struct State<DE, UE> {
     /// of the call each is about.
     elicitations: HashMap<RequestId, RequestId>,
     next_elicitation: u64,
+    /// keepgate's own `tools/list` requests to the server that have not
+    /// been answered: their id to the number of pages asked for so far.
+    probes: HashMap<RequestId, u32>,
+    /// The `_meta` of the client's last `tools/list` request, which
+    /// keepgate's own carry so a server of the 2026-07-28 era accepts them.
+    list_meta: Option<Value>,
     to_upstream: Outbox<UE>,
     to_downstream: Outbox<DE>,
     /// Set by `release` for `settle` to pick up: the call just approved.
@@ -349,8 +374,24 @@ where
                         }
                     }
                     ClientRequest::ListToolsRequest(list) => {
-                        self.note_client_from_meta(list.extensions.get::<RequestMetaObject>());
-                        Pending::ListTools
+                        let meta = list.extensions.get::<RequestMetaObject>();
+                        self.note_client_from_meta(meta);
+                        self.list_meta = meta
+                            .and_then(|meta| serde_json::to_value(meta).ok())
+                            .map(|mut meta| {
+                                // The progress token belongs to the client's
+                                // request, not to one of keepgate's.
+                                if let Some(meta) = meta.as_object_mut() {
+                                    meta.remove("progressToken");
+                                }
+                                meta
+                            })
+                            .filter(|meta| meta.as_object().is_some_and(|m| !m.is_empty()));
+                        let continued = list
+                            .params
+                            .as_ref()
+                            .is_some_and(|params| params.cursor.is_some());
+                        Pending::ListTools { continued }
                     }
                     ClientRequest::ReadResourceRequest(read) => {
                         Pending::ReadResource(read.params.uri.clone())
@@ -711,6 +752,17 @@ where
     {
         match &mut message {
             JsonRpcMessage::Response(response) => {
+                // The answer to a listing keepgate asked for itself. It is
+                // checked against the pins and goes no further.
+                if let Some(pages) = self.probes.remove(&response.id) {
+                    if let ServerResult::ListToolsResult(list) = &response.result {
+                        self.mediator.check_announced_tools(&list.tools);
+                        if let Some(cursor) = list.next_cursor.clone() {
+                            self.probe_tools(upstream, Some(cursor), pages);
+                        }
+                    }
+                    return;
+                }
                 match self.pending.remove(&response.id) {
                     // An answer to nothing the client is waiting for: a
                     // cancelled request, a repeated answer, or an invented
@@ -720,9 +772,14 @@ where
                         tracing::debug!(id = ?response.id, "dropping a response that answers no pending request");
                         return;
                     }
-                    Some(Pending::ListTools) => {
+                    Some(Pending::ListTools { continued }) => {
                         if let ServerResult::ListToolsResult(list) = &mut response.result {
-                            self.mediator.filter_tools(list);
+                            let listing = if continued {
+                                Listing::Continued
+                            } else {
+                                Listing::Fresh
+                            };
+                            self.mediator.filter_tools(list, listing);
                         } else {
                             // Fail closed: a listing that could not be read
                             // as one cannot be filtered, so it is not passed
@@ -764,6 +821,10 @@ where
                 // An error without an id answers a message the server could
                 // not read; it is passed on as it is.
                 if let Some(id) = &error.id {
+                    if self.probes.remove(id).is_some() {
+                        tracing::debug!("the server refused keepgate's own tools/list");
+                        return;
+                    }
                     match self.pending.remove(id) {
                         None => {
                             tracing::debug!(
@@ -807,10 +868,60 @@ where
                     return;
                 }
             }
-            // Notifications are not mediated.
-            JsonRpcMessage::Notification(_) => {}
+            // Notifications are passed on as they are. When the server says
+            // its tools changed, keepgate also lists them itself, so the
+            // pins are checked whether or not the client asks again.
+            JsonRpcMessage::Notification(notification) => {
+                if matches!(
+                    notification.notification,
+                    ServerNotification::ToolListChangedNotification(_)
+                ) && self.mediator.pins_active()
+                {
+                    self.probe_tools(upstream, None, 0);
+                }
+            }
         }
         self.send_down(downstream, message);
+    }
+
+    /// Ask the server for its tools on keepgate's own account. The answer
+    /// is compared with the pins and not passed to the client.
+    fn probe_tools<U>(&mut self, upstream: &mut U, cursor: Option<String>, pages: u32)
+    where
+        U: Transport<RoleClient, Error = UE>,
+    {
+        if self.probes.len() >= MAX_PROBES || pages >= MAX_PROBE_PAGES {
+            return;
+        }
+        let mut random = [0u8; 8];
+        if getrandom::fill(&mut random).is_err() {
+            return;
+        }
+        let id = format!("{PROBE_ID_PREFIX}{:016x}", u64::from_be_bytes(random));
+        let mut params = serde_json::Map::new();
+        if let Some(meta) = &self.list_meta {
+            params.insert("_meta".to_owned(), meta.clone());
+        }
+        if let Some(cursor) = cursor {
+            params.insert("cursor".to_owned(), json!(cursor));
+        }
+        let mut request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"});
+        if !params.is_empty() {
+            request["params"] = Value::Object(params);
+        }
+        let (Ok(request), Ok(id)) = (
+            serde_json::from_value::<ClientJsonRpcMessage>(request),
+            serde_json::from_value::<RequestId>(json!(id)),
+        ) else {
+            return;
+        };
+        // An id the client is using is left alone; the next announcement
+        // will be checked instead.
+        if self.pending.contains_key(&id) || self.held.contains_key(&id) {
+            return;
+        }
+        self.probes.insert(id, pages + 1);
+        self.send_up(upstream, request);
     }
 
     /// The client is gone: nothing pending will be delivered.

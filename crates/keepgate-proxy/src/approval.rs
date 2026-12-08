@@ -440,7 +440,7 @@ const MAX_SHOWN_ARGUMENTS: usize = 12;
 
 /// Text made safe to put in front of a person: one line, no control,
 /// invisible or direction-changing characters, capped in length.
-pub(crate) fn printable(text: &str, max_chars: usize) -> String {
+pub fn printable(text: &str, max_chars: usize) -> String {
     let mut out: String = text
         .chars()
         .take(max_chars)

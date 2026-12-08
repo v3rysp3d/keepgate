@@ -7,13 +7,21 @@ use std::{
 use anyhow::Context as _;
 use keepgate_audit::{AuditLog, Checkpoints, Signer, TrustedKey};
 use keepgate_core::{Decision, ToolCall};
-use keepgate_policy::{ApprovalChannel, AuditSettings, Config, EnvAllowlist, Policy, PolicyError};
-use keepgate_proxy::{LocalAnswer, LocalApprovals, LocalError, Mediator};
+use keepgate_policy::{
+    ApprovalChannel, AuditSettings, Config, EnvAllowlist, PinChange, PinMode, Policy, PolicyError,
+};
+use keepgate_proxy::{
+    LocalAnswer, LocalApprovals, LocalError, Mediator, PinError, PinStore, describe_change,
+    printable,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    cli::{ApprovalsArgs, ApprovalsCommand, AuditCommand, Cli, Command, PolicyCommand, RunArgs},
+    cli::{
+        ApprovalsArgs, ApprovalsCommand, AuditCommand, Cli, Command, PinsArgs, PinsCommand,
+        PolicyCommand, RunArgs,
+    },
     exit,
 };
 
@@ -29,6 +37,7 @@ pub(crate) fn dispatch(cli: Cli) -> u8 {
             key_file,
         }) => audit_verify(&path, public_key.as_deref(), key_file.as_deref()),
         Command::Approvals(args) => approvals(args),
+        Command::Pins(args) => pins(args),
         Command::Scan {
             file,
             generic_secrets,
@@ -115,12 +124,37 @@ fn run(args: RunArgs) -> anyhow::Result<u8> {
         }
     };
     let known_secrets = known_secrets(&policy);
+    let state = state_dir(args.state_dir, configured_state);
+    // Tool pins must outlive the session to be worth anything, so a state
+    // directory that cannot hold them stops the start.
+    let pin_store = if policy.pins().mode == PinMode::Off {
+        None
+    } else {
+        let opened = PinStore::open(&state).and_then(|mut store| {
+            store.check_writable()?;
+            Ok(store)
+        });
+        match opened {
+            Ok(store) => Some(store),
+            Err(error) => {
+                eprintln!(
+                    "keepgate: not starting the server: tool pins cannot be kept ({error}). \
+                     Point --state-dir or `[state] dir` at a directory keepgate can write, or \
+                     set `[pins] mode = \"off\"`"
+                );
+                return Ok(exit::FAILURE);
+            }
+        }
+    };
     let local = policy
         .approvals()
         .channels
         .contains(&ApprovalChannel::Local)
-        .then(|| LocalApprovals::new(&state_dir(args.state_dir, configured_state)));
+        .then(|| LocalApprovals::new(&state));
     let mut mediator = Mediator::new(args.server, policy, audit).with_known_secrets(known_secrets);
+    if let Some(store) = pin_store {
+        mediator = mediator.with_pin_store(store);
+    }
     if let Some(local) = local {
         eprintln!(
             "keepgate: calls that need approval and cannot be asked about through the client \
@@ -308,6 +342,181 @@ fn approvals(args: ApprovalsArgs) -> anyhow::Result<u8> {
     }
 }
 
+/// Split `SERVER` or `SERVER/TOOL`.
+fn pin_target(target: &str) -> (&str, Option<&str>) {
+    match target.split_once('/') {
+        Some((server, tool)) => (server, Some(tool)),
+        None => (target, None),
+    }
+}
+
+/// The first twelve hex digits of a `sha256:` digest: enough to tell two
+/// definitions apart and to give to `pins approve --hash`.
+fn short_hash(digest: &str) -> &str {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    hex.get(..12).unwrap_or(hex)
+}
+
+/// Longest server or tool name printed whole.
+const SHOWN_NAME: usize = 128;
+
+fn pins(args: PinsArgs) -> anyhow::Result<u8> {
+    let (configured, audit_path) = match &args.config {
+        Some(path) => match Config::load(path) {
+            Ok(config) => (config.state.dir, config.audit.path),
+            Err(error) => return Ok(policy_failure(path, &error)),
+        },
+        None => (None, None),
+    };
+    let dir = state_dir(args.state_dir, configured);
+    let mut store = PinStore::open(&dir)?;
+    let selected = |target: &Option<String>, server: &str, tool: &str| match target.as_deref() {
+        None => true,
+        Some(target) => {
+            let (wanted_server, wanted_tool) = pin_target(target);
+            wanted_server == server && wanted_tool.is_none_or(|wanted| wanted == tool)
+        }
+    };
+    let name = |server: &str, tool: &str| {
+        format!(
+            "{}/{}",
+            printable(server, SHOWN_NAME),
+            printable(tool, SHOWN_NAME)
+        )
+    };
+    match args.command.unwrap_or(PinsCommand::List { target: None }) {
+        PinsCommand::List { target } => {
+            let (mut pinned, mut waiting) = (0usize, 0usize);
+            for (server, tool, entry) in store.entries() {
+                if !selected(&target, server, tool) {
+                    continue;
+                }
+                if entry.is_approved() {
+                    pinned += 1;
+                } else {
+                    waiting += 1;
+                }
+                let approved = entry
+                    .pinned
+                    .as_ref()
+                    .map_or("-", |recorded| short_hash(&recorded.hash));
+                let offered = entry
+                    .pending
+                    .as_ref()
+                    .map(|recorded| format!("  offered {}", short_hash(&recorded.hash)))
+                    .unwrap_or_default();
+                println!(
+                    "{:<8} {}  approved {approved}{offered}",
+                    entry.status(),
+                    name(server, tool)
+                );
+            }
+            println!(
+                "{pinned} pinned, {waiting} waiting for approval, in {}",
+                dir.join(keepgate_proxy::PINS_FILE).display()
+            );
+            if waiting > 0 {
+                println!("See what changed with `keepgate pins diff`.");
+            }
+            Ok(exit::SUCCESS)
+        }
+        PinsCommand::Diff { target } => {
+            let mut shown = 0usize;
+            for (server, tool, entry) in store.entries() {
+                let Some(pending) = entry
+                    .pending
+                    .as_ref()
+                    .filter(|_| selected(&target, server, tool))
+                else {
+                    continue;
+                };
+                shown += 1;
+                let target = name(server, tool);
+                match &entry.pinned {
+                    Some(pinned) => println!(
+                        "{target}: CHANGED (approved {}, offered {})",
+                        short_hash(&pinned.hash),
+                        short_hash(&pending.hash)
+                    ),
+                    None => println!(
+                        "{target}: NEW, never approved (offered {})",
+                        short_hash(&pending.hash)
+                    ),
+                }
+                print!("{}", describe_change(entry));
+                println!(
+                    "  accept: keepgate pins approve {target} --hash {}",
+                    short_hash(&pending.hash)
+                );
+            }
+            if shown == 0 {
+                println!("nothing is waiting for approval in {}", dir.display());
+            }
+            Ok(exit::SUCCESS)
+        }
+        PinsCommand::Approve { target, hash } => {
+            let (server, tool) = pin_target(&target);
+            let approved = match store.approve(server, tool, hash.as_deref()) {
+                Ok(approved) => approved,
+                Err(error @ (PinError::NothingPending(_) | PinError::HashMismatch { .. })) => {
+                    eprintln!("keepgate: {error}");
+                    return Ok(exit::FAILURE);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            // The approval is part of the record, when there is a log to
+            // put it in.
+            let mut log = match audit_path {
+                Some(path) => Some(
+                    AuditLog::open(expand_home(&path))
+                        .context("the pins were approved, but the audit log could not be opened")?,
+                ),
+                None => None,
+            };
+            for one in &approved {
+                let was = one
+                    .previous
+                    .as_deref()
+                    .map(|previous| format!(" (was {})", short_hash(previous)))
+                    .unwrap_or_default();
+                println!(
+                    "approved {} {}{was}",
+                    name(&one.server, &one.tool),
+                    short_hash(&one.hash)
+                );
+                if let Some(log) = log.as_mut() {
+                    log.append(&keepgate_audit::Event::Pin {
+                        server: one.server.clone(),
+                        tool: printable(&one.tool, SHOWN_NAME),
+                        event: "approved".to_owned(),
+                        definition: one.hash.clone(),
+                        pinned: one.previous.clone(),
+                        action: "approve".to_owned(),
+                        policy: None,
+                    })
+                    .context("the pins were approved, but the audit log could not be written")?;
+                }
+            }
+            if log.is_none() {
+                println!(
+                    "(not recorded in an audit log: pass --config to name the policy whose log \
+                     should hold it)"
+                );
+            }
+            Ok(exit::SUCCESS)
+        }
+        PinsCommand::Forget { target } => {
+            let (server, tool) = pin_target(&target);
+            let removed = store.forget(server, tool)?;
+            println!(
+                "forgot {removed} pin(s) under {}",
+                printable(&target, SHOWN_NAME)
+            );
+            Ok(exit::SUCCESS)
+        }
+    }
+}
+
 fn scan(file: Option<&Path>, generic_secrets: bool) -> anyhow::Result<u8> {
     use std::io::Read as _;
 
@@ -403,6 +612,33 @@ fn policy_check(path: &Path) -> anyhow::Result<u8> {
                 channels.join(", then "),
                 defaults.approval_ttl.as_secs()
             );
+            let pins = policy.pins();
+            println!(
+                "  pins:     {}",
+                match (pins.mode, pins.on_change) {
+                    (PinMode::Off, _) => "off (tool definitions are not compared)".to_owned(),
+                    (PinMode::Warn, _) =>
+                        "warn (a changed definition is recorded, not withheld)".to_owned(),
+                    (PinMode::Enforce, change) => format!(
+                        "enforce: a changed or new tool {}; {}",
+                        match change {
+                            PinChange::Block => "is hidden and refused until approved",
+                            PinChange::Ask => "needs approval for every call",
+                        },
+                        match pins.on_first_seen {
+                            keepgate_policy::FirstSeen::Trust =>
+                                "a server's tools are pinned the first time it is seen",
+                            keepgate_policy::FirstSeen::Ask => "nothing is trusted on first sight",
+                        }
+                    ),
+                }
+            );
+            if policy.limits().is_empty() {
+                println!("  limits:   none");
+            }
+            for limit in policy.limits() {
+                println!("  limit {}: {}", limit.id, limit.describe());
+            }
             println!("  policy:   {}", policy.hash());
             for upstream in &config.upstreams {
                 let env = match &upstream.inherit_env {
@@ -556,6 +792,11 @@ fn explain(policy: &Policy, call: &CallSpec) -> String {
                 keepgate_policy::AskFallback::Allow => "allow",
             }
         );
+    }
+    if verdict.decision != Decision::Deny {
+        for limit in policy.limits_for(&call.server, &call.tool) {
+            let _ = writeln!(out, "limit {}: {}", limit.id, limit.describe());
+        }
     }
     if policy.is_denied_outright(&call.server, &call.tool) {
         let _ = writeln!(

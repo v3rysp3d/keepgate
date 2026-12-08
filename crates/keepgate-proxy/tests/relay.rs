@@ -335,6 +335,16 @@ async fn every_decision_and_outcome_is_in_the_audit_log() {
         .collect();
     assert_eq!(verified.records, records.len() as u64);
 
+    // The listing was the first sight of this server: each tool it offered
+    // was pinned, and the pins are recorded before the listing is.
+    let (pins, records): (Vec<Value>, Vec<Value>) = records
+        .into_iter()
+        .partition(|record| record["kind"] == "pin");
+    assert_eq!(pins.len(), 5);
+    assert!(pins.iter().all(|pin| pin["event"] == "pinned"
+        && pin["action"] == "pin"
+        && pin["definition"].as_str().unwrap().starts_with("sha256:")));
+
     let summary: Vec<(&str, &str, &str)> = records
         .iter()
         .map(|record| {

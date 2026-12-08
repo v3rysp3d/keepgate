@@ -29,6 +29,11 @@ pub(crate) enum Command {
     ///
     /// With no subcommand, lists what is waiting.
     Approvals(ApprovalsArgs),
+    /// Review the tool definitions keepgate has pinned, and accept the ones
+    /// a server has changed.
+    ///
+    /// With no subcommand, lists every pinned tool.
+    Pins(PinsArgs),
     /// Run the injection and secret detectors over a text and print what
     /// they find. Reads FILE, or standard input.
     ///
@@ -85,6 +90,62 @@ pub(crate) enum ApprovalsCommand {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct PinsArgs {
+    /// Policy file, to find the state directory from its `[state]` section
+    /// and the audit log an approval is recorded in.
+    #[arg(
+        long,
+        short,
+        env = "KEEPGATE_CONFIG",
+        value_name = "FILE",
+        global = true
+    )]
+    pub(crate) config: Option<PathBuf>,
+    /// The state directory, overriding the policy file.
+    #[arg(long, env = "KEEPGATE_STATE_DIR", value_name = "DIR", global = true)]
+    pub(crate) state_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    pub(crate) command: Option<PinsCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PinsCommand {
+    /// Show every pinned tool and whether its definition is the approved
+    /// one.
+    List {
+        /// Only this server (`SERVER`) or tool (`SERVER/TOOL`).
+        #[arg(value_name = "SERVER[/TOOL]")]
+        target: Option<String>,
+    },
+    /// Show what differs between the approved definition and the one the
+    /// server now offers, for each tool waiting for approval.
+    Diff {
+        /// Only this server (`SERVER`) or tool (`SERVER/TOOL`).
+        #[arg(value_name = "SERVER[/TOOL]")]
+        target: Option<String>,
+    },
+    /// Accept the definition a server now offers as the approved one.
+    Approve {
+        /// The tool (`SERVER/TOOL`), or every waiting tool of a server
+        /// (`SERVER`).
+        #[arg(value_name = "SERVER[/TOOL]")]
+        target: String,
+        /// Accept only the definition whose digest starts with this, as
+        /// `pins diff` printed it. Without it, whatever is waiting now is
+        /// accepted, which may not be what you read.
+        #[arg(long, value_name = "HEX")]
+        hash: Option<String>,
+    },
+    /// Forget the pins of a server or of one tool. The next time the server
+    /// is seen its tools are treated as on first sight.
+    Forget {
+        /// The server (`SERVER`) or tool (`SERVER/TOOL`).
+        #[arg(value_name = "SERVER[/TOOL]")]
+        target: String,
+    },
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct RunArgs {
     /// Policy file. Without one, everything is forwarded.
     #[arg(long, short, env = "KEEPGATE_CONFIG", value_name = "FILE")]
@@ -104,7 +165,7 @@ pub(crate) struct RunArgs {
     #[arg(long, value_name = "NAME", value_delimiter = ',')]
     pub(crate) inherit_env: Vec<String>,
 
-    /// Where keepgate keeps files of its own (pending approvals), overriding
+    /// Where keepgate keeps files of its own (tool pins, pending approvals), overriding
     /// `[state] dir` in the policy file.
     #[arg(long, env = "KEEPGATE_STATE_DIR", value_name = "DIR")]
     pub(crate) state_dir: Option<PathBuf>,

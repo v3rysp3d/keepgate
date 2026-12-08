@@ -104,6 +104,51 @@ pub enum Event {
         /// What was found.
         findings: Vec<Finding>,
     },
+    /// A tool's definition was pinned, was found to differ from its pin, or
+    /// a difference was accepted.
+    Pin {
+        /// The upstream server.
+        server: String,
+        /// The tool name.
+        tool: String,
+        /// What happened: `pinned` (first sight, trusted), `new` (a tool
+        /// with no pin on a server that has pins), `changed` (the
+        /// definition is not the pinned one), `approved` (a person accepted
+        /// the definition with `keepgate pins approve`).
+        event: String,
+        /// `sha256:<hex>` of the definition this record is about.
+        definition: String,
+        /// The pinned digest it was compared with or replaces, if there was
+        /// one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pinned: Option<String>,
+        /// What keepgate does about it: `pin`, `block`, `ask`, `warn` or
+        /// `approve`.
+        action: String,
+        /// Digest of the policy in force. Absent on a record written by
+        /// `keepgate pins approve` without a policy file.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        policy: Option<String>,
+    },
+    /// A `[[limit]]` block acted on a result. (A call refused for its rate
+    /// is a `tool_call` record whose rule is `limit:<id>`.)
+    Limit {
+        /// The upstream server.
+        server: String,
+        /// The tool name.
+        tool: String,
+        /// `seq` of the [`Event::ToolCall`] record of the call.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_seq: Option<u64>,
+        /// The `id` of the limit block.
+        limit: String,
+        /// What was done: `truncate` or `deny`.
+        action: String,
+        /// Size of the result the server returned, in bytes.
+        bytes: u64,
+        /// The limit it was over, in bytes.
+        max: u64,
+    },
     /// A checkpoint: a statement that the log held `records` records, ending
     /// in a record with hash `head`, when it was written. Optionally signed.
     Checkpoint {

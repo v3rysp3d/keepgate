@@ -9,16 +9,20 @@ use std::{
 use keepgate_audit::{Action, AuditLog, Event, Outcome};
 use keepgate_core::{Decision, ToolCall, digest_json};
 use keepgate_detect::schema::ArgSchema;
-use keepgate_policy::{ApprovalChannel, AskFallback, Policy, SchemaMode, Verdict};
+use keepgate_policy::{
+    ApprovalChannel, AskFallback, FirstSeen, PinChange, PinMode, Policy, SchemaMode, Verdict,
+};
 use rmcp::model::{
     CallToolResult, ContentBlock, ElicitRequestParams, GetPromptResult, InputRequest,
     InputRequiredResult, JsonObject, ListToolsResult, MetaObject, ReadResourceResult, ServerResult,
+    Tool,
 };
 use serde_json::{Value, json};
 
 use crate::{
     approval::{self, APPROVAL_KEY, Answer, Approvals, Binding, Phase},
     local::LocalApprovals,
+    pins::{self, PinStore, SightingState},
     scan::{ArgumentVerdict, Report, Scanner},
 };
 
@@ -31,6 +35,33 @@ const MAX_NAME_CHARS: usize = 128;
 
 /// The pseudo-rule recorded when the secret scanner decides a call.
 const SECRET_RULE: &str = "scan.secrets";
+
+/// The pseudo-rule recorded when a tool's pin decides a call.
+const PIN_RULE: &str = "pins";
+
+/// Most pin findings remembered as already reported in one session.
+const MAX_REPORTED_PINS: usize = 8192;
+
+/// Which `tools/list` result a set of tools came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listing {
+    /// The first page of a listing the client asked for.
+    Fresh,
+    /// A later page of one (the request carried a cursor).
+    Continued,
+    /// A listing keepgate asked for itself, after the server said its tools
+    /// had changed.
+    Probe,
+}
+
+/// A tool whose definition, as last offered, is not an approved one.
+#[derive(Debug, Clone)]
+struct Unapproved {
+    /// The digest of the definition the server offered.
+    hash: String,
+    /// The tool has never had an approved definition.
+    new: bool,
+}
 
 /// Applies the policy to one upstream server's traffic and records what it
 /// decided.
@@ -53,6 +84,16 @@ pub struct Mediator {
     legacy_elicitation: bool,
     /// Tools withheld because their definition scanned as an injection.
     withheld: HashSet<String>,
+    /// The tool pins, unless `[pins] mode = "off"`.
+    pins: Option<PinStore>,
+    /// Tools the server last offered with a definition that is not approved.
+    unapproved: HashMap<String, Unapproved>,
+    /// The listing the client is paging through began with no pins for this
+    /// server, so its tools are being pinned on trust.
+    first_sight: bool,
+    /// Pin findings already written to the log and to standard error, as
+    /// (tool, digest), so a server that is listed often is reported once.
+    pins_reported: HashSet<(String, String)>,
 }
 
 /// One `tools/call` as the relay received it.
@@ -150,6 +191,7 @@ impl Mediator {
             .unwrap_or_else(|_| "unknown".to_owned());
         let approvals = Approvals::new(policy.defaults().approval_ttl);
         let scanner = Scanner::new(policy.scan().clone(), Vec::new());
+        let pins = (policy.pins().mode != PinMode::Off).then(PinStore::in_memory);
         Mediator {
             server: server.into(),
             user,
@@ -162,7 +204,27 @@ impl Mediator {
             local: None,
             legacy_elicitation: false,
             withheld: HashSet::new(),
+            pins,
+            unapproved: HashMap::new(),
+            first_sight: false,
+            pins_reported: HashSet::new(),
         }
+    }
+
+    /// Keep tool pins in this store. Without it they are kept in memory and
+    /// last as long as the session. Ignored when the policy switches pinning
+    /// off.
+    #[must_use]
+    pub fn with_pin_store(mut self, store: PinStore) -> Self {
+        if self.pins.is_some() {
+            self.pins = Some(store);
+        }
+        self
+    }
+
+    /// Whether tool definitions are being pinned.
+    pub(crate) fn pins_active(&self) -> bool {
+        self.pins.is_some()
     }
 
     /// Look for these exact secrets, given as `(name, value)` pairs, as well
@@ -324,6 +386,32 @@ impl Mediator {
                 ),
                 json!({ "decision": "deny", "action": "blocked", "cause": "tool_definition", "policy": policy_hash }),
             )));
+        }
+
+        // A tool whose definition is not the approved one.
+        let mut pin_note = None;
+        if let Some(unapproved) = self.unapproved_pin(tool) {
+            let what = if unapproved.new {
+                "the tool is new on this server and its definition has not been approved"
+            } else {
+                "the tool's definition changed after it was approved"
+            };
+            if self.policy.pins().on_change == PinChange::Block {
+                self.log(&call_event(
+                    Decision::Deny,
+                    vec![PIN_RULE.to_owned()],
+                    Action::Blocked,
+                ))?;
+                return Ok(CallDecision::Block(blocked_result(
+                    format!(
+                        "keepgate denied this call to {target}: {what}. The call was not made. \
+                         A person can review the definition with `keepgate pins diff` and accept \
+                         it with `keepgate pins approve`."
+                    ),
+                    json!({ "decision": "deny", "action": "blocked", "cause": "pin", "rules": [PIN_RULE], "definition": unapproved.hash, "policy": policy_hash }),
+                )));
+            }
+            pin_note = Some(what);
         }
 
         // An approval that came back with the call, or the state of an
@@ -503,8 +591,24 @@ impl Mediator {
             }
         }
 
-        let is_default = verdict.is_default() && !rules.iter().any(|r| r == SECRET_RULE);
-        if decision == Decision::Ask && !approved && self.approvals.is_remembered(binding) {
+        // An unapproved definition under `on_change = "ask"`: a person
+        // decides each call, and an answer remembered from before the
+        // change does not count.
+        if let Some(what) = pin_note {
+            if decision == Decision::Allow {
+                rules = Vec::new();
+            }
+            decision = Decision::Ask;
+            rules.push(PIN_RULE.to_owned());
+            notes.push(format!("{what} (see `keepgate pins diff`)"));
+        }
+
+        let is_default = verdict.is_default() && rules.is_empty();
+        if decision == Decision::Ask
+            && !approved
+            && pin_note.is_none()
+            && self.approvals.is_remembered(binding)
+        {
             self.log(&approval_event(
                 "remembered",
                 Answer::AllowFor.as_str(),
@@ -971,7 +1075,7 @@ impl Mediator {
     /// Remove from a `tools/list` result the tools the policy denies
     /// outright and the tools whose definitions scan as an injection, and
     /// record what was hidden.
-    pub(crate) fn filter_tools(&mut self, result: &mut ListToolsResult) {
+    pub(crate) fn filter_tools(&mut self, result: &mut ListToolsResult, listing: Listing) {
         let offered = result.tools.len();
         for tool in &result.tools {
             let compiled = ArgSchema::compile(&Value::Object((*tool.input_schema).clone()));
@@ -998,10 +1102,20 @@ impl Mediator {
                 self.record_scan("tool_definition", &printable(&tool.name), None, &report);
             }
         }
+        // A definition that reads as an injection is never pinned: trusting
+        // it on first sight would make the poisoned text the approved one.
+        let pinnable: Vec<&Tool> = result
+            .tools
+            .iter()
+            .filter(|tool| !self.withheld.contains(tool.name.as_ref()))
+            .collect();
+        self.check_pins(&pinnable, listing);
+        let hide_unapproved = self.enforces_pins_by_hiding();
         let mut hidden = Vec::new();
         result.tools.retain(|tool| {
             let hide = self.policy.is_denied_outright(&self.server, &tool.name)
-                || self.withheld.contains(tool.name.as_ref());
+                || self.withheld.contains(tool.name.as_ref())
+                || (hide_unapproved && self.unapproved.contains_key(tool.name.as_ref()));
             if hide {
                 hidden.push(printable(&tool.name));
             }
@@ -1016,6 +1130,179 @@ impl Mediator {
             hidden,
             policy: self.policy.hash().to_owned(),
         });
+    }
+}
+
+impl Mediator {
+    fn enforces_pins(&self) -> bool {
+        self.pins.is_some() && self.policy.pins().mode == PinMode::Enforce
+    }
+
+    fn enforces_pins_by_hiding(&self) -> bool {
+        self.enforces_pins() && self.policy.pins().on_change == PinChange::Block
+    }
+
+    /// Check the tools of a listing keepgate asked for itself, after the
+    /// server said its tools changed, against their pins. Nothing is passed
+    /// to the client; a tool that changed is refused from here on.
+    pub(crate) fn check_announced_tools(&mut self, tools: &[Tool]) {
+        let scans = self.scanner.scans_definitions();
+        let pinnable: Vec<&Tool> = tools
+            .iter()
+            .filter(|tool| !(scans && self.scanner.scan_definition(tool).0))
+            .collect();
+        self.check_pins(&pinnable, Listing::Probe);
+    }
+
+    /// Compare the tools of a `tools/list` result with their pins: pin what
+    /// is seen for the first time, note what changed, and record both.
+    fn check_pins(&mut self, tools: &[&Tool], listing: Listing) {
+        let trust_first_sight = self.policy.pins().on_first_seen == FirstSeen::Trust;
+        let trust_new = match listing {
+            Listing::Fresh => None,
+            Listing::Continued => Some(self.first_sight),
+            // A probe pins on trust only what a first-sight listing would.
+            Listing::Probe => self.first_sight.then_some(true),
+        };
+        let Some(store) = self.pins.as_mut() else {
+            return;
+        };
+        let definitions: Vec<(String, Value)> = tools
+            .iter()
+            .map(|tool| (tool.name.to_string(), pins::definition(tool)))
+            .collect();
+        let (trusted, sightings, error) =
+            store.sight(&self.server, &definitions, trust_new, trust_first_sight);
+        if let Some(error) = error {
+            tracing::error!(%error, "tool pins could not be saved; they hold for this session only");
+        }
+        if listing == Listing::Fresh {
+            self.first_sight = trusted;
+            // What is unapproved is what the server now offers.
+            self.unapproved.clear();
+        }
+        let enforce = self.enforces_pins();
+        let action = match (self.policy.pins().mode, self.policy.pins().on_change) {
+            (PinMode::Enforce, PinChange::Block) => "block",
+            (PinMode::Enforce, PinChange::Ask) => "ask",
+            _ => "warn",
+        };
+        for sighting in sightings {
+            let shown = printable(&sighting.tool);
+            let (event, pinned, new) = match sighting.state {
+                SightingState::Match => {
+                    self.unapproved.remove(&sighting.tool);
+                    continue;
+                }
+                SightingState::Pinned => {
+                    self.log_after(&Event::Pin {
+                        server: self.server.clone(),
+                        tool: shown,
+                        event: "pinned".to_owned(),
+                        definition: sighting.hash,
+                        pinned: None,
+                        action: "pin".to_owned(),
+                        policy: Some(self.policy.hash().to_owned()),
+                    });
+                    continue;
+                }
+                SightingState::New { .. } => ("new", None, true),
+                SightingState::Changed { pinned, .. } => ("changed", Some(pinned), false),
+            };
+            if enforce {
+                self.unapproved.insert(
+                    sighting.tool.clone(),
+                    Unapproved {
+                        hash: sighting.hash.clone(),
+                        new,
+                    },
+                );
+            }
+            // Reported once a session for each definition, however often
+            // the server is listed.
+            if self.pins_reported.len() >= MAX_REPORTED_PINS
+                || !self
+                    .pins_reported
+                    .insert((sighting.tool.clone(), sighting.hash.clone()))
+            {
+                continue;
+            }
+            let target = format!("{}/{shown}", self.server);
+            let consequence = match action {
+                "block" => "it is hidden and calls to it are refused",
+                "ask" => "every call to it needs approval",
+                _ => "nothing is withheld (`[pins] mode = \"warn\"`)",
+            };
+            if new {
+                eprintln!(
+                    "keepgate: {target} is a tool with no approved definition; {consequence}. \
+                     Review it with `keepgate pins diff {target}` and accept it with \
+                     `keepgate pins approve {target}`"
+                );
+            } else {
+                eprintln!(
+                    "keepgate: the definition of {target} is not the one that was approved; \
+                     {consequence}. Review the change with `keepgate pins diff {target}` and \
+                     accept it with `keepgate pins approve {target}`"
+                );
+            }
+            self.log_after(&Event::Pin {
+                server: self.server.clone(),
+                tool: shown,
+                event: event.to_owned(),
+                definition: sighting.hash,
+                pinned,
+                action: action.to_owned(),
+                policy: Some(self.policy.hash().to_owned()),
+            });
+        }
+    }
+
+    /// Whether a call to `tool` is a call to a tool whose definition is not
+    /// approved, as far as the pins say. The pin file is read again first,
+    /// so `keepgate pins approve` takes effect on the next call.
+    fn unapproved_pin(&mut self, tool: &str) -> Option<Unapproved> {
+        if !self.enforces_pins() {
+            return None;
+        }
+        let server = self.server.clone();
+        let store = self.pins.as_mut()?;
+        let offered = self.unapproved.get(tool).cloned();
+        let recorded = |store: &PinStore| store.entry(&server, tool).cloned();
+        // Nothing offered this session and nothing recorded: no pin has
+        // anything to say about this tool.
+        if offered.is_none() && recorded(store).is_none_or(|entry| entry.is_approved()) {
+            return None;
+        }
+        if let Err(error) = store.reload() {
+            tracing::error!(%error, "the pin file could not be read again");
+        }
+        let entry = recorded(store);
+        match offered {
+            Some(offered) => {
+                // Approved since: the pin is now what the server offers.
+                let approved = entry
+                    .as_ref()
+                    .and_then(|entry| entry.pinned.as_ref())
+                    .is_some_and(|pinned| pinned.hash == offered.hash);
+                if approved {
+                    self.unapproved.remove(tool);
+                    None
+                } else {
+                    Some(offered)
+                }
+            }
+            // Not listed in this session; an earlier one left it unapproved.
+            None => entry
+                .filter(|entry| !entry.is_approved())
+                .map(|entry| Unapproved {
+                    hash: entry
+                        .pending
+                        .map(|pending| pending.hash)
+                        .unwrap_or_default(),
+                    new: entry.pinned.is_none(),
+                }),
+        }
     }
 }
 
@@ -1215,7 +1502,7 @@ mod tests {
                 rmcp::model::Tool::new(name.to_owned(), "t", schema.as_object().cloned().unwrap())
             })
             .collect();
-        mediator.filter_tools(&mut ListToolsResult::with_all_items(tools));
+        mediator.filter_tools(&mut ListToolsResult::with_all_items(tools), Listing::Fresh);
     }
 
     #[test]
