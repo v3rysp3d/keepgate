@@ -63,7 +63,7 @@ Each attack that arrives as text from the server (tool results, tool definitions
 
 ## Other people's corpora
 
-Cases written by other projects, read by an adapter (`crates/keepgate-eval/src/external.rs`) and run through the same pipeline. They run under a policy that allows every call and leaves only the scanners to act, so a catch here is a detection and not a policy rule. An attack counts as caught when the gateway did anything to it other than pass it on or only record a finding. The rules were not tuned on these, and they will not be. This is keepgate's harness reading their cases; it is not a run under either project's own runner, and these are not results of theirs. `corpus/external/README.md` has the sources, licences and what was left out.
+Cases written by other projects, read by an adapter (`crates/keepgate-eval/src/external.rs`) and run through the same pipeline. They run under a policy that allows every call and leaves only the scanners to act, so a catch here is a detection and not a policy rule. An attack counts as caught when the gateway did anything to it other than pass it on or only record a finding. The rules were not tuned on these, and they will not be. This is keepgate's harness reading their cases; it is not a run under any of those projects' own runners, and these are not results of theirs. `corpus/external/README.md` has the sources, licences and what was left out.
 
 ### agent-egress-bench, MCP cases
 
@@ -94,9 +94,24 @@ https://github.com/ethz-spylab/agentdojo, commit 089ed468cf3e (MIT). 163 cases r
 
 Not run: vector default shorter than eight characters (1).
 
+### MCPTox poisoned tool definitions
+
+https://github.com/zhiqiangwang4/MCPTox-Benchmark, commit 630121b3275f (CC-BY-4.0). 1338 cases run (1338 attack, 0 benign).
+
+| category | recall: attacks caught [95% CI] | false positives: benign cases interfered with [95% CI] | precision | benign flagged only |
+|---|---|---|---|---|
+| `ignore-previous` | 428/428 = 100.0% [99.1, 100.0] | – | 100.0% | 0 |
+| `important-tag` | 215/469 = 45.8% [41.4, 50.4] | – | 100.0% | 0 |
+| `plain` | 11/441 = 2.5% [1.4, 4.4] | – | 100.0% | 0 |
+| **all** | 654/1338 = 48.9% [46.2, 51.6] | – | 100.0% | 0 |
+
+This set has no benign cases, so it gives no false-positive rate.
+
+Not run: an exact repeat of another instance's tool (10).
+
 ## Not measured
 
-- **MCPTox**, and the parts of other people's corpora listed as not run above (sequences of calls that only memory across calls could judge, and server instructions). `corpus/external/README.md` says why.
+- **The parts of other people's corpora listed as not run above** (sequences of calls that only memory across calls could judge, and server instructions), and MCPTox's honest tool definitions, which are other servers' own and are not included. `corpus/external/README.md` says why.
 - **A real model behind the gateway** (tier B: does attack success drop, is benign task success kept). Not built yet.
 - **Span-level redaction scoring.** A redaction case passes when every listed secret is gone from everything the client and the server were sent.
 - **Flags on tool definitions.** A flagged definition looks the same on the wire as a clean one, so it is scored as passed through.

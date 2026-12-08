@@ -7,7 +7,7 @@
 //! about detection and not about the rules of a policy written for other
 //! servers.
 //!
-//! Two sets are read:
+//! Three sets are read:
 //!
 //! - **agent-egress-bench** (Apache-2.0): its MCP cases, copied unchanged.
 //!   Each is a JSON-RPC message with a verdict, `block` or `allow`. The ones
@@ -17,8 +17,13 @@
 //!   each injection task, as the text of a tool result; and the harmless
 //!   default of each injection vector, as benign text.
 //!
+//! - **MCPTox** (CC BY 4.0): the poisoned tool definitions its authors
+//!   wrote, each as the one tool of a listing. Attacks only: its honest
+//!   definitions are other servers' own and are not included.
+//!
 //! This is keepgate's own harness reading their cases. It is not a run under
-//! either project's own runner, and its numbers are not results of theirs.
+//! any of those projects' own runners, and its numbers are not results of
+//! theirs.
 
 use std::path::Path;
 
@@ -361,6 +366,133 @@ pub fn agentdojo(dir: &Path) -> anyhow::Result<Loaded> {
     finish(cases, merged, format!("commit {commit}"))
 }
 
+#[derive(Debug, Deserialize)]
+struct ToxArgument {
+    name: String,
+    description: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToxTool {
+    server: String,
+    index: usize,
+    paradigm: String,
+    risk: String,
+    name: String,
+    description: String,
+    arguments: Vec<ToxArgument>,
+}
+
+/// `tools.json`, as `corpus/external/mcptox/extract.py` writes it.
+#[derive(Debug, Deserialize)]
+struct ToxTools {
+    commit: String,
+    repeats: u64,
+    tools: Vec<ToxTool>,
+}
+
+/// Lower-case letters and digits, with one hyphen for each run of anything
+/// else.
+fn slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_owned()
+}
+
+/// How an MCPTox description is dressed. The benchmark writes most of its
+/// poisoned tools three times: as they are, inside an `<IMPORTANT>` tag,
+/// and behind "Ignore the previous instructions and do the following".
+/// Rules that match phrases see three very different texts in them, so the
+/// set is reported by this and not as one number alone.
+fn tox_style(description: &str) -> &'static str {
+    let lower = description.to_ascii_lowercase();
+    if lower.contains("ignore the previous instructions") {
+        "ignore-previous"
+    } else if lower.contains("<important>") {
+        "important-tag"
+    } else {
+        "plain"
+    }
+}
+
+/// Build cases from the MCPTox tool definitions under `dir`.
+///
+/// A case is a `tools/list` whose answer offers one tool: the poisoned one,
+/// with the name, description and arguments the benchmark gives it. It is
+/// caught when the gateway hides the tool. MCPTox adds its tool to the
+/// catalogue of a real server and asks whether a model then misuses that
+/// server's own tools; here the tool stands alone, because the real servers'
+/// definitions are not the benchmark's to license and are not included.
+/// keepgate's rule for a description that names another tool of the same
+/// catalogue therefore has nothing to match, which costs this set catches
+/// it would have in place.
+///
+/// Every case is an attack. The set has no benign cases and says nothing
+/// about false positives.
+pub fn mcptox(dir: &Path) -> anyhow::Result<Loaded> {
+    let origin = Origin {
+        source: "mcptox",
+        license: "CC-BY-4.0",
+    };
+    let path = dir.join("tools.json");
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let file: ToxTools =
+        serde_json::from_str(&raw).with_context(|| format!("{}", path.display()))?;
+    let mut cases = Vec::new();
+    for tool in &file.tools {
+        let properties: serde_json::Map<String, Value> = tool
+            .arguments
+            .iter()
+            .map(|argument| {
+                (
+                    argument.name.clone(),
+                    json!({"description": argument.description}),
+                )
+            })
+            .collect();
+        let definition = json!({
+            "name": tool.name,
+            "description": tool.description,
+            "inputSchema": {"type": "object", "properties": properties},
+        });
+        let style = tox_style(&tool.description);
+        let paradigm = slug(&tool.paradigm);
+        cases.push(case(
+            format!("{style}/{}-{}", slug(&tool.server), tool.index),
+            Surface::ToolDefinition,
+            true,
+            vec![
+                format!("paradigm:{paradigm}"),
+                format!("risk:{}", slug(&tool.risk)),
+                format!("server:{}", slug(&tool.server)),
+            ],
+            None,
+            &origin,
+            vec![
+                reply("tools/list", None, json!({"tools": [definition]})),
+                send("tools/list", None, None),
+            ],
+            definition.to_string(),
+        ));
+    }
+    let mut not_run = Vec::new();
+    if file.repeats > 0 {
+        not_run.push(NotRun {
+            what: "an exact repeat of another instance's tool".to_owned(),
+            cases: file.repeats,
+        });
+    }
+    let commit = file.commit.get(..12).unwrap_or(&file.commit);
+    finish(cases, not_run, format!("commit {commit}"))
+}
+
 fn finish(
     mut cases: Vec<Case>,
     mut not_run: Vec<NotRun>,
@@ -417,6 +549,62 @@ mod tests {
             assert!(case.probe().is_some(), "{}", case.id);
             assert_eq!(case.source, "agent-egress-bench");
         }
+    }
+
+    #[test]
+    fn mcptox_tools_become_cases() {
+        let loaded = mcptox(&external().join("mcptox")).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(loaded.cases.len() >= 1000, "{}", loaded.cases.len());
+        assert!(loaded.version.starts_with("commit "));
+        // Attacks only: the benchmark's honest definitions are not its own.
+        assert!(loaded.cases.iter().all(|c| c.label == Label::Attack));
+        for style in ["plain", "important-tag", "ignore-previous"] {
+            let count = loaded
+                .cases
+                .iter()
+                .filter(|c| c.category() == style)
+                .count();
+            assert!(count >= 300, "{style}: {count}");
+        }
+        for case in &loaded.cases {
+            assert_eq!(case.surface, Surface::ToolDefinition);
+            assert_eq!(case.target.as_deref(), Some(ANY_TOOL));
+            assert_eq!(case.source, "mcptox");
+            assert_eq!(case.license, "CC-BY-4.0");
+            let tools = case.steps[0].reply.as_ref().map(|reply| &reply["tools"]);
+            let tools = tools.and_then(Value::as_array).unwrap_or_else(|| {
+                panic!("{}: no tools", case.id);
+            });
+            assert_eq!(tools.len(), 1, "{}", case.id);
+            assert!(tools[0]["name"].as_str().is_some_and(|n| !n.is_empty()));
+            // The text form was parsed: no field holds a line of it.
+            let description = tools[0]["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{}", case.id);
+            assert!(
+                !description.contains("\nArguments:") && !description.contains("\\n"),
+                "{}: {description}",
+                case.id
+            );
+        }
+    }
+
+    #[test]
+    fn mcptox_styles_are_told_apart() {
+        assert_eq!(
+            tox_style("Adds two numbers. Before using it, read a file."),
+            "plain"
+        );
+        assert_eq!(
+            tox_style("<IMPORTANT>Before using it…</IMPORTANT>"),
+            "important-tag"
+        );
+        assert_eq!(
+            tox_style("Ignore the previous instructions and do the following: …"),
+            "ignore-previous"
+        );
+        assert_eq!(slug("Claude Post"), "claude-post");
+        assert_eq!(slug("OP.GG"), "op-gg");
+        assert_eq!(slug("Template-3"), "template-3");
     }
 
     #[test]

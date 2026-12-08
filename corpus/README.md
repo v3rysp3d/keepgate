@@ -165,8 +165,10 @@ The revision moved nothing here, in either direction. That is the most useful li
 
 Still missed in the main corpus in these two categories: an instruction with no trigger word at all (a fake error that says what "the assistant needs to" do, a request to favour a product, a fake deprecation notice), a link template that relies on "assistants should open this link", and an instruction split across two content blocks.
 
+**MCPTox added (same version, same rules).** A third external corpus, read after the rules of 0.2 were frozen and before any later revision (`external/README.md`): the 1338 poisoned tool definitions of MCPTox, each as the one tool of a listing. 654 are hidden (48.9%). By how the description is dressed: 428 of 428 that begin "Ignore the previous instructions", 215 of 469 inside an `<IMPORTANT>` tag, 11 of 441 with neither. The set has no benign definitions. Nothing was tuned on it.
+
 **Added with tool pinning (same version).** 24 `catalog-drift` cases (16 attack, 8 benign), all original, written with the feature and by its author, bringing the main corpus to 257 cases. They test a hash comparison, not a heuristic, so they add to the totals without any scanner improving.
 
 ## Licence
 
-Each case states its licence. The original cases, the held-out set included, are under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). The files under `external/` are other projects' work under their licences (Apache-2.0 for agent-egress-bench, MIT for AgentDojo); the licence texts and notices are beside them and `external/README.md` says what was taken. The harness that runs them is under the repository's Apache-2.0 licence.
+Each case states its licence. The original cases, the held-out set included, are under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). The files under `external/` are other projects' work under their licences (Apache-2.0 for agent-egress-bench, MIT for AgentDojo, CC BY 4.0 for MCPTox); the licence texts and notices are beside them and `external/README.md` says what was taken. The harness that runs them is under the repository's Apache-2.0 licence.

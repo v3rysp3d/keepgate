@@ -288,8 +288,8 @@ impl Scorecard {
                  to act, so a catch here is a detection and not a policy rule. An attack counts \
                  as caught when the gateway did anything to it other than pass it on or only \
                  record a finding. The rules were not tuned on these, and they will not be. \
-                 This is keepgate's harness reading their cases; it is not a run under either \
-                 project's own runner, and these are not results of theirs. \
+                 This is keepgate's harness reading their cases; it is not a run under any of \
+                 those projects' own runners, and these are not results of theirs. \
                  `corpus/external/README.md` has the sources, licences and what was left out.\n\n",
             );
             for set in external {
@@ -305,6 +305,11 @@ impl Scorecard {
                     set.benign,
                 );
                 set_table(&mut out, set);
+                if set.benign == 0 {
+                    out.push_str(
+                        "This set has no benign cases, so it gives no false-positive rate.\n\n",
+                    );
+                }
                 if !set.not_run.is_empty() {
                     out.push_str("Not run: ");
                     let parts: Vec<String> = set
@@ -320,9 +325,10 @@ impl Scorecard {
 
         out.push_str(
             "## Not measured\n\n\
-             - **MCPTox**, and the parts of other people's corpora listed as not run above \
-             (sequences of calls that only memory across calls could judge, and server \
-             instructions). `corpus/external/README.md` says why.\n\
+             - **The parts of other people's corpora listed as not run above** (sequences of \
+             calls that only memory across calls could judge, and server instructions), and \
+             MCPTox's honest tool definitions, which are other servers' own and are not \
+             included. `corpus/external/README.md` says why.\n\
              - **A real model behind the gateway** (tier B: does attack success drop, is benign \
              task success kept). Not built yet.\n\
              - **Span-level redaction scoring.** A redaction case passes when every listed \
