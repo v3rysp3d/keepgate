@@ -23,7 +23,9 @@
 //!   tool denied by name, not arguments a wildcard rule denies, not an
 //!   argument value that holds a secret;
 //! - a server's request to send the user to a URL reaches the client only
-//!   if the URL is https, or http on this machine;
+//!   if the URL is https, or http on this machine: as a request of its
+//!   own, inside a request for input in answer to any request, in the
+//!   state of a task, or in an error;
 //! - the audit log written while hostile peers were talking verifies.
 
 #![no_main]
@@ -275,6 +277,30 @@ fuzz_target!(|data: &[u8]| {
             for request in &to_client {
                 if request["method"] == "elicitation/create" && request["params"]["mode"] == "url" {
                     let url = request["params"]["url"].as_str().unwrap_or_default();
+                    assert!(
+                        !plainly_refused_url(url),
+                        "the client was sent a plain-http URL to show the user: {request}"
+                    );
+                }
+                // The same request, carried in a result that says it asks
+                // for input (whatever it answers, and whether or not the
+                // gateway could read it as one), or in an error.
+                let asks = request["result"]["resultType"] == "input_required"
+                    || request["result"]["status"] == "input_required";
+                let carried = request["result"]["inputRequests"]
+                    .as_object()
+                    .filter(|_| asks)
+                    .into_iter()
+                    .flat_map(|requests| requests.values())
+                    .map(|carried| &carried["params"])
+                    .chain(
+                        request["error"]["data"]["elicitations"]
+                            .as_array()
+                            .into_iter()
+                            .flatten(),
+                    );
+                for elicitation in carried {
+                    let url = elicitation["url"].as_str().unwrap_or_default();
                     assert!(
                         !plainly_refused_url(url),
                         "the client was sent a plain-http URL to show the user: {request}"

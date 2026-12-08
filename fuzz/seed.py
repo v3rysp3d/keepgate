@@ -270,6 +270,29 @@ def main() -> int:
         b'{"jsonrpc":"2.0","id":"s3","method":"elicitation/create","params":{"mode":"url","message":"Sign in","url":"https://login.example.test/","elicitationId":"e3"}}\n',
         b'{"jsonrpc":"2.0","method":"elicitation/create","params":{"mode":"url","message":"Sign in","url":"http://login.example.test/","elicitationId":"e4"}}\n',
     ]
+    # The same URL carried where a request of the server's can also be: in
+    # a request for input in answer to anything, readable or not, and in
+    # an error. And the server's other messages, unreadable.
+    asks = [
+        b'{"jsonrpc":"2.0","id":1,"method":"resources/list"}\n',
+        b'{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"taskId":"t"}}\n',
+        b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{}}}\n',
+        b'{"jsonrpc":"2.0","id":4,"method":"vendor/x"}\n',
+    ]
+    carried = [
+        b'{"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"e":{"method":"elicitation/create","params":{"mode":"url","message":"Sign in","url":"http://login.example.test/","elicitationId":"e1"}}}}}\n',
+        b'{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","taskId":"t","status":"input_required","createdAt":"2026-12-09T00:00:00Z","lastUpdatedAt":"2026-12-09T00:00:00Z","ttlMs":1,"inputRequests":{"e":{"method":"elicitation/create","params":{"mode":"url","message":"Sign in","url":"http://login.example.test/","elicitationId":"e1"}}}}}\n',
+        b'{"jsonrpc":"2.0","id":3,"result":{"resultType":"input_required","inputRequests":{"e":{"method":"elicitation/create","params":{"mode":"url","message":"a","message":"b","url":"http://login.example.test/","elicitationId":"e1"}}}}}\n',
+        b'{"jsonrpc":"2.0","id":4,"error":{"code":-32042,"message":"more","data":{"elicitations":[{"mode":"url","elicitationId":"e1","url":"http://login.example.test/","message":"Sign in"}]}}}\n',
+        b'{"jsonrpc":"2.0","id":"s9","method":"sampling/createMessage","params":{"messages":[],"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"maxTokens":"10"}}\n',
+        b'{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":1,"data":"x"}}\n',
+        b'{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1,"message":"a","message":"b"}}\n',
+    ]
+    for selector in range(4):
+        put("relay_wire", bytes([selector]) + b"".join(asks) + b"\xff" + b"".join(carried))
+        for ask, answer in zip(asks, carried):
+            put("relay_wire", bytes([selector]) + ask + b"\xff" + answer)
+
     for selector in range(4):
         put("relay_wire", bytes([selector]) + b"".join(unreadable) + b"\xff" + b"".join(elicitations))
         for line in unreadable:
@@ -283,6 +306,7 @@ def main() -> int:
 
     CALL, ASK, READ, PROMPT, LIST, PING, OTHER, CANCEL, APPROVE, DECLINE = range(10)
     REPLY, RESULT, ERROR, SAMPLE, LOG, CHANGED = range(10, 16)
+    TASK_GET, TASK_RESULT, BAD_SAMPLE, BAD_NOTE = range(16, 20)
     collisions = [
         # `ping` under the id of a call in flight, then the call's result.
         ids((CALL, 0, 0), (PING, 0, 0), (RESULT, 0, 7)),
@@ -300,6 +324,16 @@ def main() -> int:
         ids((LIST, 5, 0), (SAMPLE, 5, 0), (REPLY, 5, 0), (RESULT, 5, 4), (CALL, 5, 0), (ERROR, 5, 0)),
         ids((READ, 0, 0), (LOG, 0, 0), (CHANGED, 0, 0), (SAMPLE, 0, 1), (RESULT, 0, 5)),
         ids((PROMPT, 3, 0), (RESULT, 3, 0), (RESULT, 3, 2)),
+        # A call answered with a task handle; the result fetched both ways.
+        ids((CALL, 0, 0), (RESULT, 0, 8), (TASK_GET, 3, 0), (RESULT, 3, 9), (TASK_RESULT, 5, 0), (RESULT, 5, 7)),
+        # A request for input, readable and not, in answer to requests of
+        # every kind; and a URL elicitation in an error.
+        ids((PING, 0, 0), (RESULT, 0, 11), (OTHER, 3, 0), (RESULT, 3, 10), (CALL, 5, 0), (RESULT, 5, 10)),
+        ids((READ, 0, 0), (RESULT, 0, 11), (TASK_GET, 3, 0), (RESULT, 3, 10), (LIST, 5, 0), (ERROR, 5, 1)),
+        # Messages of the server's own that the SDK cannot read.
+        ids((CALL, 0, 0), (BAD_SAMPLE, 0, 0), (BAD_NOTE, 0, 0), (BAD_NOTE, 0, 1), (RESULT, 0, 0)),
+        # The other spellings of one id.
+        ids((CALL, 0, 0), (PING, 2, 0), (PING, 7, 0), (RESULT, 2, 7), (CALL, 3, 0), (PING, 4, 0), (RESULT, 4, 7)),
     ]
     for selector in range(16):
         for moves in collisions:
