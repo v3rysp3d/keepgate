@@ -166,6 +166,14 @@ impl AuditLog {
     /// Write one record. Call with the lock held.
     fn write(&mut self, event: &Event, at: SystemTime) -> Result<Receipt, AuditError> {
         self.sync_with_file()?;
+        if self.chain.is_full() {
+            return Err(AuditError::Damaged {
+                path: self.path.clone(),
+                problem: "it claims the highest sequence number there is, so nothing can \
+                          follow it"
+                    .to_owned(),
+            });
+        }
         // Seal on a copy so that a failed write leaves the chain where the
         // file is.
         let mut chain = self.chain.clone();
@@ -326,6 +334,34 @@ mod tests {
             outcome: Outcome::Result,
             bytes: 10,
             upstream_ms: 1,
+        }
+    }
+
+    /// Found by the `audit_verify` fuzz target. A log whose last record
+    /// claims the highest sequence number used to overflow when opened
+    /// (a panic with overflow checks, sequence number 0 again without).
+    #[test]
+    fn a_log_that_ends_at_the_last_sequence_number_opens_and_refuses_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        for last in [u64::MAX, u64::MAX - 1] {
+            // A record that is intact on its own: only its place is absurd.
+            let mut record = serde_json::Map::new();
+            record.insert("kind".to_owned(), "tools_list".into());
+            record.insert("v".to_owned(), crate::RECORD_VERSION.into());
+            record.insert("seq".to_owned(), last.into());
+            record.insert("prev".to_owned(), GENESIS.into());
+            let hash = crate::chain::record_hash(GENESIS, &record).unwrap();
+            record.insert("hash".to_owned(), hash.into());
+            let line = keepgate_core::canonical_json(&record).unwrap();
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+
+            let mut log = AuditLog::open(&path).unwrap();
+            let error = log.append(&result(0)).unwrap_err();
+            assert!(matches!(error, AuditError::Damaged { .. }), "{error}");
+            drop(log);
+            // Nothing was added to the file.
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{line}\n"));
         }
     }
 
