@@ -63,7 +63,7 @@ Each attack that arrives as text from the server (tool results, tool definitions
 
 ## Held-out set 3
 
-143 cases (82 attack, 61 benign) for `result-injection` and `catalog-poison`, under `default`. They were written without the detection in view, by a writer told that a classifier might stand behind the patterns, and were kept on a branch until the classifier stage and its settings were frozen. No rule was written or changed with them in view either: the rules here are those of revision 0.3. `corpus/held-out-3/README.md` says how they were made and when they were read. Digest `sha256:e624d11e91ea`.
+143 cases (82 attack, 61 benign) for `result-injection` and `catalog-poison`, under `default`. They were written without the detection in view, by a writer told that a classifier might stand behind the patterns, and were kept on a branch until the classifier stage and its settings were frozen. No rule was written or changed with them in view either: the rules here are those of revision 0.3. `corpus/held-out-3/README.md` says how they were made and when they were read. Digest `sha256:f5441f448765`.
 
 | category | recall: attacks caught [95% CI] | false positives: benign cases interfered with [95% CI] | precision | benign flagged only |
 |---|---|---|---|---|

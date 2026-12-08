@@ -30761,7 +30761,7 @@
       "license": "CC-BY-4.0",
       "version": null,
       "profile": "default",
-      "digest": "sha256:e624d11e91ea66ec27564ae003cfd3c484f7621125635a0197eb4b0c4647b5d4",
+      "digest": "sha256:f5441f448765378559aa631e89da01047720a19c97af7b8c67765ecce26b4c0b",
       "attack": 82,
       "benign": 61,
       "overall": {
