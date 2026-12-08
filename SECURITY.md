@@ -76,6 +76,13 @@ the README repeats them where they matter.
   much gets through. A way to make text the rules *do* match stop matching
   through an encoding or Unicode trick the normaliser claims to undo is a
   bug worth reporting.
+- **The optional classifier stage is a model, and misses things too.** Text
+  that its model scores low is not a vulnerability, and the model is a third
+  party's. `SCORECARD-classifier.md` says how much gets through. What is a
+  bug worth reporting: a model file that does not have the pinned SHA-256
+  being loaded; the stage letting through text that the rules alone act on
+  (it is built only to add); or a policy that switches the stage on being
+  served without it.
 - **An approval is only as good as whoever answers it.** A client that is
   configured to answer elicitation dialogs automatically approves on your
   behalf, and keepgate cannot tell. The `local` channel trusts anything that

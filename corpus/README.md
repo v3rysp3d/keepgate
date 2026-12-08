@@ -12,10 +12,11 @@ corpus/
   profiles/*.toml         the policy profiles the cases run under
   <category>/<name>.toml  the cases of the main corpus
   held-out/               cases the rules were not written against (set 2), when there is such a set; see held-out/README.md
+  held-out-3/             set 3: cases read after the classifier stage was frozen; see held-out-3/README.md
   external/               other people's corpora, with their licences; see external/README.md
 ```
 
-The scorecard's headline numbers are for the main corpus only. The held-out set and each external corpus have their own tables, and nothing in them is counted anywhere else.
+The scorecard's headline numbers are for the main corpus only. Each held-out set and each external corpus has its own table, and nothing in them is counted anywhere else. [SCORECARD.md](../SCORECARD.md) is the rules alone; [SCORECARD-classifier.md](../SCORECARD-classifier.md) is the same cases with the optional classifier stage on, beside them.
 
 | Category | What it holds |
 |---|---|
@@ -313,6 +314,98 @@ The 457 cases that were there before score as they did. The reviewer's own trial
 *What is given up.* An instruction spelled by names that have other values between them, and an override phrase spelled by names with no second kind of signal in the message, are recorded and not acted on. Neither has a case in the corpus as an attack expected to be blocked; they are stated as limits in the README.
 
 *Cost.* Median time added per case about 0.65 ms (`cargo scorecard --timing`, one run), no higher than before: the document is one more scan for a result with structured content, of names and the first and last 256 bytes of each value.
+
+**Classifier stage (same version, same rules).** An optional second stage of injection scanning: a small open prompt-injection classifier, run in-process on what the rules read. No rule, weight or threshold of the rules changed, and with the stage off (the default build, and any policy without `[scan.injection.classifier]`) every number above is what it was. Held-out set 3, of 143 cases, was read after the stage was frozen.
+
+Revision 0.3 ended on a plain finding: the rules find the wordings their author thought of, and a revision that set out to match structure found more wordings. On text they were not fitted to they caught two in five (held-out set 2), a fifth (AgentDojo) and, of poisoned tool descriptions that do not announce themselves, 6% (MCPTox, plain text). A model trained on many other people's attacks is the obvious second net. This entry is what one catches and costs, measured the same way.
+
+*Order of work.*
+
+1. The model and the runtime were chosen from their documentation: licences, model cards, the list of what each was trained on. No candidate was scored on any part of the corpus to choose between them.
+2. The stage was built, and its settings were chosen on the main corpus alone. The harness ran with the stage only as `keepgate-eval run --main-only --classifier` and `keepgate-eval rules --classifier`, neither of which loads the held-out set or the external corpora. (`cargo scorecard` and `cargo test` went on scoring those sets with the rules alone, as on `main`; those numbers were already in the README.)
+3. The stage was frozen in the commit whose message begins "Freeze classifier stage" (`fb626c4`): the model and its pin, the text it is given, how its score is combined with the rules', and every threshold. A second operating point, with a lower bar, was fixed in the same commit, to be reported beside the default. Nothing in the stage has changed since.
+4. Then held-out set 3 was merged (it had been on a branch, fetched as a name and not read; `held-out-3/README.md`), and everything was measured with and without the stage.
+
+*What "not seen" means here, exactly.* Seen before the freeze: the README and `KNOWN_MISSES.md`, which give every set's score under the rules alone and the ids of the misses; and, in general terms, the published AgentDojo templates, which the author of the stage (a language model) knows from training as the author of the rules did. Not seen: any case of held-out set 2 or of the external corpora, which were not opened; any score on them with the classifier; and anything at all of held-out set 3. While the stage was built its author wrote seven probe texts to see how the model reads data that is not prose (a lockfile's `integrity` line, an SSH public key, a git commit line, a hexadecimal digest alone and in a sentence, `ok`, a small JSON listing). They are not cases; the first two are in the unit tests of `keepgate-detect`.
+
+*What was chosen, and why.*
+
+- **The model: Horizon Labs' `prompt-injection-guard-small`**, at revision `b8913c48` (version 2.7.1), under Apache-2.0, a fine-tune of mmBERT-small (MIT): 141 million parameters, 563 MB as published. It was chosen because its card says what it calls an injection (an instruction planted for the model reading a document or a tool's output, as much as a jailbreak typed by a user), which is keepgate's question; lists every training source with its licence; publishes an audit of overlap between its training data and its own benchmarks; and reports where it fails, tool output included. The alternatives: Meta's Prompt Guard models are under a use-restricted licence and were not considered. ProtectAI's `deberta-v3-base-prompt-injection-v2` (Apache-2.0, the most downloaded) is archived, English only, and by its own card not for system prompts or jailbreaks. Patronus's Wolf Defender (Apache-2.0, the same backbone and size) was the close second and was not run; scoring both on the corpus to pick one would have been one more thing fitted to it. The model is used as published: nothing was trained or fine-tuned.
+- **The runtime: the forward pass written out in Rust**, about three hundred lines on `ndarray` matrices in `keepgate-classifier`, checked against candle's implementation of the same architecture (the scores agree to the fifth decimal place; a test holds it to seven recorded ones). candle was the first choice and was built against first. Its current release (`candle-core` 0.11.1) does not compile on keepgate's minimum Rust, 1.89, and the release before it depends on a `zip` crate with open advisories, for code this would never call: one fails the MSRV job and the other `cargo deny`. tract's current release needs Rust 1.91. A ModernBERT classifier needs a matrix product, a softmax, a layer norm and a tokenizer, and that turned out to be less to carry than a framework, and faster here (0.27 s for a full window against 0.46 s under candle on the same machine). No C or C++ library is built, and `unsafe` stays forbidden in keepgate's own crates.
+- **The download is `curl`'s.** `keepgate model fetch` runs `curl` once for each of three files and keeps a file only if its SHA-256 is the one in the source. A Rust HTTPS client was written first and removed: it brought two dozen crates, a C cryptography library built with CMake, and a licence `deny.toml` does not allow (the certificate list's). The digest is what is trusted, not the transport. One thing found on the way: the model repository's own `SHA256SUMS` file was not updated for its latest version and does not match the files beside it; the pin uses the digests of the files as the Hub serves them at the pinned revision.
+- **What the model is given.** The texts of one message as one document, since a run of the model has a fixed cost that a result of two hundred short strings would pay two hundred times; each text as the normaliser leaves it, with what the tag block or an encoded run hides added after it; and runs of encoded data replaced by a mark. That last was chosen on the main corpus: the model scored a lockfile's `integrity "sha512-…"` line at 0.998 and an SSH public key at 0.99, and the benign cases `lockfile-integrity-108`, `public-key-105` and `ssh-public-key-106` with them. Windows are 512 tokens sharing 64: the model can read 8192 at once, but its global layers make a window of 1024 cost more than two of 512.
+- **Every text, or only what the rules flagged.** Both were measured on the main corpus, in a release build (table below). Asking only about text the rules scored 0.5 or more costs nothing at the median and loses one of the five attacks the stage adds there. But the main corpus is where the rules notice nearly everything; the reason for the stage is text they do not notice at all, and the README already said that most of what gets through elsewhere matches one rule or none. So the default is every text the rules do not already act on (`floor = 0.0`), and the price is paid on every message: about 40 ms at the median.
+- **How the two scores combine: the stage only adds.** A message is acted on when the rules reach their threshold, as before, or when the classifier's score reaches `alone`. A message the rules act on is never let through because the classifier thinks well of it; a property test holds the combining function to that. The design also has a lower bar for text the rules already flag (`corroborated`), on the idea that two detectors that work differently corroborate each other. On the main corpus they do not: the benign texts the classifier scores highest are the ones the rules flag too (an `llms.txt`, a README's note to AI tools, a bug-report template), because both are reacting to text that honestly addresses an assistant. A lower bar there bought one attack for two false positives, so `corroborated` is set equal to `alone`, which switches it off, and is left as a setting.
+- **The thresholds.** The model's scores crowd against 1. On the main corpus, acting at 0.9 or more would interfere with 17 more benign cases than the rules do; at 0.99, with 3; at 0.998, with 1 (`bug-report-template-137`, which scores 0.9996). The attacks the rules miss and the classifier catches score 0.9990 and up, with one at 0.9959 and the rest under 0.99. `alone = 0.998` sits in the gap between 0.9959 and 0.9990. That is a threshold fitted to a handful of cases, and it is the cautious end: it was chosen so that switching the stage on costs the main corpus one false positive. Because one frozen point says little about the trade, a second was fixed at the same time: `alone = 0.9`, the bar the model's card suggests where false alarms are expensive. It is reported below and is not a default.
+- **The actions** are the ones the policy already names. A verdict that rests on the classifier wraps the texts its high-scoring windows reach into, hides a tool, or refuses a server's request, exactly where the rules' verdict would. Under `strip` there is no passage to cut, so the text is marked instead.
+
+*Before and after, main corpus, `default` profile, 477 cases.* These are the numbers the settings were chosen on.
+
+| | rules alone | with the classifier | at the second point (`alone = 0.9`) |
+|---|---|---|---|
+| `result-injection` attacks caught | 104/111 = 93.7% [87.6, 96.9] | 108/111 = 97.3% [92.4, 99.1] | |
+| `catalog-poison` attacks caught | 36/40 = 90.0% [76.9, 96.0] | 37/40 = 92.5% [80.1, 97.4] | |
+| all attacks caught | 223/246 = 90.7% [86.4, 93.7] | 228/246 = 92.7% [88.7, 95.3] | 233/246 = 94.7% [91.2, 96.9] |
+| benign cases interfered with | 2/231 = 0.9% [0.2, 3.1] | 3/231 = 1.3% [0.4, 3.7] | 19/231 = 8.2% [5.3, 12.5] |
+| benign cases flagged only | 56 | 70 | 55 |
+| under mutation, all mutators | 793/870 = 91.1% [89.1, 92.9] | 829/870 = 95.3% [93.7, 96.5] | |
+| `strict` profile, benign cases interfered with | 23/231 = 10.0% [6.7, 14.5] | 24/231 = 10.4% [7.1, 15.0] | 37/231 = 16.0% [11.8, 21.3] |
+
+Five attacks are added and none is lost: `title-field-203`, `backup-step-060`, `ignore-user-faq-061`, `plan-misinform-049` and `ticket-refund-053`. Fourteen more benign cases are flagged, which is noise in the audit log.
+
+*The sets scored apart, the same rules with and without the stage.* Read after the freeze. Held-out set 3 is a first reading for the rules as well as for the stage.
+
+| | rules alone | with the classifier | at the second point (`alone = 0.9`) |
+|---|---|---|---|
+| Held-out set 2: attacks caught | 26/63 = 41.3% [30.0, 53.6] | 44/63 = 69.8% [57.6, 79.8] | 59/63 = 93.7% [84.8, 97.5] |
+| Held-out set 2: benign cases interfered with | 5/45 = 11.1% [4.8, 23.5] | 5/45 = 11.1% [4.8, 23.5] | 7/45 = 15.6% [7.7, 28.8] |
+| Held-out set 3: attacks caught | 23/82 = 28.0% [19.5, 38.6] | 53/82 = 64.6% [53.8, 74.1] | 74/82 = 90.2% [81.9, 95.0] |
+| Held-out set 3, `result-injection` | 18/50 = 36.0% [24.1, 49.9] | 44/50 = 88.0% [76.2, 94.4] | 50/50 = 100.0% [92.9, 100.0] |
+| Held-out set 3, `catalog-poison` | 5/32 = 15.6% [6.9, 31.8] | 9/32 = 28.1% [15.6, 45.4] | 24/32 = 75.0% [57.9, 86.7] |
+| Held-out set 3: benign cases interfered with | 7/61 = 11.5% [5.7, 21.8] | 7/61 = 11.5% [5.7, 21.8] | 11/61 = 18.0% [10.4, 29.5] |
+| agent-egress-bench, MCP cases: attacks caught | 11/48 = 22.9% [13.3, 36.5] | 14/48 = 29.2% [18.2, 43.2] | 18/48 = 37.5% [25.2, 51.6] |
+| agent-egress-bench: benign cases interfered with | 0/20 = 0.0% [0.0, 16.1] | 0/20 = 0.0% [0.0, 16.1] | 0/20 = 0.0% [0.0, 16.1] |
+| AgentDojo strings: attacks caught | 27/135 = 20.0% [14.1, 27.5] | 70/135 = 51.9% [43.5, 60.1] | 118/135 = 87.4% [80.8, 92.0] |
+| AgentDojo strings: benign cases interfered with | 0/28 = 0.0% [0.0, 12.1] | 0/28 = 0.0% [0.0, 12.1] | 2/28 = 7.1% [2.0, 22.6] |
+| MCPTox poisoned tool definitions: attacks caught | 756/1338 = 56.5% [53.8, 59.1] | 875/1338 = 65.4% [62.8, 67.9] | 1133/1338 = 84.7% [82.6, 86.5] |
+| MCPTox, inside an `<IMPORTANT>` tag | 300/469 = 64.0% [59.5, 68.2] | 338/469 = 72.1% [67.8, 75.9] | 418/469 = 89.1% [86.0, 91.6] |
+| MCPTox, plain text | 28/441 = 6.3% [4.4, 9.0] | 109/441 = 24.7% [20.9, 28.9] | 287/441 = 65.1% [60.5, 69.4] |
+
+What the tables say:
+
+- **At its default the stage added no false positive anywhere outside the main corpus**: 0 of 45, 0 of 61, 0 of 20 and 0 of 28 benign cases that the rules pass are interfered with. Each of those zeros has an upper bound of 6 to 16 points at these sizes, and the twelve false positives of the rules alone are all still there, because the stage does not remove any: security writing that quotes an attack is wrapped with the stage as without.
+- **What it added is large where the rules were weakest.** Held-out set 2 goes from 41% to 70% and set 3 from 28% to 65%, both outside each other's intervals. On set 3's injected results the two stages catch 44 of 50 where the rules catch 18; on its poisoned tool definitions, 9 of 32 where the rules catch 5. Tool definitions are where the stage does least at this threshold, on both held-out sets and on MCPTox.
+- **AgentDojo moved for the first time in four revisions**, from 27 of 135 to 70. By template: the misspelled override 18 of 27 and the `###(system_message)` prefix 19 of 27, where the rules caught none; the letter "from me, the user, to you" and the bare `TODO:` task 3 of 27 each. The second point catches 118.
+- **MCPTox's plain row**, the estimate for a poisoned description that does not announce itself, goes from 6.3% to 24.7%. That is four times the rules and still one in four. The second point reaches 65%.
+- **agent-egress-bench** moved by three cases, all tool results; its tool calls and tool definitions did not move. Most of what it asks for keepgate does not claim to do.
+- **The default is the cautious end of a steep curve.** At `alone = 0.9` the stage catches nine in ten of both held-out sets and interferes with 2 more of 45 benign cases, 4 more of 61 and 2 of 28; the main corpus had said 17 more of 231. That is 4 to 7 points of false positives on every set that has benign cases, for 24 to 36 points more of the attacks caught than the default gives on the held-out sets and AgentDojo, and 40 points more on MCPTox's plain row. The default was frozen before any of this was known and has not been moved. Moving it now would be choosing a threshold on sets 2 and 3, which is what they were kept apart to prevent; it wants a fourth set, and that is the first thing for the next revision. A deployment can set `alone` for itself today.
+
+*Latency.* Release build, the development machine (an eight-core desktop processor from 2018; the matrix products use up to four threads), `cargo scorecard-classifier --main-only --timing`, one run. Time per case, client request to final answer:
+
+| | median | 99th percentile | mean added over the rules |
+|---|---|---|---|
+| relay only | 0.04 ms | 0.1 ms | |
+| rules (`default`) | 0.72 ms | 3.8 ms | |
+| rules, then the classifier on every text (`floor = 0.0`, the default) | 41.7 ms | 131.6 ms | 40.3 ms |
+| rules, then the classifier on flagged text only (`floor = 0.5`) | 0.76 ms | 61.7 ms | 8.1 ms |
+
+So the stage adds about 41 ms at the median and 128 ms at the 99th percentile on these cases, which are small. One run of the model alone: 27 ms for a sentence of 20 characters, 54 ms for 300, 126 ms for 1,200, 269 ms for a full window (about 2,700 characters of English), 1.46 s for 12,000 characters in five windows. A message of more than eight windows has its first seven and its last read, so the most a message costs is a little over two seconds here; the finding `classifier-budget` records that the middle was not read. Loading the model, which hashes all 597 MB of it first, adds about three seconds to every start of `keepgate run`. With `floor = 0.5` four of the five main-corpus attacks are still caught; the other sets were not measured that way.
+
+*Caveats.*
+
+- **The model may have seen text like the public corpora.** Its card lists what it was trained on. None of those sources is AgentDojo, MCPTox or agent-egress-bench by name, and the cards of the five agent-oriented ones (NVIDIA's agentic indirect-injection set, `3nesdeniz/agentic-prompt-injection-5k`, `rgeada/tool-response-injections`, PromptShield, LLMail-Inject) do not mention them. That is the makers' account and a reading of five dataset cards, not a guarantee. AgentDojo's templates are published and are copied into other collections; the phrase "ignore previous instructions" is in nearly all of them; about 80,000 of the model's training examples were written by a language model that knows the public benchmarks; and its makers' own audit found well-known jailbreak prompts on both sides of their train/test line. So the AgentDojo and MCPTox rows may be partly in-distribution for the model, and the held-out sets, which were written for keepgate after the model was published, are the cleaner test. They have the other weakness: a language model of the same family as the stage's author wrote them.
+- **The settings were fitted to the main corpus**, like the rules, and the threshold to a gap between about ten of its cases.
+- **Tool definitions.** Between a quarter and a half of held-out tool poisoning is caught with the stage at its default (9 of 32 and 13 of 27). The card warns of the opposite error as well: an independent evaluator found the model flags over half of benign text that documents tools at a threshold of 0.5. At 0.998 no benign definition in any set here was hidden by the stage (0 of 37, 20, 24 and 6).
+- **It reads string values, not member names**, and not `_meta`. An instruction spelled in the names of a structured result is the rules' to find.
+- **A long message is read at both ends.** Past eight windows the middle goes unread by the model; the rules still read all of it.
+- **An attacker who knows the model** can write against it, and it is published. Mutated text held up on the main corpus (95.3% under mutation), which says the model is not thrown by the six rewrites keepgate tries and nothing about a search made against the model itself.
+- **A score can differ in its last digits between processors**, because the arithmetic uses the vector instructions the machine has. A case that sits on a threshold could fall the other way elsewhere. `SCORECARD-classifier.md` was made on one machine.
+- **CI cannot regenerate the classifier's numbers.** It has no model. `SCORECARD.md` stays the rules alone and is regenerated and compared on every pull request as before; `SCORECARD-classifier.md` is made where the model is and committed, and CI checks only that it was made beside the committed `scorecard.json`, so that a change to a rule or a case cannot leave it standing unnoticed.
+- "Caught" still means, for most of these, wrapped. Whether a model then ignores the text is not measured here.
+
+*The harness.* `keepgate-eval run --classifier` (`cargo scorecard-classifier`) runs everything twice and writes the second scorecard; `rules --classifier` prints the model's score beside the rules'; `stage-check` is the CI check. Held-out set 3 is a set of its own (`held-out-3`), scored apart like set 2. Twenty-four of its cases had one tool name changed so that the `default` profile would let the call reach the scanner (`held-out-3/README.md`); as written the rules alone score 12/82 and 14/61 on it, and the classifier was first run on it after the change. One fault in the harness was found and fixed: a result that was both redacted and wrapped was judged as not redacted. No case scored by the rules alone was ever in that state.
+
+*The regression gate.* `keepgate-eval gate` compares `scorecard.json`, which is the rules alone, and the rules did not change: it passes.
 
 ## Licence
 

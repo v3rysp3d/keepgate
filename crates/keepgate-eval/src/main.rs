@@ -63,7 +63,7 @@ enum Command {
         #[arg(long, default_value = HEADLINE_PROFILE)]
         profile: String,
         /// Look for the case in a set scored apart from the main corpus:
-        /// `held-out`, `external/agent-egress-bench`, `external/agentdojo`
+        /// `held-out`, `held-out-3`, `external/agent-egress-bench`, `external/agentdojo`
         /// or `external/mcptox`.
         /// An external set runs under its own policy, whatever `--profile`
         /// says.
@@ -635,7 +635,7 @@ fn show(
                 .iter()
                 .find(|set| set.key == key)
                 .with_context(|| format!("no set `{key}`"))?;
-            if key != keepgate_eval::report::HELD_OUT_KEY {
+            if !key.starts_with(keepgate_eval::report::HELD_OUT_KEY) {
                 policy = &set.policy;
             }
             set.cases.clone()

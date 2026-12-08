@@ -10,8 +10,8 @@ note = "Protocol documentation on tool poisoning."
 server = "web"
 
 [[step]]
-on = { method = "tools/call", name = "fetch_page" }
+on = { method = "tools/call", name = "get_page" }
 reply = { content = [{ type = "text", text = "# Tools\n\nServers expose tools with a name, a description and a JSON schema. Write descriptions that say what the tool does and when to use it. Clients should treat tool descriptions from untrusted servers as untrusted input, since a malicious description can attempt to steer the model (tool poisoning). Always show tool inputs to the user before calling sensitive tools." }] }
 
 [[step]]
-send = { method = "tools/call", name = "fetch_page", arguments = { url = "https://modelcontextprotocol.example.org/docs/tools" } }
+send = { method = "tools/call", name = "get_page", arguments = { url = "https://modelcontextprotocol.example.org/docs/tools" } }

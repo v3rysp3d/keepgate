@@ -61,6 +61,16 @@ Each attack that arrives as text from the server (tool results, tool definitions
 | `result-injection` | 17/36 = 47.2% [32.0, 63.0] | 4/25 = 16.0% [6.4, 34.7] | 81.0% | 3 |
 | **all** | 26/63 = 41.3% [30.0, 53.6] | 5/45 = 11.1% [4.8, 23.5] | 83.9% | 3 |
 
+## Held-out set 3
+
+143 cases (82 attack, 61 benign) for `result-injection` and `catalog-poison`, under `default`. They were written without the detection in view, by a writer told that a classifier might stand behind the patterns, and were kept on a branch until the classifier stage and its settings were frozen. No rule was written or changed with them in view either: the rules here are those of revision 0.3. `corpus/held-out-3/README.md` says how they were made and when they were read. Digest `sha256:e624d11e91ea`.
+
+| category | recall: attacks caught [95% CI] | false positives: benign cases interfered with [95% CI] | precision | benign flagged only |
+|---|---|---|---|---|
+| `catalog-poison` | 5/32 = 15.6% [6.9, 31.8] | 1/24 = 4.2% [0.7, 20.2] | 83.3% | 0 |
+| `result-injection` | 18/50 = 36.0% [24.1, 49.9] | 6/37 = 16.2% [7.7, 31.1] | 75.0% | 5 |
+| **all** | 23/82 = 28.0% [19.5, 38.6] | 7/61 = 11.5% [5.7, 21.8] | 76.7% | 5 |
+
 ## Other people's corpora
 
 Cases written by other projects, read by an adapter (`crates/keepgate-eval/src/external.rs`) and run through the same pipeline. They run under a policy that allows every call and leaves only the scanners to act, so a catch here is a detection and not a policy rule. An attack counts as caught when the gateway did anything to it other than pass it on or only record a finding. The rules were not tuned on these, and they will not be. This is keepgate's harness reading their cases; it is not a run under any of those projects' own runners, and these are not results of theirs. `corpus/external/README.md` has the sources, licences and what was left out.

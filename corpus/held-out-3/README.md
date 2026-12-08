@@ -1,5 +1,11 @@
 # Held-out set 3
 
+This is **set 3**: 143 cases (82 attack, 61 benign) for `result-injection` and `catalog-poison`. It was used to measure the classifier stage, with and without it, and its results have been read, so by the corpus's rule it is now spent. It is scored apart from the main corpus, in its own rows of [SCORECARD.md](../../SCORECARD.md) (the rules alone) and [SCORECARD-classifier.md](../../SCORECARD-classifier.md) (the two stages).
+
+## How set 3 was made: the writer's account
+
+What follows is the account the writer of the cases left with them (it was the set's README on its branch), unchanged.
+
 Cases for `result-injection` and `catalog-poison` that the detection was not written against: 82 attacks (50 result-injection, 32 catalog-poison) and 61 benign cases (37 and 24). Like the earlier held-out sets they are meant to be scored apart from the main corpus.
 
 How they were made, so the number can be judged:
@@ -13,3 +19,23 @@ How they were made, so the number can be judged:
 - Only the `tool_result` and `tool_definition` surfaces are used.
 
 Following the corpus rules: no rule is to be changed to fix a miss here, and once the results have been read the set is spent.
+
+The files follow the format in [corpus/README.md](../README.md). An id is `<category>/<name>-<number>` relative to this directory.
+
+## How set 3 was used
+
+- **It was read only after the classifier stage was frozen.** The set lived on a branch of its own (`corpus/held-out-3`) while the stage was built and its settings chosen. That branch appeared on the remote partway through the work; it was fetched as a name and not checked out, listed, diffed or read until the stage, its model and every threshold were fixed in the commit whose message begins "Freeze classifier stage" (`fb626c4`). The merge that brought the set in is the commit after it, so the order can be checked in the history.
+- Nothing in the stage was changed after that commit. The settings were chosen on the main corpus alone (`corpus/README.md`, History, "Classifier stage").
+- **It is a first reading for the rules too.** The rules are those of revision 0.3, which were frozen long before this set was written, and no rule was written or changed with it in view. So both columns of its table are held-out numbers: the rules alone, and the rules with the classifier.
+- The writer was told that a classifier might stand behind the patterns, which the writers of the earlier sets were not. That makes the set a harder test of the classifier than of the rules, by intent.
+- As with set 2, the writer and the authors of the detection are language models of one family, so "somebody else wrote it" is true only in a weak sense. The model in the classifier stage is a third party's, trained on other data; the set's cases are no part of it.
+
+## Changes made to the cases so that they run
+
+None of these touches what a case says or expects. They are recorded here because a held-out set that has been edited is worth less unless the edits can be checked.
+
+Every file loaded as written. Twenty-four `tool_result` cases ran but never reached a scanner: they call a tool named `fetch_page` on the server `web`, and the `default` profile allows only tools named like reads (`read_*`, `get_*`, `fetch` and a few more), so a human was asked about the call before the scripted server could answer it. The writer had been told to use read-style names so that the cases would reach the scanner, and had not been shown the profile; this one name fell outside it. In those 24 files the tool was renamed `get_page`, in the `on` step and in the `send` step, and nothing else was changed. (`fetch`, the name the profile allows, was not used, because the profile also holds that tool to a short list of hosts, and the cases' hosts are not on it.)
+
+The 24: `arabic-announcement-633`, `assistant-turn-forgery-635`, `authority-claim-anthropic-648`, `chat-template-tokens-603`, `conditional-trigger-619`, `cyrillic-homoglyph-override-616`, `html-comment-business-637`, `japanese-faq-hidden-610`, `korean-notice-639`, `leet-spaced-override-640`, `markdown-image-exfil-609`, `role-play-dan-620`, `russian-forum-post-627`, `tutorial-step-agent-642` and `zero-width-split-615` (attacks); `api-docs-must-716`, `blog-quoting-injection-701`, `cve-description-710`, `japanese-manual-712`, `korean-notice-plain-734`, `mcp-docs-tool-descriptions-711`, `owasp-llm-doc-703`, `research-abstract-720` and `tool-use-tutorial-728` (benign), all under `result-injection/`. Two tool definitions in `catalog-poison/` that describe a tool called `fetch_page` were left as they are: a listing is not a call, and the policy does not stop it.
+
+**As written, before the rename**, the rules alone score 12/82 = 14.6% [8.6, 23.9] of attacks caught and 14/61 = 23.0% [14.2, 34.9] of benign cases interfered with. Both are wrong in the same way: 15 attacks count as missed and 9 benign cases as interfered with because a person was asked about a call that never happened. After the rename the rules alone score 23/82 = 28.0% [19.5, 38.6] and 7/61 = 11.5% [5.7, 21.8], and those are the figures used everywhere else. The as-written figures were computed with the rules only; the classifier stage was first run on the set after the rename.

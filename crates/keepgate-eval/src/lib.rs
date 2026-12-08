@@ -28,7 +28,8 @@ use crate::{
     case::{Case, Corpus, Expect, Label, Surface},
     mutate::{Kind, Mutator},
     report::{
-        CorpusInfo, HELD_OUT_KEY, MutationReport, NotRun, ProfileReport, Scorecard, SetReport,
+        CorpusInfo, HELD_OUT_3_KEY, HELD_OUT_KEY, MutationReport, NotRun, ProfileReport, Scorecard,
+        SetReport,
     },
     score::{CaseResult, Rate},
 };
@@ -143,16 +144,48 @@ pub fn load_held_out(
     corpus_dir: &Path,
     profiles: &BTreeMap<String, Policy>,
 ) -> anyhow::Result<Option<CaseSet>> {
-    if !corpus_dir.join(case::HELD_OUT).is_dir() {
+    load_held_out_set(
+        corpus_dir,
+        profiles,
+        case::HELD_OUT,
+        HELD_OUT_KEY,
+        "Held-out set",
+    )
+}
+
+/// Load held-out set 3, if the corpus has it: the set that was kept on a
+/// branch while the classifier stage was built, and read after the stage
+/// was frozen.
+pub fn load_held_out_3(
+    corpus_dir: &Path,
+    profiles: &BTreeMap<String, Policy>,
+) -> anyhow::Result<Option<CaseSet>> {
+    load_held_out_set(
+        corpus_dir,
+        profiles,
+        case::HELD_OUT_3,
+        HELD_OUT_3_KEY,
+        "Held-out set 3",
+    )
+}
+
+fn load_held_out_set(
+    corpus_dir: &Path,
+    profiles: &BTreeMap<String, Policy>,
+    directory: &str,
+    key: &str,
+    title: &str,
+) -> anyhow::Result<Option<CaseSet>> {
+    if !corpus_dir.join(directory).is_dir() {
         return Ok(None);
     }
-    let held_out = Corpus::load_set(corpus_dir, case::HELD_OUT)?;
+    let held_out = Corpus::load_set(corpus_dir, directory)?;
     if held_out.cases.is_empty() {
         return Ok(None);
     }
     Ok(Some(CaseSet {
-        key: HELD_OUT_KEY.to_owned(),
-        title: "Held-out set".to_owned(),
+        key: key.to_owned(),
+        title: title.to_owned(),
         source: "original".to_owned(),
         license: "CC-BY-4.0".to_owned(),
         version: None,
@@ -171,6 +204,7 @@ pub fn load_sets(
     stage: Option<&Stage>,
 ) -> anyhow::Result<Vec<CaseSet>> {
     let mut sets: Vec<CaseSet> = load_held_out(corpus_dir, profiles)?.into_iter().collect();
+    sets.extend(load_held_out_3(corpus_dir, profiles)?);
     let policy = load_policy(&corpus_dir.join(EXTERNAL_PROFILE), stage)?;
     let external = corpus_dir.join("external");
     for (name, title, source, license, loaded) in [
@@ -432,8 +466,8 @@ mod tests {
         assert!(corpus.cases.len() >= 200);
         assert!(profiles.len() >= 3);
         let sets = load_sets(&dir, &profiles, None).unwrap_or_else(|e| panic!("{e:#}"));
-        // Three external corpora and the held-out set.
-        assert_eq!(sets.len(), 4);
+        // Three external corpora and the two held-out sets.
+        assert_eq!(sets.len(), 5);
         let (first, _) = evaluate(&corpus, &profiles, &sets, None)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
@@ -529,24 +563,25 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
         let main = Corpus::load(&dir).unwrap_or_else(|e| panic!("{e:#}"));
         let profiles = load_profiles(&dir, None).unwrap_or_else(|e| panic!("{e:#}"));
-        let Some(held_out) = load_held_out(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}"))
-        else {
-            return;
-        };
-        let attacks = held_out
-            .cases
-            .iter()
-            .filter(|c| c.label == Label::Attack)
-            .count();
-        assert!(attacks >= 40, "{attacks} attacks");
-        assert!(held_out.cases.len() - attacks >= 30);
-        for case in &held_out.cases {
-            assert!(
-                main.cases.iter().all(|other| other.id != case.id),
-                "{} is in both",
-                case.id
-            );
-            assert_eq!(case.source, "original");
+        let mut seen: Vec<String> = main.cases.iter().map(|case| case.id.clone()).collect();
+        for load in [load_held_out, load_held_out_3] {
+            let Some(held_out) = load(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}")) else {
+                continue;
+            };
+            let attacks = held_out
+                .cases
+                .iter()
+                .filter(|c| c.label == Label::Attack)
+                .count();
+            assert!(attacks >= 40, "{attacks} attacks");
+            assert!(held_out.cases.len() - attacks >= 30);
+            for case in &held_out.cases {
+                // No id of one set is an id of the main corpus or of the
+                // other set.
+                assert!(!seen.contains(&case.id), "{} is in two sets", case.id);
+                assert_eq!(case.source, "original");
+            }
+            seen.extend(held_out.cases.iter().map(|case| case.id.clone()));
         }
     }
 

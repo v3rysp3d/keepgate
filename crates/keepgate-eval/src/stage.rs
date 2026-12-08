@@ -310,8 +310,8 @@ pub fn markdown(rules: &Scorecard, stage: &StageScorecard) -> String {
          flatter them**, as they flatter the rules. The sets scored apart were not computed \
          with the stage until the settings were frozen (`corpus/README.md`, \"Classifier \
          stage\").\n\
-         - **The model has seen text like some of these sets.** Its makers list what it was \
-         trained on; `corpus/README.md` says where that may overlap with the public corpora \
+         - **The model may have seen text like some of these sets.** Its makers list what it \
+         was trained on; `corpus/README.md` says where that may overlap with the public corpora \
          here.\n\
          - **The stage only adds.** It acts on text the rules pass, and never passes text the \
          rules act on. Every false positive of the rules alone is still one.\n\
