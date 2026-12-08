@@ -485,6 +485,9 @@ impl Mediator {
         // An approval that came back with the call, or the state of an
         // upstream round keepgate is carrying.
         let mut approved = false;
+        // The call was counted against its rate limits when it first came
+        // and a person was asked about it; this is its retry.
+        let mut counted = false;
         let mut mrtr = None;
         let mut carried_state = None;
         match call.request_state {
@@ -530,6 +533,7 @@ impl Mediator {
                             self.approvals.remember(binding, duration);
                         }
                         approved = true;
+                        counted = true;
                     }
                     Phase::Relay => {
                         approval::restore_renamed(&mut responses, &envelope.keys);
@@ -671,9 +675,12 @@ impl Mediator {
             notes.push(format!("{what} (see `keepgate pins diff`)"));
         }
 
-        // Rate limits. A retry that carries keepgate's own sealed state is
-        // the continuation of a call that was counted when it first came.
-        if mrtr.is_none()
+        // Rate limits. The retry that carries a person's approval is the
+        // call that was counted when it was asked about; the approval is
+        // sealed and works once, so it cannot be used to call for free.
+        // Every other request counts, a further round of the server's own
+        // input requests included.
+        if !counted
             && let Err(refusal) = self.buckets.take(
                 self.policy.limits_for(&self.server, tool),
                 tool,

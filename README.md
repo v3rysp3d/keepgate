@@ -432,7 +432,7 @@ Every block whose `match` names a call applies to it. A block needs `rate`, `max
 
 > keepgate refused this call to fs.search_files: it is being called too often (limit fs: 60/min (burst 20) per tool). The call was not made. Wait about 3 seconds before calling it again; a retry before then will be refused as well.
 
-A call the policy denies is not counted. A call that is put to a person is counted once, when it is asked about, and the approved retry is the same call.
+A call the policy denies is not counted. A call that is put to a person is counted once, when it is asked about, and the approved retry is the same call. Each further round of a server's own input requests is a request to the server and is counted.
 
 **Result size.** A tool result larger than the smallest `max_result` that applies (its size as JSON) is cut to it or refused. `truncate` keeps content blocks whole and in order while they fit, shortens the first text block that does not, leaves out what follows, and drops `structuredContent` unless all of it still fits; a last text block says what was left out. `deny` replaces the result with an error. A result that is not a tool result cannot be cut and is refused. The cap is applied before scanning, so what is left is scanned as usual. Resources and prompts are not capped.
 

@@ -986,9 +986,16 @@ fn explain(policy: &Policy, call: &CallSpec) -> String {
         let _ = writeln!(out, "reason: {reason}");
     }
     if verdict.decision == Decision::Ask {
+        let channels: Vec<String> = policy
+            .approvals()
+            .channels
+            .iter()
+            .map(|channel| format!("{channel:?}").to_lowercase())
+            .collect();
         let _ = writeln!(
             out,
-            "note: this version has no approval channel, so `ask` is treated as `{}` (defaults.on_ask_unavailable)",
+            "note: a person is asked through {}; when nobody can be reached, `ask` becomes `{}` (defaults.on_ask_unavailable)",
+            channels.join(", then "),
             match policy.defaults().on_ask_unavailable {
                 keepgate_policy::AskFallback::Deny => "deny",
                 keepgate_policy::AskFallback::Allow => "allow",
@@ -1107,7 +1114,7 @@ mod tests {
             explain_call(r#"{"server":"fs","tool":"write_file"}"#),
             "decision: ask\n\
              \x20 no rule matched; the default applies\n\
-             note: this version has no approval channel, so `ask` is treated as `deny` (defaults.on_ask_unavailable)\n"
+             note: a person is asked through elicitation; when nobody can be reached, `ask` becomes `deny` (defaults.on_ask_unavailable)\n"
         );
     }
 
