@@ -84,13 +84,17 @@ async fn a_tool_called_too_often_is_refused_with_a_hint_to_wait() {
     assert_eq!(answer.get("error"), None);
     assert_eq!(answer["result"]["isError"], true);
     let text = answer["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(
-        text.starts_with(
-            "keepgate refused this call to fixture.search: it is being called too often (limit \
-             searches: 2/h (burst 2) per tool). The call was not made. Wait about 1800 seconds"
-        ),
-        "{text}"
-    );
+    let prefix = "keepgate refused this call to fixture.search: it is being called too often (limit \
+                  searches: 2/h (burst 2) per tool). The call was not made. Wait about ";
+    assert!(text.starts_with(prefix), "{text}");
+    // The bucket refills while the test runs, so on a loaded machine the
+    // wait can be a few seconds under the full 1800.
+    let wait: u64 = text[prefix.len()..]
+        .split(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no wait in {text}"));
+    assert!((1700..=1800).contains(&wait), "{text}");
     let verdict = &answer["result"]["_meta"][DECISION_META_KEY];
     assert_eq!(verdict["cause"], "rate_limit");
     assert_eq!(verdict["decision"], "deny");
