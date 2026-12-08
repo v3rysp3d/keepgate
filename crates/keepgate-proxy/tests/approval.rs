@@ -545,6 +545,47 @@ fn legacy_call(id: u64, arguments: Value) -> Value {
     }})
 }
 
+/// A call held for approval has not gone to the server, but its id is in
+/// use all the same. A request that took it would be in flight when the
+/// approved call goes up, and the server could then answer either as the
+/// other. (See `tests/ids.rs` for the calls that are not held.)
+#[tokio::test]
+async fn the_id_of_a_held_call_cannot_be_taken_by_another_request() {
+    let (mut client, mut server) = peers(POLICY);
+    handshake(&mut client, &mut server, INITIALIZE).await;
+
+    client.send(legacy_call(1, json!({"path": "/tmp/a"}))).await;
+    let request = client.recv().await.unwrap();
+    assert_eq!(request["method"], "elicitation/create");
+
+    for id in [json!(1), json!("1")] {
+        client
+            .send(json!({"jsonrpc": "2.0", "id": id, "method": "ping"}))
+            .await;
+        let refusal = client.recv().await.unwrap();
+        assert_eq!(refusal["id"], id);
+        assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
+    }
+    server.expect_silence().await;
+
+    // The held call is still there to approve, and its result is a tool
+    // result: scanned, here redacted.
+    client
+        .send(json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+            "action": "accept", "content": {"decision": "allow once"}
+        }}))
+        .await;
+    let forwarded = server.recv().await.unwrap();
+    assert_eq!(forwarded["method"], "tools/call");
+    let token = format!("ghp_{}", "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6");
+    server
+        .send(json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": token}]}}))
+        .await;
+    let answer = client.recv().await.unwrap();
+    assert_eq!(answer["id"], 1);
+    assert_eq!(text_of(&answer), "[REDACTED:github-token:1]");
+}
+
 #[tokio::test]
 async fn a_handshake_era_client_gets_an_elicitation_request() {
     let (mut client, mut server) = peers(POLICY);

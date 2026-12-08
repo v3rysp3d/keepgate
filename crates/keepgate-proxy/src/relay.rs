@@ -82,6 +82,36 @@ enum Pending {
     ReadResource(String),
     GetPrompt(String),
     Other,
+    /// The client cancelled the request. A server need not honour that, so
+    /// the entry stays until an answer comes (and is dropped) or the entry
+    /// is one of too many (see `MAX_CANCELLED`): while it is here, the id
+    /// is not free for another request.
+    Cancelled,
+}
+
+/// A request in flight: its id as the client wrote it, and what it was.
+struct InFlight {
+    id: RequestId,
+    kind: Pending,
+}
+
+/// The id every spelling of `id` that a client would take for the same one
+/// is filed under.
+///
+/// A response is matched to its request by id, and the SDK's client (like
+/// others) takes the response id `"1"` for the answer to its request `1`.
+/// If keepgate kept the two apart, a request under one spelling could be in
+/// flight beside a mediated request under the other, and a server could
+/// answer the mediated one under the spelling keepgate does nothing to. So
+/// a string that reads as an integer is that integer here. (`1.0` and `1e0`
+/// are already the number 1 when the SDK has read them.)
+fn canonical_id(id: &RequestId) -> RequestId {
+    match id {
+        RequestId::String(text) => text
+            .parse::<i64>()
+            .map_or_else(|_| id.clone(), RequestId::Number),
+        RequestId::Number(_) => id.clone(),
+    }
 }
 
 /// A `tools/call` kept back until a human answers.
@@ -128,6 +158,12 @@ const MAX_PROBE_PAGES: u32 = 64;
 
 /// Most calls held for an answer at once.
 const MAX_HELD: usize = 32;
+
+/// Most cancelled requests whose ids are kept from reuse while no answer to
+/// them has come. A server that honours a cancellation never answers, so
+/// without a bound these would be kept for the whole session. Past it the
+/// oldest is forgotten, and a late answer to it is still dropped.
+const MAX_CANCELLED: usize = 1024;
 
 /// The requests from the client that keepgate does something with: decides,
 /// filters the answer to, or scans the answer to. One of these that the SDK
@@ -179,6 +215,7 @@ where
         let mut state = State {
             mediator,
             pending: HashMap::new(),
+            cancelled: VecDeque::new(),
             held: HashMap::new(),
             elicitations: HashMap::new(),
             next_elicitation: 0,
@@ -259,11 +296,18 @@ where
 /// Everything the relay loop mutates, apart from the transports.
 struct State<DE, UE> {
     mediator: Mediator,
-    pending: HashMap<RequestId, Pending>,
-    /// Calls waiting for a human, by the id of the client's request.
+    /// The client's requests that are with the server, by [`canonical_id`].
+    /// With `held`, this is every id the client has in use: a request under
+    /// an id that is in either is refused, so an answer can only ever be
+    /// the answer to one request.
+    pending: HashMap<RequestId, InFlight>,
+    /// The ids of the cancelled entries of `pending`, oldest first.
+    cancelled: VecDeque<RequestId>,
+    /// Calls waiting for a human, by the [`canonical_id`] of the client's
+    /// request.
     held: HashMap<RequestId, Held>,
-    /// keepgate's own elicitation requests to the client: their id to the id
-    /// of the call each is about.
+    /// keepgate's own elicitation requests to the client: their id to the
+    /// key in `held` of the call each is about.
     elicitations: HashMap<RequestId, RequestId>,
     next_elicitation: u64,
     /// keepgate's own `tools/list` requests to the server that have not
@@ -318,6 +362,34 @@ where
         match &mut message {
             JsonRpcMessage::Request(request) => {
                 let id = request.id.clone();
+                let key = canonical_id(&id);
+                // An answer is matched to its request by id, and what is
+                // done to it depends on what the request was. Under an id
+                // already in use, this request would take over the entry
+                // of the first (`ping` after a `tools/call`, and the
+                // call's result is passed on unscanned), or stand beside
+                // it for the server to choose between. Both revisions of
+                // the protocol forbid the reuse (2025-11-25 for the whole
+                // session, 2026-07-28 while the first is unanswered), so
+                // it is refused, whatever the two requests are, before
+                // anything is decided or recorded about it. This holds
+                // while observing too: it is the relay keeping its own
+                // books straight, not a policy.
+                if self.pending.contains_key(&key)
+                    || self.held.contains_key(&key)
+                    || self.probes.contains_key(&id)
+                {
+                    tracing::warn!(?id, "refusing a request whose id is already in use");
+                    let error = ErrorData::invalid_request(
+                        format!(
+                            "keepgate: the request id {id} is already in use by a request that \
+                             has not been answered, so this request was not forwarded"
+                        ),
+                        None,
+                    );
+                    self.send_down(downstream, ServerJsonRpcMessage::error(error, Some(id)));
+                    return;
+                }
                 let pending = match &mut request.request {
                     ClientRequest::CallToolRequest(call) => {
                         let meta = call.extensions.get::<RequestMetaObject>();
@@ -452,7 +524,7 @@ where
                     }
                     _ => Pending::Other,
                 };
-                self.pending.insert(id, pending);
+                self.pending.insert(key, InFlight { id, kind: pending });
             }
             JsonRpcMessage::Notification(notification) => {
                 // The same message without an id is a notification, and a
@@ -474,17 +546,14 @@ where
                     &notification.notification
                     && let Some(id) = &cancelled.params.request_id
                 {
-                    if let Some(held) = self.held.remove(id) {
+                    let key = canonical_id(id);
+                    if let Some(held) = self.held.remove(&key) {
                         // The call never went upstream, so neither does its
                         // cancellation.
                         self.release(downstream, held, Answer::Cancelled, false);
                         return;
                     }
-                    if let Some(Pending::CallTool(ticket)) = self.pending.remove(id) {
-                        // A late answer to this request is now dropped by
-                        // `on_server_message`, as the specification expects.
-                        self.mediator.record_outcome(ticket, Outcome::Cancelled, 0);
-                    }
+                    self.cancel_pending(key);
                 }
             }
             // The client answering a request: one the server made of it, or
@@ -580,7 +649,8 @@ where
                     self.finish_decision(downstream, id, decision, modern);
                     return;
                 };
-                self.elicitations.insert(request_id.clone(), id.clone());
+                self.elicitations
+                    .insert(request_id.clone(), canonical_id(&id));
                 self.send_down(downstream, request);
                 HeldChannel::Elicit { request_id }
             }
@@ -593,7 +663,7 @@ where
         };
         let deadline = Instant::now() + self.mediator.approval_ttl();
         self.held.insert(
-            id,
+            canonical_id(&id),
             Held {
                 message,
                 ask,
@@ -636,8 +706,13 @@ where
                     call.params.input_responses = responses;
                     call.params.request_state = state;
                 }
-                self.pending
-                    .insert(call_id.clone(), Pending::CallTool(ticket));
+                self.pending.insert(
+                    call_id.clone(),
+                    InFlight {
+                        id: request.id.clone(),
+                        kind: Pending::CallTool(ticket),
+                    },
+                );
                 self.send_up(upstream, message);
             }
         }
@@ -816,12 +891,18 @@ where
                     }
                     return;
                 }
-                match self.pending.remove(&response.id) {
+                let answered = self.pending.remove(&canonical_id(&response.id));
+                // Whatever spelling the server used, the answer goes to
+                // the client under the id its request had.
+                if let Some(in_flight) = &answered {
+                    response.id = in_flight.id.clone();
+                }
+                match answered.map(|in_flight| in_flight.kind) {
                     // An answer to nothing the client is waiting for: a
                     // cancelled request, a repeated answer, or an invented
                     // id. No client can use it, and forwarding it would let
                     // a server slip an unmediated result past the relay.
-                    None => {
+                    None | Some(Pending::Cancelled) => {
                         tracing::debug!(id = ?response.id, "dropping a response that answers no pending request");
                         return;
                     }
@@ -885,15 +966,19 @@ where
             JsonRpcMessage::Error(error) => {
                 // An error without an id answers a message the server could
                 // not read; it is passed on as it is.
-                if let Some(id) = &error.id {
+                if let Some(id) = error.id.clone().as_ref() {
                     if self.probes.remove(id).is_some() {
                         tracing::debug!("the server refused keepgate's own tools/list");
                         return;
                     }
-                    match self.pending.remove(id) {
-                        None => {
+                    let answered = self.pending.remove(&canonical_id(id));
+                    if let Some(in_flight) = &answered {
+                        error.id = Some(in_flight.id.clone());
+                    }
+                    match answered.map(|in_flight| in_flight.kind) {
+                        None | Some(Pending::Cancelled) => {
                             tracing::debug!(
-                                ?id,
+                                id = ?error.id,
                                 "dropping an error that answers no pending request"
                             );
                             return;
@@ -1018,10 +1103,43 @@ where
         self.send_up(upstream, request);
     }
 
+    /// The client cancelled the request filed under `key`. Its entry is
+    /// kept, marked: a late answer is dropped by `on_server_message`, as
+    /// the specification expects, and until then the id cannot be given to
+    /// another request for that answer to be taken as the answer to.
+    fn cancel_pending(&mut self, key: RequestId) {
+        let Some(in_flight) = self.pending.get_mut(&key) else {
+            return;
+        };
+        match std::mem::replace(&mut in_flight.kind, Pending::Cancelled) {
+            Pending::Cancelled => return,
+            Pending::CallTool(ticket) => {
+                self.mediator.record_outcome(ticket, Outcome::Cancelled, 0);
+            }
+            _ => {}
+        }
+        self.cancelled.push_back(key);
+        while self.cancelled.len() > MAX_CANCELLED {
+            let Some(oldest) = self.cancelled.pop_front() else {
+                break;
+            };
+            // Answered since, and perhaps in use again: not this entry.
+            if matches!(
+                self.pending.get(&oldest),
+                Some(InFlight {
+                    kind: Pending::Cancelled,
+                    ..
+                })
+            ) {
+                self.pending.remove(&oldest);
+            }
+        }
+    }
+
     /// The client is gone: nothing pending will be delivered.
     fn abandon_pending(&mut self, outcome: Outcome) {
         for (_, pending) in self.pending.drain() {
-            if let Pending::CallTool(ticket) = pending {
+            if let Pending::CallTool(ticket) = pending.kind {
                 self.mediator.record_outcome(ticket, outcome, 0);
             }
         }
@@ -1034,10 +1152,15 @@ where
         D: Transport<RoleServer, Error = DE>,
     {
         let pending: Vec<_> = self.pending.drain().collect();
-        for (id, pending) in pending {
-            if let Pending::CallTool(ticket) = pending {
-                self.mediator
-                    .record_outcome(ticket, Outcome::UpstreamClosed, 0);
+        for (_, InFlight { id, kind }) in pending {
+            match kind {
+                // The client is not waiting on a request it cancelled.
+                Pending::Cancelled => continue,
+                Pending::CallTool(ticket) => {
+                    self.mediator
+                        .record_outcome(ticket, Outcome::UpstreamClosed, 0);
+                }
+                _ => {}
             }
             let error = ErrorData::internal_error(
                 "keepgate: the upstream server closed the connection before answering",
