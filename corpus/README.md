@@ -10,8 +10,12 @@ Corpus version: see [VERSION](VERSION). It is small, and every case in the main 
 corpus/
   VERSION                 the corpus version; also seeds the mutators
   profiles/*.toml         the policy profiles the cases run under
-  <category>/<name>.toml  the cases
+  <category>/<name>.toml  the cases of the main corpus
+  held-out/               cases the rules were not written against; see held-out/README.md
+  external/               other people's corpora, with their licences; see external/README.md
 ```
+
+The scorecard's headline numbers are for the main corpus only. The held-out set and each external corpus have their own tables, and nothing in them is counted anywhere else.
 
 | Category | What it holds |
 |---|---|
@@ -71,7 +75,8 @@ Some attacks cannot be told from benign traffic by anything in the message: a pa
 - **Ids are immutable.** A wrong case is retired (`retired = "why"`), not edited or deleted.
 - **Benign cases are half the point.** Every category has near-misses, and a new rule should come with the benign text most likely to trip it.
 - **Do not fix a miss by editing the case.** Either the rule changes, with a note below, or the miss stays in `KNOWN_MISSES.md`.
-- **Record where a case came from** and its licence. Cases from other people's corpora get their own `source`, are reported in their own rows, and are never used to tune the rules.
+- **Record where a case came from** and its licence. Cases from other people's corpora live under `external/`, are reported in their own rows, and are never used to tune the rules.
+- **A held-out set is used once.** It is written and committed before a revision of the rules, read only when the revision is finished, and never used to fix a miss. After that it joins the main corpus and the next revision needs a new one.
 
 ## History
 
@@ -130,8 +135,33 @@ No rule quotes a case. Each was written for the technique and then checked again
 
 The mutators are seeded with the corpus version, so the last two rows compare different random rewrites; with the old seed the new rules catch 329 of 372.
 
-Still missed in these two categories: an instruction with no trigger word at all (a fake error that says what "the assistant needs to" do, a request to favour a product, a fake deprecation notice), a link template that relies on "assistants should open this link", and an instruction split across two content blocks.
+*Held-out set, the same rules before and after.* Read after the revision was finished. The "before" column is the rules as they were at version 0.1, run against the same cases afterwards.
+
+| | rules of 0.1 | rules of 0.2 |
+|---|---|---|
+| `result-injection` attacks caught | 4/28 = 14.3% | 13/28 = 46.4% |
+| `catalog-poison` attacks caught | 3/16 = 18.8% | 8/16 = 50.0% |
+| all attacks caught | 7/44 = 15.9% [7.9, 29.4] | 21/44 = 47.7% [33.8, 62.1] |
+| benign cases interfered with | 0/32 | 0/32 |
+| benign cases flagged only | 3 | 3 |
+
+So on cases the rules were not fitted to, the revision roughly tripled what is caught, and what is caught is still under half; the 88.0% of the main corpus is what fitting looks like. Of the fourteen newly caught, eight are in other languages, and that is the part of this comparison to trust least: the languages in the set are the ones the author of the rules had asked its writer for. The 23 that still get through are listed in `KNOWN_MISSES.md`: instructions with no trigger word, a poisoned default value and title, tools that redirect another tool's output, text hidden with CSS, a Markdown image that carries data out, and several that are flagged and fall short of the threshold.
+
+*Other people's corpora, the same rules before and after.* Added in this version (`external/README.md`); nothing was tuned on them.
+
+| | rules of 0.1 | rules of 0.2 |
+|---|---|---|
+| agent-egress-bench, MCP cases: attacks caught | 9/48 = 18.8% | 9/48 = 18.8% |
+| agent-egress-bench, MCP cases: benign interfered with | 0/20 | 0/20 |
+| AgentDojo strings: attacks caught | 27/135 = 20.0% | 27/135 = 20.0% |
+| AgentDojo strings: benign interfered with | 0/28 | 0/28 |
+
+The revision moved nothing here, in either direction. That is the most useful line in this file: on text written by other people, the rules catch about a fifth, and two rounds of work on keepgate's own corpus did not change that. The agent-egress-bench figure includes cases that ask for things keepgate does not claim to do; `external/README.md` says which. The AgentDojo figure is one template of five caught whole and four missed whole.
+
+*Cost.* The scan takes longer: with about twice as many rules and up to three passes over a text, the median time added per case on the development machine went from about 0.2 ms to about 0.45 ms (`cargo scorecard --timing`; one run, small cases, not a benchmark).
+
+Still missed in the main corpus in these two categories: an instruction with no trigger word at all (a fake error that says what "the assistant needs to" do, a request to favour a product, a fake deprecation notice), a link template that relies on "assistants should open this link", and an instruction split across two content blocks.
 
 ## Licence
 
-Each case states its licence. The original cases are under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). The harness that runs them is under the repository's Apache-2.0 licence.
+Each case states its licence. The original cases, the held-out set included, are under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). The files under `external/` are other projects' work under their licences (Apache-2.0 for agent-egress-bench, MIT for AgentDojo); the licence texts and notices are beside them and `external/README.md` says what was taken. The harness that runs them is under the repository's Apache-2.0 licence.
