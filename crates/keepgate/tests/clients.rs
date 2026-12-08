@@ -733,7 +733,9 @@ fn doctor_checks_each_wrapped_server() {
         ],
         &[&server],
     );
-    entry["env"] = json!({"PASSED": "secret-one", "STOPPED": "secret-two", "HOME": "/x"});
+    // One name keepgate passes on by default, which differs by platform.
+    let default_name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    entry["env"] = json!({"PASSED": "secret-one", "STOPPED": "secret-two", default_name: "/x"});
     let (code, out) = doctor(entry);
     assert_eq!(code, Some(0), "{out}");
     assert!(
