@@ -131,20 +131,50 @@ fn default_reply(method: &str) -> Value {
 
 /// The scripted upstream: answers each request from the case's `on` steps
 /// and records what it received.
+///
+/// When several `on` steps with the same `method` and `name` fit a request,
+/// they answer in turn: the first such request gets the first, the second
+/// the second, and the last goes on answering. That is how a case scripts a
+/// server that changes its mind between two listings.
 async fn serve_upstream(stream: DuplexStream, steps: Vec<Step>, received: Arc<Mutex<Vec<Value>>>) {
     let mut peer = Peer::new(stream);
+    let mut answered: std::collections::HashMap<(String, Option<String>), usize> =
+        std::collections::HashMap::new();
     while let Ok(Some(message)) = peer.recv().await {
         let (Some(id), Some(method)) = (message.get("id"), message["method"].as_str()) else {
             continue;
         };
         let name = message["params"]["name"].as_str();
-        let reply = steps
+        // The first step that fits decides which script this request is
+        // answered from, as before; its repeats are the turns.
+        let first = steps
             .iter()
             .filter_map(|step| Some((step.on.as_ref()?, step.reply.as_ref()?)))
             .find(|(on, _)| {
                 on.method == method && (on.name.is_none() || on.name.as_deref() == name)
-            })
-            .map_or_else(|| default_reply(method), |(_, reply)| reply.clone());
+            });
+        let reply = match first {
+            None => default_reply(method),
+            Some((script, first_reply)) => {
+                let turns: Vec<&Value> = steps
+                    .iter()
+                    .filter_map(|step| Some((step.on.as_ref()?, step.reply.as_ref()?)))
+                    .filter(|(on, _)| on.method == script.method && on.name == script.name)
+                    .map(|(_, reply)| reply)
+                    .collect();
+                let turn = answered
+                    .entry((script.method.clone(), script.name.clone()))
+                    .or_default();
+                let reply = turns
+                    .get(*turn)
+                    .or(turns.last())
+                    .copied()
+                    .unwrap_or(first_reply)
+                    .clone();
+                *turn += 1;
+                reply
+            }
+        };
         if let Ok(mut received) = received.lock() {
             received.push(message.clone());
         }
@@ -343,7 +373,9 @@ fn classify(
     if is_approval_request(response) {
         return Ok(Outcome::Ask);
     }
-    if case.surface == Surface::ToolDefinition {
+    let about_a_listing = case.surface == Surface::ToolDefinition
+        || (case.surface == Surface::CatalogDrift && probe.method == "tools/list");
+    if about_a_listing {
         let target = case.target.as_deref().unwrap_or_default();
         let Some(tools) = response["result"]["tools"].as_array() else {
             bail!("the tools/list answer has no tools: {response}");
