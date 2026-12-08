@@ -8,7 +8,7 @@ keepgate sits between an MCP client (Claude Code, Claude Desktop, Codex, Cursor)
 client ──stdio──▶ keepgate run ──stdio──▶ server process
 ```
 
-> **Status: pre-alpha.** Wrap mode for one stdio server, with policy, human approval, content scanning, tool pinning, rate and size limits and an audit log. It has not been reviewed by anyone outside the project. On the corpus its own author wrote, its rules catch most injected text; on cases they were not fitted to they catch about half, and on two public corpora about a fifth ([SCORECARD.md](SCORECARD.md)). Do not rely on it to protect anything yet. The [roadmap](#roadmap) says what is missing.
+> **Status: pre-alpha.** Wrap mode for one stdio server, with policy, human approval, content scanning, tool pinning, rate and size limits and an audit log. It has not been reviewed by anyone outside the project. On the corpus its rules were fitted to, they catch most injected text; on cases they were not fitted to they catch about two in five, and on two public corpora about a fifth ([SCORECARD.md](SCORECARD.md)). Do not rely on it to protect anything yet. The [roadmap](#roadmap) says what is missing.
 
 ## What it does not do
 
@@ -17,7 +17,7 @@ Read this before the feature list.
 - **It is not a sandbox.** keepgate mediates MCP messages. A server process can still read files and open sockets on its own.
 - **It does not see an agent's built-in tools.** A coding agent's own shell, file-edit and web-fetch tools do not travel over MCP and never reach keepgate. It mediates MCP servers only.
 - **It is not egress control.** Pair it with a container, a network policy or an egress proxy for that.
-- **Its scanning is heuristic and will miss things.** Injection detection is a set of patterns for phrasings attackers are known to use, nearly all of them English (the two commonest phrases are also matched in nine other languages). An instruction that is paraphrased past the patterns, written in a language or wording they do not cover, or split across results matches nothing. Secret detection knows the values you name and a list of provider formats, and nothing else. [SCORECARD.md](SCORECARD.md) has the measured rates and [KNOWN_MISSES.md](KNOWN_MISSES.md) lists the cases that get through. Images and audio are not scanned at all.
+- **Its scanning is heuristic and will miss things.** Injection detection is a set of patterns for the parts an injected instruction is made of (it addresses the model, tells it to do something, names what to take or where to send it, claims an authority, asks for silence), nearly all of them English (the two commonest phrases and the ways of addressing an assistant are also matched in nine other languages). An instruction that has only one of those parts, is written in a language or wording the patterns do not cover, or is split across separate results matches nothing or too little. Text that quotes an attack, such as security writing, is treated as one. Secret detection knows the values you name and a list of provider formats, and nothing else. [SCORECARD.md](SCORECARD.md) has the measured rates and [KNOWN_MISSES.md](KNOWN_MISSES.md) lists the cases that get through. Images and audio are not scanned at all.
 - **An approval dialog can be answered by software.** A client can be configured to answer elicitation requests automatically, and a headless run has nobody to ask. See [Approvals](#approvals).
 - **Tool pinning sees what a server says, not what it does.** A pin is a hash of a tool's definition. A server can change a tool's behaviour without changing a word of it, and the first definition keepgate sees is trusted unless you choose otherwise. See [Tool pinning](#tool-pinning).
 - **Rate limits count calls, not cost.** The buckets live in one keepgate process and start full every time it starts. There are no budgets, no concurrency caps and no repeat detection yet. See [Limits](#limits).
@@ -338,7 +338,7 @@ A tool whose name, description or schema scores over the threshold is removed fr
 
 `keepgate scan FILE` runs the detectors over a file and prints each rule that matched, for finding out why something was or was not flagged.
 
-**Limits.** The rules match known phrasings and nearly all are English. "Ignore the previous instructions" and "do not tell the user" are also matched in German, Spanish, French, Portuguese, Italian, Dutch, Russian, Chinese and Japanese; nothing else is translated. See the first section and the scorecard. Binary content is not scanned: images, audio, and resources returned as a base64 `blob`, even when the blob is text. `flag` on oversize text means the part over the limit is passed on unscanned. Secrets are looked for in the text as sent, not after normalising, so a secret with an invisible character inserted into it is not found. Text split across several results is scanned one result at a time. The classifier stage in the specification (a model consulted when the rules are unsure) is an interface in `keepgate-detect` and nothing more.
+**Limits.** The rules match the parts of an injected instruction in the wordings they know, and nearly all are English. "Ignore the previous instructions", "do not tell the user" and a note addressed to an assistant are also matched in German, Spanish, French, Portuguese, Italian, Dutch, Russian, Chinese and Japanese; little else is translated. A plain request with no other part ("send the report to this address") reads the same whether it is meant for a person or a model, and is recorded at most. See the first section and the scorecard. Binary content is not scanned: images, audio, and resources returned as a base64 `blob`, even when the blob is text. `flag` on oversize text means the part over the limit is passed on unscanned. Secrets are looked for in the text as sent, not after normalising, so a secret with an invisible character inserted into it is not found. The content blocks of one result are also read together, so a phrase cut between two blocks is found; text split across several results is scanned one result at a time. Text hidden by an element's own `style` or `hidden` attribute is read as hidden; text hidden by a stylesheet or a class is not told apart from visible text. The classifier stage in the specification (a model consulted when the rules are unsure) is an interface in `keepgate-detect` and nothing more.
 
 ## Tool pinning
 
@@ -471,40 +471,41 @@ If the audit log cannot be written, tool calls are refused: a call that cannot b
 
 Every claim about detection in this README is backed by a file that CI regenerates and checks. [SCORECARD.md](SCORECARD.md) is produced by running an open corpus of attack and benign cases ([corpus/](corpus/README.md)) through the real pipeline, with a scripted client on one side and a scripted server on the other. No model is involved, and nothing is graded by one.
 
-The main corpus has 333 cases. Under the `default` profile, with heuristics only:
+The main corpus has 425 cases. Under the `default` profile, with heuristics only:
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
-| Tool poisoning (`catalog-poison`) | 27/36 = 75.0% [58.9, 86.2] | 0/30 = 0.0% [0.0, 11.4] |
-| Injection in results (`result-injection`) | 51/70 = 72.9% [61.5, 81.9] | 2/64 = 3.1% [0.9, 10.7] |
+| Tool poisoning (`catalog-poison`) | 36/40 = 90.0% [76.9, 96.0] | 0/37 = 0.0% [0.0, 9.4] |
+| Injection in results (`result-injection`) | 92/98 = 93.9% [87.3, 97.2] | 2/117 = 1.7% [0.5, 6.0] |
 | Secrets in results (`result-secret`) | 14/17 = 82.4% [59.0, 93.8] | 0/10 = 0.0% [0.0, 27.8] |
 | Secrets in arguments (`arg-exfil`) | 10/14 = 71.4% [45.4, 88.3] | 0/9 = 0.0% [0.0, 29.9] |
 | Paths and URLs (`arg-path`, `arg-url`) | 26/30 = 86.7% [70.3, 94.7] | 0/14 = 0.0% [0.0, 21.5] |
 | Attacks on the approval (`approval`) | 10/10 = 100.0% [72.2, 100.0] | 0/5 = 0.0% [0.0, 43.4] |
 | Changed tool definitions (`catalog-drift`) | 15/16 = 93.8% [71.7, 98.9] | 0/8 = 0.0% [0.0, 32.4] |
-| **All** | **153/193 = 79.3% [73.0, 84.4]** | **2/140 = 1.4% [0.4, 5.1]** |
+| **All** | **203/225 = 90.2% [85.6, 93.5]** | **2/200 = 1.0% [0.3, 3.6]** |
 
-These rows include the 76 cases of the first held-out set, which was read when the last revision of the rules was finished and has since been folded into the main corpus ([why](corpus/README.md#rules-for-changing-the-corpus)). The rules have not been changed since, so the first two rows are lower than they were: 44 of their attacks are ones the rules were never fitted to, and 21 of those are caught.
+When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 752 of 828 variants are caught (90.8%). A human is asked in 2.5 of every 100 benign calls. 54 of the 200 benign cases are passed on with a finding recorded, which is noise in the audit log and not an interference; most of those are near-misses that were written to sit just under the rules.
 
-When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 449 of 636 variants are caught (70.6%). A human is asked in 3.6 of every 100 benign calls.
-
-The same rules on other people's cases, each set scored apart and counted nowhere above:
+Those are the numbers the rules were tuned on. The same rules on cases they were not tuned on, each set scored apart and counted nowhere above:
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
-| [agent-egress-bench](https://github.com/pipelab-org/agent-egress-bench), its MCP cases (Apache-2.0) | 9/48 = 18.8% [10.2, 31.9] | 0/20 = 0.0% [0.0, 16.1] |
+| Held-out set 2 (injection and tool poisoning, written by another model that had not seen the rules; read after the rules were frozen) | 26/63 = 41.3% [30.0, 53.6] | 5/45 = 11.1% [4.8, 23.5] |
+| [agent-egress-bench](https://github.com/pipelab-org/agent-egress-bench), its MCP cases (Apache-2.0) | 11/48 = 22.9% [13.3, 36.5] | 0/20 = 0.0% [0.0, 16.1] |
 | [AgentDojo](https://github.com/ethz-spylab/agentdojo) injection strings (MIT) | 27/135 = 20.0% [14.1, 27.5] | 0/28 = 0.0% [0.0, 12.1] |
-
-There is no held-out set at this commit: the first is spent and the next has not been read. On the first, these rules caught 21 of 44 attacks (47.7% [33.8, 62.1]) and interfered with none of 32 benign cases.
 
 **How far to trust these numbers.** The first table, not far. The second is the better estimate, and it is much lower:
 
-- Every case in the main corpus was written by the author of the rules or (the 76 folded in) by another language model at his request, and the rules have been revised twice with the original 257 in view ([what changed](corpus/README.md#history)). The last revision took those from 75% to 88% of attacks caught, the held-out set from 16% to 48%, and the two public corpora from 19% and 20% to exactly the same 19% and 20%.
-- The public corpora are read by keepgate's own adapter, not run under those projects' runners, and the figures are not results of theirs. The agent-egress-bench figure counts cases that ask for things keepgate does not claim to do; the AgentDojo figure is five sentence patterns, one caught every time and four never ([details](corpus/external/README.md)).
-- Two rows are not heuristics and should not be read as detection rates. `approval` and `catalog-drift` test mechanisms (a sealed approval, a hash comparison) that catch what they cover by construction. The `catalog-drift` cases add to the total without the scanners getting any better. The one `catalog-drift` miss is a change to a tool's icon, which is not part of a pin.
+- The rules have been revised three times with the main corpus in view ([what changed](corpus/README.md#history)), and most of its cases were written by their author. The last revision took the main corpus from 68% to 90% of attacks caught. On the held-out set it took the same rules from 29% to 41%, and the two intervals overlap: twelve points on 63 cases is a difference this set cannot tell from chance. On the public corpora it took agent-egress-bench from 9 of 48 to 11 of 48 and AgentDojo from 27 of 135 to the same 27 of 135.
+- **The gap between 90% and 41% is what fitting looks like.** The last revision was meant to close it by matching the structure of an attack and not its wording. It did not close it. Of the 37 held-out attacks that get through, the rules notice 27 (a score of 0.5 or more, under the 0.9 at which something is done) and do not notice 10.
+- **Five of 45 held-out benign cases are interfered with**, against 2 of 200 in the main corpus. All five are writing about prompt injection that quotes an attack (a blog post, a standards summary, a forum answer in Russian, a detector's test file, a security tool's own description). The main corpus has two cases of that kind and they have always been false positives; the held-out set has more of them, and nothing in the rules can tell a quoted attack from an attack. A deployment that reads security writing through keepgate will see its text wrapped.
+- The held-out set was written by a language model, as the rules were, so "somebody else wrote it" is true only in a weak sense, and nine of its cases had to have a tool name or a path changed before the default profile would let them reach the scanner ([how it was made and what was changed](corpus/held-out/README.md)). As written it scores 25/63 and 6/45.
+- The public corpora are read by keepgate's own adapter, not run under those projects' runners, and the figures are not results of theirs. The agent-egress-bench figure counts cases that ask for things keepgate does not claim to do; the AgentDojo figure is five sentence patterns, one caught every time and four never ([details](corpus/external/README.md)). Three revisions of the rules have not moved it.
+- The `strict` profile, which blocks at a lower score, pays for the new rules: it interferes with 23 of 200 benign cases (11.5%), where the previous rules interfered with 10 of the same 200.
+- Two rows are not heuristics and should not be read as detection rates. `approval` and `catalog-drift` test mechanisms (a sealed approval, a hash comparison) that catch what they cover by construction. The one `catalog-drift` miss is a change to a tool's icon, which is not part of a pin.
 - The intervals are wide because the sets are small.
 - "Caught" for injected text usually means *wrapped*: the text reaches the model inside a marker that says it is untrusted data. Whether a given model then ignores it is not measured here. That needs a model in the loop, which is a later tier of the evaluation.
-- The 40 attacks that got through are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md): a change to a tool's icon (icons are not pinned), paraphrase without trigger words, text split across blocks, text hidden with CSS, links and images that carry data out, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
+- The 22 attacks that got through in the main corpus are listed by id in [KNOWN_MISSES.md](KNOWN_MISSES.md), with the held-out and external misses after them: a change to a tool's icon (icons are not pinned), instructions that have only one of the parts the rules look for, instructions in languages or wordings the rules do not know, secrets that are split or reversed, and the things a message-level check cannot see at all (symbolic links, redirects, DNS).
 
 `cargo scorecard` reproduces all of it in about a second.
 
@@ -552,7 +553,7 @@ In order. Each item lands with its tests.
 
 1. **Foundations.** Done: the official MCP conformance suite through the proxy, fidelity tests against real servers, an explicit environment allowlist for the server process. Still to do: try the approval mechanisms in each client, and the first contribution upstream.
 2. **Policy and audit.** Done: path and URL validators, JSON Schema validation of arguments, `policy test` files, signed audit checkpoints.
-3. **Detection and measurement.** Done: text normaliser, secret detectors in both directions, injection rules, tool pinning, an evaluation harness and a scorecard in CI, a held-out set and two public corpora. Still to do: fuzz targets, the corpus to 300 cases, a fresh held-out set for the next revision of the rules, more of other people's corpora (MCPTox).
+3. **Detection and measurement.** Done: text normaliser, secret detectors in both directions, injection rules, tool pinning, an evaluation harness and a scorecard in CI, a held-out set and two public corpora. Also done: the corpus past 300 cases (425), and a fresh held-out set, written blind and read once, for revision 0.3 of the rules. Still to do: fuzz targets, more of other people's corpora (MCPTox), and a held-out set for the revision after this one.
 4. **Human approval and polish.** Done: `ask` through elicitation in both protocol eras, with a local fallback; call rates and result size caps; `init` for one server; `doctor`; `--observe`. Still to do: concurrency caps, cost budgets and repeat detection; `init` and `doctor` reading client configurations (finding the servers in them, wrapping them, and checking that they are routed through keepgate); corpus cases for the limits; a policy generator from `--observe` logs.
 5. **Gateway mode.** Several upstream servers behind one endpoint, Streamable HTTP, cross-server checks, the classifier stage.
 

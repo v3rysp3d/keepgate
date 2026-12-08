@@ -180,12 +180,12 @@ impl Scorecard {
         );
         out.push_str(
             "## Read this first\n\n\
-             - **The main corpus and the rules have the same author.** Every case in it was \
-             written by the person who wrote the detection rules, with the rules in view, and \
-             the rules have been revised twice with it in view (`corpus/README.md`, History). \
-             Its numbers are an upper bound. The rows to read first are further down: the \
-             held-out set, and other people's corpora. They are lower, and they are the better \
-             estimate.\n\
+             - **The rules were fitted to the main corpus.** Most of its cases were written by \
+             the author of the detection rules with the rules in view; the rest are a held-out \
+             set that was folded in once it had been read. The rules have been revised three \
+             times with the main corpus in view (`corpus/README.md`, History). Its numbers are \
+             an upper bound. The rows to read first are further down: the held-out set, and \
+             other people's corpora. They are lower, and they are the better estimate.\n\
              - **Nothing is mixed.** The held-out set and each external corpus have their own \
              tables and are in none of the main corpus's numbers. No rule was changed to fix a \
              miss in either.\n\
@@ -261,10 +261,11 @@ impl Scorecard {
                 out,
                 "\n## Held-out set\n\n\
                  {} cases ({} attack, {} benign) for `result-injection` and `catalog-poison`, \
-                 under `{}`. They were written without the rules in view and committed before \
-                 the last revision of the rules began; nobody looked at how they scored until \
-                 it was finished. `corpus/held-out/README.md` says how they were made and why \
-                 \"held out\" is true only in a weak sense. Digest `{}`.\n",
+                 under `{}`. They were written without the rules in view and kept apart from \
+                 the author of the rules until the last revision of the rules was frozen; \
+                 nobody looked at how they scored before that. `corpus/held-out/README.md` says \
+                 how they were made, what was changed so that they run, and why \"held out\" \
+                 is true only in a weak sense. Digest `{}`.\n",
                 set.cases.len(),
                 set.attack,
                 set.benign,
