@@ -2,7 +2,7 @@
 //! calls and their results, tool listings, resources and prompts.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::Instant,
 };
 
@@ -14,9 +14,9 @@ use keepgate_policy::{
     SchemaMode, Verdict,
 };
 use rmcp::model::{
-    CallToolResult, ContentBlock, ElicitRequestParams, ErrorData, GetPromptResult, InputRequest,
-    InputRequiredResult, JsonObject, ListToolsResult, MetaObject, ReadResourceResult,
-    ServerNotification, ServerRequest, ServerResult, Tool,
+    CallToolResult, ContentBlock, DetailedTask, ElicitRequestParams, ErrorData, GetPromptResult,
+    InputRequest, InputRequests, InputRequiredResult, JsonObject, ListToolsResult, MetaObject,
+    ReadResourceResult, ServerNotification, ServerRequest, ServerResult, TaskPayload, Tool,
 };
 use serde_json::{Value, json};
 
@@ -89,6 +89,12 @@ pub struct Mediator {
     legacy_elicitation: bool,
     /// Tools withheld because their definition scanned as an injection.
     withheld: HashSet<String>,
+    /// The calls that were answered with a task handle, by the task's id:
+    /// the result of the task is the result of the call, whenever and by
+    /// whatever request it is fetched.
+    tasks: HashMap<String, CallTicket>,
+    /// The ids in `tasks`, oldest first.
+    task_order: VecDeque<String>,
     /// The token buckets of the policy's rate limits.
     buckets: Buckets,
     /// Decide and record everything, enforce nothing.
@@ -124,8 +130,23 @@ pub(crate) struct CallInput<'a> {
     pub(crate) elicitation: bool,
 }
 
+/// Most tasks whose calls are remembered. Past it the oldest is forgotten,
+/// and its result is then scanned as the result of a task nothing is known
+/// about: every string, with no size cap.
+const MAX_TASKS: usize = 1024;
+
+/// The notifications from a server whose text is scanned. One of these
+/// that the SDK cannot read as what it is named is scanned as raw JSON.
+const SCANNED_NOTIFICATIONS: [&str; 5] = [
+    "notifications/message",
+    "notifications/progress",
+    "notifications/cancelled",
+    "notifications/tasks",
+    "notifications/tasks/status",
+];
+
 /// A forwarded call that has not been answered yet.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct CallTicket {
     /// The tool name, made printable.
     tool: String,
@@ -231,6 +252,8 @@ impl Mediator {
             local: None,
             legacy_elicitation: false,
             withheld: HashSet::new(),
+            tasks: HashMap::new(),
+            task_order: VecDeque::new(),
             buckets: Buckets::default(),
             observe: false,
             last_call_seq: None,
@@ -1024,8 +1047,204 @@ impl Mediator {
         } else {
             self.settle_result(&ticket, result)
         };
+        // A task handle in place of the result: the result comes later, by
+        // another request, and is this call's all the same.
+        if let ServerResult::CreateTaskResult(handle) = &*result {
+            let task = handle.task.task_id.clone();
+            if self.tasks.insert(task.clone(), ticket.clone()).is_none() {
+                self.task_order.push_back(task);
+            }
+            while self.task_order.len() > MAX_TASKS {
+                if let Some(oldest) = self.task_order.pop_front() {
+                    self.tasks.remove(&oldest);
+                }
+            }
+        }
         let bytes = serde_json::to_vec(&*result).map_or(0, |json| json.len());
         self.record_outcome(ticket, outcome, bytes);
+    }
+
+    /// The ticket of the call that task `task` belongs to. For a task no
+    /// handle was seen for (it was made in another session, or is one of
+    /// too many), a ticket that names the task and nothing else.
+    fn task_ticket(&self, task: &str, modern: bool) -> CallTicket {
+        if let Some(ticket) = self.tasks.get(task) {
+            // An approval was for the call, not for what its task asks next.
+            return CallTicket {
+                approved: false,
+                forwarded_at: Instant::now(),
+                ..ticket.clone()
+            };
+        }
+        let name = format!("(task {})", printable(task));
+        CallTicket {
+            tool: name.clone(),
+            call_seq: None,
+            forwarded_at: Instant::now(),
+            approved: false,
+            modern,
+            principal: self.principal(),
+            raw_tool: name,
+            args_digest: String::new(),
+            rules: Vec::new(),
+        }
+    }
+
+    /// Handle the upstream's answer to a request about a task (`tasks/get`,
+    /// `tasks/result`, `tasks/update`, `tasks/cancel`, `tasks/list`).
+    ///
+    /// A server may answer a call with a task handle and give the call's
+    /// real result later, to one of these. That result is mediated as the
+    /// call's would have been: capped, scanned, redacted and recorded. So
+    /// is everything else such an answer can carry that the server wrote:
+    /// a status message, the error of a failed task, and the requests a
+    /// waiting task makes of the client. `Err` if the answer must not be
+    /// passed on.
+    pub(crate) fn finish_task(
+        &mut self,
+        task: &str,
+        modern: bool,
+        result: &mut ServerResult,
+    ) -> Result<(), Withheld> {
+        let ticket = self.task_ticket(task, modern);
+        if self.observe {
+            let _ = self.settle_task(&ticket, task, &mut result.clone());
+            return Ok(());
+        }
+        self.settle_task(&ticket, task, result)
+    }
+
+    fn settle_task(
+        &mut self,
+        ticket: &CallTicket,
+        task: &str,
+        result: &mut ServerResult,
+    ) -> Result<(), Withheld> {
+        match result {
+            // `tasks/result` (2025-11-25): exactly what the call would have
+            // returned.
+            ServerResult::CallToolResult(_) => {
+                let outcome = self.settle_result(ticket, result);
+                let bytes = serde_json::to_vec(&*result).map_or(0, |json| json.len());
+                self.record_outcome(ticket.clone(), outcome, bytes);
+                Ok(())
+            }
+            // `tasks/get` (2026-07-28): the task, with the result in it
+            // once there is one.
+            ServerResult::GetTaskResult(get) => {
+                self.settle_task_state(ticket, &mut get.task, &mut get.meta)
+            }
+            other => self.scan_unexpected("task", task, other),
+        }
+    }
+
+    /// Mediate the state of a task: its status message, and the result,
+    /// the error or the requests for input that come with it.
+    fn settle_task_state(
+        &mut self,
+        ticket: &CallTicket,
+        task: &mut DetailedTask,
+        meta: &mut Option<MetaObject>,
+    ) -> Result<(), Withheld> {
+        let name = ticket.tool.clone();
+        let source = format!(
+            "a task of the tool \"{name}\" on the MCP server \"{}\"",
+            self.server
+        );
+        let server = self.server.clone();
+        let withheld = |what: &str| {
+            Withheld(format!(
+                "keepgate withheld the state of a task of {server}.{name}: {what}"
+            ))
+        };
+        let refused = withheld("the scanners would not pass it");
+        let unreadable = withheld("it could not be rewritten after scanning");
+        let plain_http =
+            withheld("the server asked for the user to be sent to a URL that is not https");
+        // The status message, as a text of its own.
+        if let Some(message) = &mut task.task.status_message {
+            let mut value = Value::String(std::mem::take(message));
+            let report = self.scanner.scan_unrecognised(&mut value, &source);
+            self.record_scan("tool_result", &name, ticket.call_seq, &report);
+            if let Value::String(scanned) = value {
+                *message = scanned;
+            }
+            if report.blocked.is_some() {
+                return Err(refused);
+            }
+        }
+        match &mut task.payload {
+            TaskPayload::Completed { result } => {
+                // The result of a call that is known to be a tool call, or
+                // that has the members of one, is a tool result. Anything
+                // else is scanned as it stands, every string.
+                let known = !ticket.args_digest.is_empty();
+                let tool_shaped = ["content", "structuredContent", "isError"]
+                    .iter()
+                    .any(|member| result.contains_key(*member));
+                let typed = (known || tool_shaped)
+                    .then(|| {
+                        serde_json::from_value::<CallToolResult>(Value::Object(result.clone())).ok()
+                    })
+                    .flatten();
+                match typed {
+                    Some(tool_result) => {
+                        let mut inner = ServerResult::CallToolResult(tool_result);
+                        let outcome = self.settle_result(ticket, &mut inner);
+                        let Ok(Value::Object(settled)) = serde_json::to_value(&inner) else {
+                            return Err(unreadable);
+                        };
+                        let bytes = serde_json::to_vec(&settled).map_or(0, |json| json.len());
+                        *result = settled;
+                        self.record_outcome(ticket.clone(), outcome, bytes);
+                    }
+                    None => {
+                        let mut value = Value::Object(std::mem::take(result));
+                        let report = self.scanner.scan_unrecognised(&mut value, &source);
+                        self.record_scan("tool_result", &name, ticket.call_seq, &report);
+                        if let Value::Object(scanned) = value {
+                            *result = scanned;
+                        }
+                        if report.blocked.is_some() {
+                            return Err(refused);
+                        }
+                    }
+                }
+            }
+            TaskPayload::Failed { error } => {
+                let mut value = Value::Object(std::mem::take(error));
+                let allowed = error_elicitations_allowed(value.get("data"));
+                let report = self.scanner.scan_unrecognised(&mut value, &source);
+                self.record_scan("error", &name, ticket.call_seq, &report);
+                if let Value::Object(scanned) = value {
+                    *error = scanned;
+                }
+                if report.blocked.is_some() {
+                    return Err(refused);
+                }
+                if !allowed {
+                    return Err(plain_http);
+                }
+            }
+            TaskPayload::InputRequired { input_requests } => {
+                if !input_requests.values().all(input_request_allowed) {
+                    return Err(plain_http);
+                }
+                let mut requests = Some(std::mem::take(input_requests));
+                let found =
+                    self.scan_input_requests(&name, ticket.call_seq, &mut requests, meta, false);
+                *input_requests = requests.unwrap_or_default();
+                if let Some(families) = found {
+                    return Err(withheld(&explain_refused_request(&families)));
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        // `_meta`, for secrets.
+        let report = self.scanner.scan_requests(&mut [], meta, &source);
+        self.record_scan("tool_result", &name, ticket.call_seq, &report);
+        Ok(())
     }
 
     fn settle_result(&mut self, ticket: &CallTicket, result: &mut ServerResult) -> Outcome {
@@ -1055,8 +1274,9 @@ impl Mediator {
                 let refused = self.scan_input_requests(
                     &ticket.tool,
                     ticket.call_seq,
-                    input_required,
-                    self.observe,
+                    &mut input_required.input_requests,
+                    &mut input_required.meta,
+                    false,
                 );
                 if let Some(families) = refused {
                     // Not passed on: what the server wants the client's
@@ -1101,6 +1321,41 @@ impl Mediator {
                     self.carry_upstream_round(ticket, input_required);
                 }
                 Outcome::InputRequired
+            }
+            // The state of a task in answer to a call: mediated as it is in
+            // answer to `tasks/get`.
+            ServerResult::GetTaskResult(get) => {
+                if let Err(withheld) = self.settle_task_state(ticket, &mut get.task, &mut get.meta)
+                {
+                    replacement = Some(blocked_result(
+                        format!("{}. It was not passed on.", withheld.0),
+                        json!({
+                            "action": "blocked",
+                            "cause": "task_state",
+                            "policy": self.policy.hash(),
+                        }),
+                    ));
+                }
+                Outcome::Unrecognised
+            }
+            ServerResult::CustomResult(custom) if is_unreadable_round(&custom.0) => {
+                // It says it is a request for input and cannot be read as
+                // one, so the requests in it cannot be checked (a URL to
+                // send the user to among them). A client that reads JSON
+                // more leniently would act on it.
+                replacement = Some(blocked_result(
+                    format!(
+                        "keepgate withheld a request from {}.{}: {UNREADABLE_ROUND}. The \
+                         request was not passed on.",
+                        self.server, ticket.tool
+                    ),
+                    json!({
+                        "action": "blocked",
+                        "cause": "request_unreadable",
+                        "policy": self.policy.hash(),
+                    }),
+                ));
+                Outcome::Unrecognised
             }
             ServerResult::CustomResult(custom) => {
                 // Not a tool result the SDK knows. It is forwarded as it
@@ -1353,9 +1608,13 @@ impl Mediator {
             // the user is not sent to a URL that is not https.
             ServerResult::InputRequiredResult(input_required) => {
                 let observe = self.observe;
-                if let Some(families) =
-                    self.scan_input_requests(&name, None, input_required, observe)
-                {
+                if let Some(families) = self.scan_input_requests(
+                    &name,
+                    None,
+                    &mut input_required.input_requests,
+                    &mut input_required.meta,
+                    observe,
+                ) {
                     return Err(Withheld(format!(
                         "keepgate withheld a request from {} about the {kind} \"{name}\": {}",
                         self.server,
@@ -1375,6 +1634,25 @@ impl Mediator {
                     )));
                 }
                 Ok(())
+            }
+            // The state of a task, whatever it answers.
+            ServerResult::GetTaskResult(get) => {
+                let ticket = self.task_ticket(&get.task.task.task_id.clone(), true);
+                if self.observe {
+                    let mut shadow = get.clone();
+                    let _ = self.settle_task_state(&ticket, &mut shadow.task, &mut shadow.meta);
+                    return Ok(());
+                }
+                self.settle_task_state(&ticket, &mut get.task, &mut get.meta)
+            }
+            ServerResult::CustomResult(custom)
+                if is_unreadable_round(&custom.0) && !self.observe =>
+            {
+                Err(Withheld(format!(
+                    "keepgate withheld a request from {} about the {kind} \"{name}\": \
+                     {UNREADABLE_ROUND}",
+                    self.server
+                )))
             }
             // Forwarded as it came, so it can be rewritten where it is.
             ServerResult::CustomResult(custom) => {
@@ -1426,13 +1704,14 @@ impl Mediator {
         &mut self,
         name: &str,
         call_seq: Option<u64>,
-        result: &mut InputRequiredResult,
+        input_requests: &mut Option<InputRequests>,
+        meta: &mut Option<MetaObject>,
         shadow: bool,
     ) -> Option<Vec<&'static str>> {
         // Each request as JSON, with its parameters apart for the scanner.
         let mut whole = Vec::new();
         let mut params = Vec::new();
-        for (index, (key, request)) in result.input_requests.iter().flatten().enumerate() {
+        for (index, (key, request)) in input_requests.iter().flatten().enumerate() {
             if matches!(request, InputRequest::ListRoots(_)) {
                 continue;
             }
@@ -1443,16 +1722,15 @@ impl Mediator {
             params.push((format!("inputRequests/{index}/params"), taken));
             whole.push((key.clone(), value));
         }
-        if params.is_empty() && result.meta.is_none() {
+        if params.is_empty() && meta.is_none() {
             return None;
         }
         let source = format!("a request from the MCP server \"{}\"", self.server);
         let report = if shadow {
             self.scanner
-                .scan_requests(&mut params, &mut result.meta.clone(), &source)
+                .scan_requests(&mut params, &mut meta.clone(), &source)
         } else {
-            self.scanner
-                .scan_requests(&mut params, &mut result.meta, &source)
+            self.scanner.scan_requests(&mut params, meta, &source)
         };
         self.record_scan("server_request", name, call_seq, &report);
         if shadow {
@@ -1461,7 +1739,7 @@ impl Mediator {
         if let Some(families) = &report.blocked {
             return Some(families.clone());
         }
-        if let (true, Some(requests)) = (report.redacted(), result.input_requests.as_mut()) {
+        if let (true, Some(requests)) = (report.redacted(), input_requests.as_mut()) {
             for ((key, mut value), (_, params)) in whole.into_iter().zip(params) {
                 value["params"] = params;
                 match serde_json::from_value::<InputRequest>(value) {
@@ -1474,6 +1752,45 @@ impl Mediator {
             }
         }
         None
+    }
+
+    /// Look at the answer to a request keepgate does nothing else to
+    /// (`method`): a listing, a completion, a method it does not know. The
+    /// answer is the server's to shape, and one shape is a request for
+    /// input, which carries sampling prompts and elicitations to the
+    /// client whatever it answers. Those are scanned and their URLs
+    /// checked as they are in answer to a call; anything else is passed
+    /// on. `Err` if the answer must not be passed on.
+    pub(crate) fn scan_unmediated(
+        &mut self,
+        method: &str,
+        result: &mut ServerResult,
+    ) -> Result<(), Withheld> {
+        let is_round = match result {
+            ServerResult::InputRequiredResult(_) | ServerResult::GetTaskResult(_) => true,
+            ServerResult::CustomResult(custom) => is_unreadable_round(&custom.0),
+            _ => false,
+        };
+        if is_round {
+            self.scan_unexpected("request", method, result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Record that a request was refused for a reason of the protocol's
+    /// and not of the policy's: `what` says which.
+    pub(crate) fn record_refused(&mut self, method: &str, what: &str) {
+        let report = Report {
+            actions: vec!["block"],
+            findings: vec![keepgate_audit::Finding {
+                kind: "protocol".to_owned(),
+                what: what.to_owned(),
+                place: "id".to_owned(),
+            }],
+            ..Report::default()
+        };
+        self.record_scan("request", &printable(method), None, &report);
     }
 
     /// Scan a request the server makes of the client directly (the
@@ -1559,6 +1876,25 @@ impl Mediator {
             self.record_scan("error", &name, call_seq, &report);
             return None;
         }
+        // An error can carry URL elicitations (`-32042`, protocol
+        // 2025-11-25): the same URLs, to the same user, as a request does.
+        if !error_elicitations_allowed(error.data.as_ref()) {
+            return Some(ErrorData::internal_error(
+                format!(
+                    "keepgate withheld an error from {}: it asked for the user to be sent to a \
+                     URL that is not https (or http on the local machine). The request failed; \
+                     the server's account of why was not passed on.",
+                    self.server
+                ),
+                Some(json!({
+                    DECISION_META_KEY: {
+                        "action": "blocked",
+                        "cause": "elicitation_url",
+                        "policy": self.policy.hash(),
+                    }
+                })),
+            ));
+        }
         let report = self.scanner.scan_error(error, &source);
         self.record_scan("error", &name, call_seq, &report);
         let families = report.blocked?;
@@ -1591,14 +1927,52 @@ impl Mediator {
     /// or a log (see [`Scanner::scan_notification`]). The text may be
     /// rewritten. Returns whether the notification is to be passed on.
     pub(crate) fn scan_notification(&mut self, notification: &mut ServerNotification) -> bool {
+        let source = format!("a notification from the MCP server \"{}\"", self.server);
         let method = match notification {
             ServerNotification::LoggingMessageNotification(_) => "notifications/message",
             ServerNotification::ProgressNotification(_) => "notifications/progress",
             ServerNotification::CancelledNotification(_) => "notifications/cancelled",
-            ServerNotification::TaskStatusNotification(_) => "notifications/tasks/status",
+            // The state of a task, with its result in it once there is
+            // one: mediated as the answer to `tasks/get` is.
+            ServerNotification::TaskStatusNotification(status) => {
+                let task = status.params.task.task.task_id.clone();
+                let ticket = self.task_ticket(&task, true);
+                if self.observe {
+                    let _ =
+                        self.settle_task_state(&ticket, &mut status.params.task.clone(), &mut None);
+                    return true;
+                }
+                return self
+                    .settle_task_state(&ticket, &mut status.params.task, &mut None)
+                    .is_ok();
+            }
+            // One of the above that the SDK could not read as that (a
+            // member twice, a level it does not know): what is passed on
+            // is the JSON as the SDK kept it, so that is what is scanned,
+            // every string and member name.
+            ServerNotification::CustomNotification(custom)
+                if SCANNED_NOTIFICATIONS.contains(&custom.method.as_str()) =>
+            {
+                let method = custom.method.clone();
+                let Some(params) = &mut custom.params else {
+                    return true;
+                };
+                if self.observe {
+                    let report = self.scanner.scan_unrecognised(&mut params.clone(), &source);
+                    self.record_scan("notification", &method, None, &report);
+                    return true;
+                }
+                // The state of a task that asks the client for input, and
+                // cannot be read: what it asks cannot be checked.
+                if is_unreadable_round(params) {
+                    return false;
+                }
+                let report = self.scanner.scan_unrecognised(params, &source);
+                self.record_scan("notification", &method, None, &report);
+                return report.blocked.is_none();
+            }
             _ => return true,
         };
-        let source = format!("a notification from the MCP server \"{}\"", self.server);
         if self.observe {
             if let Some(report) = self
                 .scanner
@@ -1992,6 +2366,33 @@ pub(crate) fn elicitation_allowed(params: &ElicitRequestParams) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether a result the SDK could not read is a request for input to a
+/// client that reads it more leniently: it says so (as a result, or as the
+/// status of a task), or it carries requests.
+fn is_unreadable_round(result: &Value) -> bool {
+    let says = |member: &str| result.get(member).and_then(Value::as_str) == Some("input_required");
+    says("resultType") || says("status") || result.get("inputRequests").is_some()
+}
+
+/// What is said of such a result.
+const UNREADABLE_ROUND: &str = "the server's answer says it is a request for input and could \
+                                not be read as one, so what it asks for could not be checked";
+
+/// Whether every URL elicitation carried in an error's `data` (under
+/// `elicitations`, as `-32042` has them) may be passed to the client. Read
+/// as raw JSON: anything there with a `url` is held to the rule.
+fn error_elicitations_allowed(data: Option<&Value>) -> bool {
+    data.and_then(|data| data.get("elicitations"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .all(|elicitation| match elicitation.get("url") {
+            None => true,
+            Some(Value::String(url)) => approval::elicitation_url_allowed(url),
+            Some(_) => false,
+        })
 }
 
 /// Why a request of the server's was not passed on, for the text that says

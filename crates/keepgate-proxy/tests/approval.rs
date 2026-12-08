@@ -563,7 +563,7 @@ async fn the_id_of_a_held_call_cannot_be_taken_by_another_request() {
             .send(json!({"jsonrpc": "2.0", "id": id, "method": "ping"}))
             .await;
         let refusal = client.recv().await.unwrap();
-        assert_eq!(refusal["id"], id);
+        assert!(refusal.get("id").is_none(), "{refusal}");
         assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
     }
     server.expect_silence().await;

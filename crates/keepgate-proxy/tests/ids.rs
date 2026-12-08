@@ -44,13 +44,13 @@ async fn second_is_refused_and_first_is_scanned(first: Value, second: Value) {
 
     client.send(second.clone()).await;
     let refusal = client.recv().await.unwrap();
-    assert_eq!(refusal["id"], second["id"], "{refusal}");
+    assert!(refusal.get("id").is_none(), "{refusal}");
     assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
     assert!(
         refusal["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("already in use"),
+            .contains("a second request arrived under the request id"),
         "{refusal}"
     );
     server.expect_silence().await;
@@ -281,7 +281,7 @@ async fn a_server_request_with_a_colliding_id_changes_nothing() {
 }
 
 /// The call whose id was reused is still accounted for in the audit log:
-/// one decision, one scan, one result.
+/// one decision, one scan, one result, and a record of the refusal.
 #[tokio::test]
 async fn the_first_call_keeps_its_audit_records() {
     let dir = tempfile::tempdir().unwrap();
@@ -307,5 +307,9 @@ async fn the_first_call_keeps_its_audit_records() {
         .map(|line| serde_json::from_str::<Value>(line).unwrap()["kind"].to_string())
         .filter(|kind| kind != "\"checkpoint\"")
         .collect();
-    assert_eq!(kinds, ["\"tool_call\"", "\"scan\"", "\"tool_result\""]);
+    // The decision, the refusal of the duplicate, the scan, the outcome.
+    assert_eq!(
+        kinds,
+        ["\"tool_call\"", "\"scan\"", "\"scan\"", "\"tool_result\""]
+    );
 }

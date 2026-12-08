@@ -11,6 +11,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    rc::Rc,
 };
 
 use keepgate_audit::Finding;
@@ -33,8 +34,107 @@ const MAX_FINDINGS: usize = 32;
 /// What is appended to text cut at the scan limit.
 const TRUNCATED_MARK: &str = "\n[truncated by keepgate: the rest was too large to scan]";
 
-/// One piece of text in a message, with a name for where it is.
-type Leaf<'a> = (String, &'a mut String);
+/// Where something is in a message: a chain from the place it starts at,
+/// through the members and items on the way down.
+///
+/// A place is only ever wanted as text when there is a finding to record
+/// at it, and a message can be a million values under one long member
+/// name. So nothing is written out on the way down: a step is one small
+/// allocation, and [`Place::render`] does the writing for the few places
+/// that have something to say.
+#[derive(Debug)]
+struct Place<'a> {
+    parent: Option<Rc<Place<'a>>>,
+    step: Step<'a>,
+}
+
+#[derive(Debug)]
+enum Step<'a> {
+    /// Where the chain starts: `content/0`, `structuredContent`, …
+    Start(Cow<'static, str>),
+    /// A member of an object, by its name.
+    Member(&'a str),
+    /// An item of an array.
+    Item(usize),
+    /// A member whose name holds a secret. The name is not kept.
+    SecretName,
+}
+
+/// Most of one member name that is written into a place. Places go to the
+/// audit log, which is no place for a name of a megabyte.
+const MAX_PLACE_NAME: usize = 64;
+
+impl<'a> Place<'a> {
+    fn start(text: impl Into<Cow<'static, str>>) -> Rc<Self> {
+        Rc::new(Place {
+            parent: None,
+            step: Step::Start(text.into()),
+        })
+    }
+
+    fn member(parent: &Rc<Self>, name: &'a str) -> Rc<Self> {
+        Rc::new(Place {
+            parent: Some(Rc::clone(parent)),
+            step: Step::Member(name),
+        })
+    }
+
+    fn item(parent: &Rc<Self>, index: usize) -> Rc<Self> {
+        Rc::new(Place {
+            parent: Some(Rc::clone(parent)),
+            step: Step::Item(index),
+        })
+    }
+
+    fn secret_name(parent: &Rc<Self>) -> Rc<Self> {
+        Rc::new(Place {
+            parent: Some(Rc::clone(parent)),
+            step: Step::SecretName,
+        })
+    }
+
+    /// The place as a JSON Pointer under where it starts. A member name
+    /// that holds a secret is not written out, whether it was found on
+    /// the way down or is in `secret_names`.
+    fn render(&self, secret_names: &HashSet<String>) -> String {
+        let mut steps = Vec::new();
+        let mut at = Some(self);
+        while let Some(place) = at {
+            steps.push(&place.step);
+            at = place.parent.as_deref();
+        }
+        let mut out = String::new();
+        for step in steps.into_iter().rev() {
+            match step {
+                Step::Start(text) => out.push_str(text),
+                Step::Item(index) => {
+                    out.push('/');
+                    out.push_str(&index.to_string());
+                }
+                Step::SecretName => {
+                    out.push('/');
+                    out.push_str(SECRET_NAME);
+                }
+                Step::Member(name) if secret_names.contains(*name) => {
+                    out.push('/');
+                    out.push_str(SECRET_NAME);
+                }
+                Step::Member(name) => {
+                    out.push('/');
+                    let short = prefix(name, MAX_PLACE_NAME);
+                    out.push_str(&short.replace('~', "~0").replace('/', "~1"));
+                    if short.len() < name.len() {
+                        out.push('…');
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// One piece of text in a message, with where it is.
+type Leaf<'a> = (Rc<Place<'a>>, &'a mut String);
 
 /// What scanning a set of texts came to.
 #[derive(Debug, Default)]
@@ -127,15 +227,27 @@ impl Look {
     }
 }
 
-/// A member name shorter than this is not read as prose: it cannot hold an
-/// instruction, and nearly every name is one.
-const MIN_PROSE_NAME: usize = 16;
+/// A member name of at least this many bytes is read as a text of its own.
+/// A shorter one is a fragment, read with the names beside it.
+const WHOLE_NAME: usize = 16;
 
 /// Where the injection findings in member names are said to be.
 const NAMES_PLACE: &str = "(member names)";
 
 /// What stands in a finding's place for a member name that holds a secret.
 const SECRET_NAME: &str = "[a name holding a secret]";
+
+/// What is known of one member name of a message.
+#[derive(Debug, Default)]
+struct Name {
+    /// What it becomes, if it held a secret and secrets are replaced.
+    replacement: Option<String>,
+    /// Whether it has been added to the names read as prose. Kept apart
+    /// from whether it has been looked at for secrets: a name first met in
+    /// `_meta`, where names are not prose, is still prose where it is met
+    /// again.
+    read: bool,
+}
 
 /// What was found, and done, outside the texts of a message that are read
 /// as prose: in the member names of its JSON objects, and in the values
@@ -146,12 +258,18 @@ const SECRET_NAME: &str = "[a name holding a secret]";
 /// counts them in.
 #[derive(Debug, Default)]
 struct Aside {
-    /// Member names long enough to be read as prose, each once, a line
-    /// each. Scored for injection with the texts, and never rewritten: a
-    /// message whose names read as instructions is not passed on.
+    /// The member names read as prose, each once, in the order they come
+    /// in the message. A name of [`WHOLE_NAME`] bytes or more stands on a
+    /// line of its own beside another such name; a shorter one is joined
+    /// to its neighbours with a space, so that an instruction cut into
+    /// short names, down a path or side by side, is read whole. Scored for
+    /// injection with the texts, and never rewritten: a message whose
+    /// names read as instructions is not passed on.
     names: String,
-    /// Every name looked at, and what it becomes if it held a secret.
-    seen: HashMap<String, Option<String>>,
+    /// Whether the last name added to `names` was a whole one.
+    last_whole: bool,
+    /// Every name looked at.
+    seen: HashMap<String, Name>,
     /// The names that hold a secret, which no finding's place may quote.
     secret_names: HashSet<String>,
     findings: Vec<Finding>,
@@ -182,66 +300,86 @@ fn push_finding(findings: &mut Vec<Finding>, kind: &str, what: &str, place: &str
     }
 }
 
-/// `path` with the member `name` added, as in a JSON Pointer. A name that
-/// holds a secret is not written out: places go to the audit log.
-fn member_place(path: &str, name: &str, secret_names: &HashSet<String>) -> String {
-    if secret_names.contains(name) {
-        return format!("{path}/{SECRET_NAME}");
-    }
-    let name = name.replace('~', "~0").replace('/', "~1");
-    format!("{path}/{name}")
-}
-
-/// Every string in a JSON value, with its JSON Pointer.
-fn value_leaves<'a>(
-    value: &'a mut Value,
-    path: String,
-    secret_names: &HashSet<String>,
-    out: &mut Vec<Leaf<'a>>,
-) {
+/// Every string in a JSON value, with where it is. Nothing is allocated
+/// for a value that holds no string, however many there are.
+fn value_leaves<'a>(value: &'a mut Value, place: &Rc<Place<'a>>, out: &mut Vec<Leaf<'a>>) {
     match value {
-        Value::String(text) => out.push((path, text)),
+        Value::String(text) => out.push((Rc::clone(place), text)),
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
-                value_leaves(item, format!("{path}/{index}"), secret_names, out);
+                if matches!(item, Value::String(_) | Value::Array(_) | Value::Object(_)) {
+                    value_leaves(item, &Place::item(place, index), out);
+                }
             }
         }
         Value::Object(members) => {
-            for (key, member) in members.iter_mut() {
-                let place = member_place(&path, key, secret_names);
-                value_leaves(member, place, secret_names, out);
+            for (name, member) in members.iter_mut() {
+                if matches!(
+                    member,
+                    Value::String(_) | Value::Array(_) | Value::Object(_)
+                ) {
+                    value_leaves(member, &Place::member(place, name), out);
+                }
             }
         }
         _ => {}
     }
 }
 
+/// Whether `text` could be base64: the characters of either alphabet and
+/// padding, nothing else.
+fn looks_like_base64(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
 /// Every string in the parameters of a request the server makes of the
-/// client, apart from image and audio data, which no scanner reads.
+/// client, apart from the data of images and audio, which no scanner
+/// reads.
+///
+/// Data is only left out where it is what it says: in a content block (the
+/// value of a `content` member, or an item of one), of type `image` or
+/// `audio`, with a media type, and base64. A `data` member anywhere else
+/// (in a tool call's input, in `metadata`), or one that is not base64, is
+/// text like any other. `block` says whether `value` stands where a
+/// content block does.
 fn request_leaves<'a>(
     value: &'a mut Value,
-    path: String,
-    secret_names: &HashSet<String>,
+    place: &Rc<Place<'a>>,
+    block: bool,
     out: &mut Vec<Leaf<'a>>,
 ) {
     match value {
-        Value::String(text) => out.push((path, text)),
+        Value::String(text) => out.push((Rc::clone(place), text)),
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
-                request_leaves(item, format!("{path}/{index}"), secret_names, out);
+                if matches!(item, Value::String(_) | Value::Array(_) | Value::Object(_)) {
+                    request_leaves(item, &Place::item(place, index), block, out);
+                }
             }
         }
         Value::Object(members) => {
-            let media = matches!(
-                members.get("type").and_then(Value::as_str),
-                Some("image" | "audio")
-            );
-            for (key, member) in members.iter_mut() {
-                if media && key == "data" {
+            let media = block
+                && matches!(
+                    members.get("type").and_then(Value::as_str),
+                    Some("image" | "audio")
+                )
+                && members.get("mimeType").is_some_and(Value::is_string)
+                && members
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .is_some_and(looks_like_base64);
+            for (name, member) in members.iter_mut() {
+                if media && name == "data" {
                     continue;
                 }
-                let place = member_place(&path, key, secret_names);
-                request_leaves(member, place, secret_names, out);
+                if matches!(
+                    member,
+                    Value::String(_) | Value::Array(_) | Value::Object(_)
+                ) {
+                    let block = name == "content";
+                    request_leaves(member, &Place::member(place, name), block, out);
+                }
             }
         }
         _ => {}
@@ -250,10 +388,10 @@ fn request_leaves<'a>(
 
 fn content_leaves<'a>(content: &'a mut ContentBlock, place: String, out: &mut Vec<Leaf<'a>>) {
     match content {
-        ContentBlock::Text(text) => out.push((place, &mut text.text)),
+        ContentBlock::Text(text) => out.push((Place::start(place), &mut text.text)),
         ContentBlock::Resource(embedded) => {
             if let ResourceContents::TextResourceContents { text, .. } = &mut embedded.resource {
-                out.push((place, text));
+                out.push((Place::start(place), text));
             }
         }
         // A link carries no content, but what it says of itself (its name,
@@ -261,12 +399,12 @@ fn content_leaves<'a>(content: &'a mut ContentBlock, place: String, out: &mut Ve
         // of the content, and the server wrote all three. The URI is
         // looked at apart, for secrets only (see `aside_content`).
         ContentBlock::ResourceLink(link) => {
-            out.push((format!("{place}/name"), &mut link.name));
+            out.push((Place::start(format!("{place}/name")), &mut link.name));
             if let Some(title) = &mut link.title {
-                out.push((format!("{place}/title"), title));
+                out.push((Place::start(format!("{place}/title")), title));
             }
             if let Some(description) = &mut link.description {
-                out.push((format!("{place}/description"), description));
+                out.push((Place::start(format!("{place}/description")), description));
             }
         }
         // Images and audio are not scanned.
@@ -357,16 +495,23 @@ impl Scanner {
 
     /// Look at the member names of every object in `value`: for secrets,
     /// which are replaced in the name when `look` says to redact, and, when
-    /// names count as prose, to gather the long ones for the injection
-    /// rules.
+    /// names count as prose, to gather them for the injection rules.
     ///
     /// A model reads a result's JSON whole, names and all, and a secret is
     /// as much disclosed in a name as in a value (`{"<token>": true}`).
-    fn aside_names(&self, value: &mut Value, place: &str, look: Look, aside: &mut Aside) {
+    fn aside_names<'v>(
+        &self,
+        value: &'v mut Value,
+        place: &Rc<Place<'v>>,
+        look: Look,
+        aside: &mut Aside,
+    ) {
         match value {
             Value::Array(items) => {
                 for (index, item) in items.iter_mut().enumerate() {
-                    self.aside_names(item, &format!("{place}/{index}"), look, aside);
+                    if matches!(item, Value::Array(_) | Value::Object(_)) {
+                        self.aside_names(item, &Place::item(place, index), look, aside);
+                    }
                 }
             }
             Value::Object(members) => self.aside_member_names(members, place, look, aside),
@@ -374,47 +519,60 @@ impl Scanner {
         }
     }
 
-    fn aside_member_names(
+    fn aside_member_names<'v>(
         &self,
-        members: &mut JsonObject,
-        place: &str,
+        members: &'v mut JsonObject,
+        place: &Rc<Place<'v>>,
         look: Look,
         aside: &mut Aside,
     ) {
+        let max = self.max_scan_bytes();
         let mut renamed = false;
         for (name, member) in members.iter_mut() {
             if !aside.seen.contains_key(name) {
+                let mut known = Name::default();
                 let found = if look.secrets {
                     self.secrets.find(name, look.generic)
                 } else {
                     Vec::new()
                 };
-                for secret in &found {
-                    push_finding(
-                        &mut aside.findings,
-                        "secret",
-                        &secret.kind,
-                        &format!("{place}/{SECRET_NAME}"),
-                    );
-                }
                 if !found.is_empty() {
+                    if aside.findings.len() < MAX_FINDINGS {
+                        let at = Place::secret_name(place).render(&aside.secret_names);
+                        for secret in &found {
+                            push_finding(&mut aside.findings, "secret", &secret.kind, &at);
+                        }
+                    }
                     aside.secret_names.insert(name.clone());
+                    if look.redact {
+                        known.replacement =
+                            aside.redactor.redact(&self.secrets, name, look.generic);
+                    }
                 }
-                let replacement = (look.redact && !found.is_empty())
-                    .then(|| aside.redactor.redact(&self.secrets, name, look.generic))
-                    .flatten();
-                if look.prose
-                    && name.len() >= MIN_PROSE_NAME
-                    && aside.names.len() + name.len() < self.max_scan_bytes()
-                {
-                    aside.names.push_str(name);
-                    aside.names.push('\n');
-                }
-                aside.seen.insert(name.clone(), replacement);
+                aside.seen.insert(name.clone(), known);
             }
-            renamed |= aside.seen.get(name).is_some_and(Option::is_some);
-            let place = member_place(place, name, &aside.secret_names);
-            self.aside_names(member, &place, look, aside);
+            if let Some(known) = aside.seen.get_mut(name) {
+                renamed |= known.replacement.is_some();
+                if look.prose && !known.read && aside.names.len() + name.len() < max {
+                    known.read = true;
+                    let whole = name.len() >= WHOLE_NAME;
+                    if !aside.names.is_empty() {
+                        aside
+                            .names
+                            .push(if whole && aside.last_whole { '\n' } else { ' ' });
+                    }
+                    aside.names.push_str(name);
+                    aside.last_whole = whole;
+                }
+            }
+            if matches!(member, Value::Array(_) | Value::Object(_)) {
+                let below = if aside.secret_names.contains(name) {
+                    Place::secret_name(place)
+                } else {
+                    Place::member(place, name)
+                };
+                self.aside_names(member, &below, look, aside);
+            }
         }
         if renamed {
             // In the order they were in, under their new names. Two names
@@ -422,7 +580,11 @@ impl Scanner {
             // placeholder; the later one is then told apart.
             let old = std::mem::take(members);
             for (name, member) in old {
-                let mut name = aside.seen.get(&name).cloned().flatten().unwrap_or(name);
+                let mut name = aside
+                    .seen
+                    .get(&name)
+                    .and_then(|known| known.replacement.clone())
+                    .unwrap_or(name);
                 while members.contains_key(&name) {
                     name.push('\'');
                 }
@@ -434,16 +596,21 @@ impl Scanner {
 
     /// Look for secrets in a text only a program reads, and replace them
     /// when `look` says to.
-    fn aside_text(&self, text: &mut String, place: &str, look: Look, aside: &mut Aside) {
+    fn aside_text(&self, text: &mut String, place: &Place<'_>, look: Look, aside: &mut Aside) {
         if !look.secrets {
             return;
         }
         let found = self.secrets.find(text, look.generic);
-        for secret in &found {
-            push_finding(&mut aside.findings, "secret", &secret.kind, place);
+        if found.is_empty() {
+            return;
+        }
+        if aside.findings.len() < MAX_FINDINGS {
+            let at = place.render(&aside.secret_names);
+            for secret in &found {
+                push_finding(&mut aside.findings, "secret", &secret.kind, &at);
+            }
         }
         if look.redact
-            && !found.is_empty()
             && let Some(clean) = aside.redactor.redact(&self.secrets, text, look.generic)
         {
             *text = clean;
@@ -463,7 +630,7 @@ impl Scanner {
     fn aside_meta(
         &self,
         meta: &mut Option<MetaObject>,
-        place: &str,
+        place: String,
         look: Look,
         aside: &mut Aside,
     ) {
@@ -475,7 +642,7 @@ impl Scanner {
     fn aside_meta_members(
         &self,
         members: &mut JsonObject,
-        place: &str,
+        place: String,
         look: Look,
         aside: &mut Aside,
     ) {
@@ -483,11 +650,11 @@ impl Scanner {
         if !look.secrets {
             return;
         }
-        self.aside_member_names(members, place, look, aside);
+        self.aside_member_names(members, &Place::start(place.clone()), look, aside);
+        let place = Place::start(place);
         let mut leaves = Vec::new();
         for (name, member) in members.iter_mut() {
-            let place = member_place(place, name, &aside.secret_names);
-            value_leaves(member, place, &aside.secret_names, &mut leaves);
+            value_leaves(member, &Place::member(&place, name), &mut leaves);
         }
         for (place, text) in leaves {
             self.aside_text(text, &place, look, aside);
@@ -504,9 +671,9 @@ impl Scanner {
     ) {
         let meta_place = format!("{place}/_meta");
         match content {
-            ContentBlock::Text(text) => self.aside_meta(&mut text.meta, &meta_place, look, aside),
+            ContentBlock::Text(text) => self.aside_meta(&mut text.meta, meta_place, look, aside),
             ContentBlock::Resource(embedded) => {
-                self.aside_meta(&mut embedded.meta, &meta_place, look, aside);
+                self.aside_meta(&mut embedded.meta, meta_place, look, aside);
                 self.aside_contents(
                     &mut embedded.resource,
                     &format!("{place}/resource"),
@@ -515,10 +682,15 @@ impl Scanner {
                 );
             }
             ContentBlock::ResourceLink(link) => {
-                self.aside_meta(&mut link.meta, &meta_place, look, aside);
+                self.aside_meta(&mut link.meta, meta_place, look, aside);
                 // A marker would make the URI no URI; a secret in it is
                 // replaced all the same.
-                self.aside_text(&mut link.uri, &format!("{place}/uri"), look.opaque(), aside);
+                self.aside_text(
+                    &mut link.uri,
+                    &Place::start(format!("{place}/uri")),
+                    look.opaque(),
+                    aside,
+                );
             }
             _ => {}
         }
@@ -534,10 +706,23 @@ impl Scanner {
         match contents {
             ResourceContents::TextResourceContents { meta, .. }
             | ResourceContents::BlobResourceContents { meta, .. } => {
-                self.aside_meta(meta, &format!("{place}/_meta"), look, aside);
+                self.aside_meta(meta, format!("{place}/_meta"), look, aside);
             }
             _ => {}
         }
+    }
+
+    /// Look for secrets in every member name and string of `arguments`,
+    /// replacing them when `look` says to.
+    fn aside_arguments(&self, arguments: &mut Value, look: Look) -> Aside {
+        let mut aside = Aside::default();
+        self.aside_names(arguments, &Place::start(""), look, &mut aside);
+        let mut leaves = Vec::new();
+        value_leaves(arguments, &Place::start(""), &mut leaves);
+        for (place, text) in leaves {
+            self.aside_text(text, &place, look, &mut aside);
+        }
+        aside
     }
 
     /// Look for secrets in a call's arguments, member names included, and
@@ -553,14 +738,7 @@ impl Scanner {
             redact: action == ArgumentSecretAction::Redact,
             prose: false,
         };
-        let mut aside = Aside::default();
-        self.aside_names(arguments, "", look, &mut aside);
-        let mut leaves = Vec::new();
-        value_leaves(arguments, String::new(), &aside.secret_names, &mut leaves);
-        for (place, text) in leaves {
-            self.aside_text(text, &place, look, &mut aside);
-        }
-        let findings = aside.findings;
+        let findings = self.aside_arguments(arguments, look).findings;
         let verdict = match (findings.is_empty(), action) {
             (true, _) | (_, ArgumentSecretAction::Flag) => ArgumentVerdict::Pass,
             (_, ArgumentSecretAction::Deny) => ArgumentVerdict::Deny,
@@ -581,13 +759,7 @@ impl Scanner {
             redact: true,
             prose: false,
         };
-        let mut aside = Aside::default();
-        self.aside_names(&mut copy, "", look, &mut aside);
-        let mut leaves = Vec::new();
-        value_leaves(&mut copy, String::new(), &aside.secret_names, &mut leaves);
-        for (place, text) in leaves {
-            self.aside_text(text, &place, look, &mut aside);
-        }
+        self.aside_arguments(&mut copy, look);
         copy
     }
 
@@ -601,7 +773,22 @@ impl Scanner {
         source: &str,
         rewrite: Rewrite,
     ) -> Report {
+        let Aside {
+            names,
+            secret_names,
+            findings: aside_findings,
+            mut redacted,
+            mut redactor,
+            ..
+        } = aside;
         let mut report = Report::default();
+        // A place is written out only where there is room left to record
+        // a finding at it.
+        let note = |findings: &mut Vec<Finding>, kind: &str, what: &str, place: &Place<'_>| {
+            if findings.len() < MAX_FINDINGS {
+                push_finding(findings, kind, what, &place.render(&secret_names));
+            }
+        };
         let injection = self.settings.injection;
         if injection.results != ResultAction::Off {
             let max = self.max_scan_bytes();
@@ -609,7 +796,7 @@ impl Scanner {
             let mut oversize_block = false;
             for (place, text) in &mut leaves {
                 if text.len() > max {
-                    push_finding(&mut report.findings, "oversize", "over-scan-limit", place);
+                    note(&mut report.findings, "oversize", "over-scan-limit", place);
                     match injection.oversize {
                         OversizeAction::Block => oversize_block = true,
                         OversizeAction::Truncate => {
@@ -628,20 +815,15 @@ impl Scanner {
                 let scan = injection::scan_text(prefix(text, max), &self.tools);
                 scans.push((!scan.findings.is_empty()).then_some(scan));
             }
-            // The member names, as one more text that cannot be rewritten.
-            let names = (!aside.names.is_empty())
-                .then(|| injection::scan_text(&aside.names, &self.tools))
+            // The member names, as one more text, which cannot be rewritten.
+            let names_scan = (!names.is_empty())
+                .then(|| injection::scan_text(&names, &self.tools))
                 .filter(|scan| !scan.findings.is_empty());
             let across = {
-                let mut texts: Vec<&str> =
-                    leaves.iter().map(|(_, text)| prefix(text, max)).collect();
-                if !aside.names.is_empty() {
-                    texts.push(&aside.names);
-                }
+                let texts: Vec<&str> = leaves.iter().map(|(_, text)| prefix(text, max)).collect();
                 let alone: Vec<&injection::Finding> = scans
                     .iter()
                     .flatten()
-                    .chain(&names)
                     .flat_map(|scan| &scan.findings)
                     .collect();
                 across_texts(&texts, &alone, &self.tools, max)
@@ -650,7 +832,7 @@ impl Scanner {
                 scans
                     .iter()
                     .flatten()
-                    .chain(&names)
+                    .chain(&names_scan)
                     .flat_map(|scan| &scan.findings)
                     .chain(&across)
             };
@@ -670,10 +852,10 @@ impl Scanner {
                         .iter()
                         .flat_map(|scan| injection::families(&scan.findings))
                     {
-                        push_finding(&mut report.findings, "injection", family.as_str(), place);
+                        note(&mut report.findings, "injection", family.as_str(), place);
                     }
                 }
-                for family in names
+                for family in names_scan
                     .iter()
                     .flat_map(|scan| injection::families(&scan.findings))
                 {
@@ -687,10 +869,8 @@ impl Scanner {
             }
             // What cannot be marked or cut where it stands is not passed
             // on: a request of the server's, and member names that are
-            // part of what was found (alone, or read with the texts).
-            let unrewritable = rewrite == Rewrite::Refuse
-                || names.is_some()
-                || (!across.is_empty() && !aside.names.is_empty());
+            // part of what was found.
+            let unrewritable = rewrite == Rewrite::Refuse || names_scan.is_some();
             if oversize_block {
                 report.blocked = Some(vec!["over-scan-limit"]);
             } else if score >= injection.block_threshold {
@@ -742,12 +922,6 @@ impl Scanner {
             }
         }
 
-        let Aside {
-            findings: aside_findings,
-            mut redacted,
-            mut redactor,
-            ..
-        } = aside;
         let secrets = self.settings.secrets.results;
         if secrets != ResultSecretAction::Off {
             for finding in aside_findings {
@@ -761,7 +935,7 @@ impl Scanner {
             for (place, text) in &mut leaves {
                 let found = self.secrets.find(text, false);
                 for secret in &found {
-                    push_finding(&mut report.findings, "secret", &secret.kind, place);
+                    note(&mut report.findings, "secret", &secret.kind, place);
                 }
                 if secrets == ResultSecretAction::Redact
                     && !found.is_empty()
@@ -785,24 +959,26 @@ impl Scanner {
         }
         let look = self.result_look();
         let mut aside = Aside::default();
+        // What is read as prose first, so that the names there are read in
+        // the order they come.
+        if let Some(structured) = &mut result.structured_content {
+            self.aside_names(
+                structured,
+                &Place::start("structuredContent"),
+                look,
+                &mut aside,
+            );
+        }
         for (index, content) in result.content.iter_mut().enumerate() {
             self.aside_content(content, &format!("content/{index}"), look, &mut aside);
         }
-        if let Some(structured) = &mut result.structured_content {
-            self.aside_names(structured, "structuredContent", look, &mut aside);
-        }
-        self.aside_meta(&mut result.meta, "_meta", look, &mut aside);
+        self.aside_meta(&mut result.meta, "_meta".to_owned(), look, &mut aside);
         let mut leaves = Vec::new();
         for (index, content) in result.content.iter_mut().enumerate() {
             content_leaves(content, format!("content/{index}"), &mut leaves);
         }
         if let Some(structured) = &mut result.structured_content {
-            value_leaves(
-                structured,
-                "structuredContent".to_owned(),
-                &aside.secret_names,
-                &mut leaves,
-            );
+            value_leaves(structured, &Place::start("structuredContent"), &mut leaves);
         }
         self.scan_leaves(leaves, aside, source, Rewrite::InPlace)
     }
@@ -814,9 +990,9 @@ impl Scanner {
             return Report::default();
         }
         let mut aside = Aside::default();
-        self.aside_names(result, "", self.result_look(), &mut aside);
+        self.aside_names(result, &Place::start(""), self.result_look(), &mut aside);
         let mut leaves = Vec::new();
-        value_leaves(result, String::new(), &aside.secret_names, &mut leaves);
+        value_leaves(result, &Place::start(""), &mut leaves);
         self.scan_leaves(leaves, aside, source, Rewrite::InPlace)
     }
 
@@ -834,11 +1010,11 @@ impl Scanner {
         for (index, contents) in result.contents.iter_mut().enumerate() {
             self.aside_contents(contents, &format!("contents/{index}"), look, &mut aside);
         }
-        self.aside_meta(&mut result.meta, "_meta", look, &mut aside);
+        self.aside_meta(&mut result.meta, "_meta".to_owned(), look, &mut aside);
         let mut leaves = Vec::new();
         for (index, contents) in result.contents.iter_mut().enumerate() {
             if let ResourceContents::TextResourceContents { text, .. } = contents {
-                leaves.push((format!("contents/{index}"), text));
+                leaves.push((Place::start(format!("contents/{index}")), text));
             }
         }
         self.scan_leaves(leaves, aside, source, Rewrite::InPlace)
@@ -859,10 +1035,10 @@ impl Scanner {
                 &mut aside,
             );
         }
-        self.aside_meta(&mut result.meta, "_meta", look, &mut aside);
+        self.aside_meta(&mut result.meta, "_meta".to_owned(), look, &mut aside);
         let mut leaves = Vec::new();
         if let Some(description) = &mut result.description {
-            leaves.push(("description".to_owned(), description));
+            leaves.push((Place::start("description"), description));
         }
         for (index, message) in result.messages.iter_mut().enumerate() {
             content_leaves(
@@ -887,12 +1063,12 @@ impl Scanner {
         }
         let mut aside = Aside::default();
         if let Some(data) = &mut error.data {
-            self.aside_names(data, "data", self.result_look(), &mut aside);
+            self.aside_names(data, &Place::start("data"), self.result_look(), &mut aside);
         }
         let mut message = error.message.to_string();
-        let mut leaves = vec![("message".to_owned(), &mut message)];
+        let mut leaves = vec![(Place::start("message"), &mut message)];
         if let Some(data) = &mut error.data {
-            value_leaves(data, "data".to_owned(), &aside.secret_names, &mut leaves);
+            value_leaves(data, &Place::start("data"), &mut leaves);
         }
         let report = self.scan_leaves(leaves, aside, source, Rewrite::InPlace);
         if *error.message != *message {
@@ -903,8 +1079,8 @@ impl Scanner {
 
     /// Scan, in place, the text of a notification from the server that a
     /// client shows a person or keeps: a log message, the message of a
-    /// progress report, the reason for a cancellation, the status message
-    /// of a task. `None` for a notification that carries no such text.
+    /// progress report, the reason for a cancellation. `None` for a
+    /// notification that carries no such text.
     #[expect(
         deprecated,
         reason = "logging is deprecated from protocol 2026-07-28 and still sent by every server \
@@ -923,28 +1099,22 @@ impl Scanner {
         match notification {
             ServerNotification::LoggingMessageNotification(log) => {
                 let params = &mut log.params;
-                self.aside_names(&mut params.data, "data", self.result_look(), &mut aside);
-                if let Some(logger) = &mut params.logger {
-                    leaves.push(("logger".to_owned(), logger));
-                }
-                value_leaves(
+                self.aside_names(
                     &mut params.data,
-                    "data".to_owned(),
-                    &aside.secret_names,
-                    &mut leaves,
+                    &Place::start("data"),
+                    self.result_look(),
+                    &mut aside,
                 );
+                if let Some(logger) = &mut params.logger {
+                    leaves.push((Place::start("logger"), logger));
+                }
+                value_leaves(&mut params.data, &Place::start("data"), &mut leaves);
             }
             ServerNotification::ProgressNotification(progress) => {
-                leaves.push(("message".to_owned(), progress.params.message.as_mut()?));
+                leaves.push((Place::start("message"), progress.params.message.as_mut()?));
             }
             ServerNotification::CancelledNotification(cancelled) => {
-                leaves.push(("reason".to_owned(), cancelled.params.reason.as_mut()?));
-            }
-            ServerNotification::TaskStatusNotification(status) => {
-                leaves.push((
-                    "statusMessage".to_owned(),
-                    status.params.task.task.status_message.as_mut()?,
-                ));
+                leaves.push((Place::start("reason"), cancelled.params.reason.as_mut()?));
             }
             _ => return None,
         }
@@ -969,22 +1139,26 @@ impl Scanner {
         }
         let look = self.result_look();
         let mut aside = Aside::default();
-        self.aside_meta(meta, "_meta", look, &mut aside);
-        // `_meta` is taken out while the rest is read as prose.
+        // `_meta` is taken out while the rest is read as prose, and the
+        // rest is read first.
         let mut metas = Vec::with_capacity(requests.len());
         for (place, params) in requests.iter_mut() {
-            let mut meta = params
-                .as_object_mut()
-                .and_then(|params| params.shift_remove("_meta"));
-            if let Some(Value::Object(members)) = &mut meta {
-                self.aside_meta_members(members, &format!("{place}/_meta"), look, &mut aside);
-            }
-            metas.push(meta);
-            self.aside_names(params, place, look, &mut aside);
+            metas.push(
+                params
+                    .as_object_mut()
+                    .and_then(|params| params.shift_remove("_meta")),
+            );
+            self.aside_names(params, &Place::start(place.clone()), look, &mut aside);
         }
+        for ((place, _), meta) in requests.iter().zip(&mut metas) {
+            if let Some(Value::Object(members)) = meta {
+                self.aside_meta_members(members, format!("{place}/_meta"), look, &mut aside);
+            }
+        }
+        self.aside_meta(meta, "_meta".to_owned(), look, &mut aside);
         let mut leaves = Vec::new();
         for (place, params) in requests.iter_mut() {
-            request_leaves(params, place.clone(), &aside.secret_names, &mut leaves);
+            request_leaves(params, &Place::start(place.clone()), false, &mut leaves);
         }
         let report = self.scan_leaves(leaves, aside, source, Rewrite::Refuse);
         for ((_, params), meta) in requests.iter_mut().zip(metas) {
@@ -1018,11 +1192,11 @@ impl Scanner {
         let no_names = HashSet::new();
         for (name, mut schema) in schemas {
             let mut leaves = Vec::new();
-            value_leaves(&mut schema, name.to_owned(), &no_names, &mut leaves);
+            value_leaves(&mut schema, &Place::start(name), &mut leaves);
             texts.extend(
                 leaves
                     .into_iter()
-                    .map(|(place, text)| (place, text.clone())),
+                    .map(|(place, text)| (place.render(&no_names), text.clone())),
             );
         }
         if let Some(title) = tool.annotations.as_ref().and_then(|a| a.title.as_ref()) {
@@ -1436,5 +1610,35 @@ mod tests {
         let (hide, report) = scanner.scan_definition(&poisoned);
         assert!(!hide);
         assert!(report.is_notable() && report.actions.is_empty());
+    }
+
+    /// The time to scan a message grows with its size and no faster. It
+    /// did not: the place of every member and item was written out on the
+    /// way down, so a long member name above many values was copied once
+    /// for each of them (960 KB took seconds, on a relay with one task).
+    /// With a message five times the size in each direction the old code took
+    /// about ten times as long here, and this takes about five.
+    #[test]
+    fn scanning_time_is_linear_in_the_size_of_a_message() {
+        fn seconds(scale: usize) -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..2 {
+                let mut scanner = scanner("");
+                let name = "k".repeat(10_000 * scale);
+                let items: Vec<Value> = (0..300_000 * scale).map(|n| json!(n)).collect();
+                let mut value = json!({ "rows": { name: items }, "note": "plain" });
+                let start = std::time::Instant::now();
+                let report = scanner.scan_unrecognised(&mut value, "x");
+                best = best.min(start.elapsed().as_secs_f64());
+                assert!(!report.is_notable());
+            }
+            best
+        }
+        let (small, large) = (seconds(1), seconds(5));
+        assert!(
+            large < small * 9.0 + 0.05,
+            "five times the message took {:.1} times as long ({small:.3}s, {large:.3}s)",
+            large / small
+        );
     }
 }

@@ -170,14 +170,51 @@ can disagree with them.
 - **A request under an id in use is refused, not renumbered.** An answer
   is matched to its request by id, so two requests in flight under one id
   let the answer to a mediated request be taken for the answer to another.
-  Both protocol revisions forbid the reuse, so the second request gets
-  `-32600`. Giving the server ids of keepgate's own would also have closed
-  this, at the price of rewriting every forwarded request and every
-  cancellation that names one. `1` and `"1"` are one id, because the SDK's
-  client matches them as one. A cancelled request keeps its id until the
-  late answer has come and been dropped; only the last 1024 cancellations
-  are remembered, so that a server which never answers cannot make the
-  table grow for a whole session.
+  Both protocol revisions forbid the reuse, so the second request is not
+  forwarded. Giving the server ids of keepgate's own would also have closed
+  this, at the price of rewriting every forwarded request and everything
+  that names one (cancellations, and in `2026-07-28` the teardown of a
+  subscription).
+- **The refusal of a duplicate carries no id.** Under that id the client
+  is waiting for the first request, and an error that named it would be
+  taken for the first request's answer. The specification lets an error go
+  without an id where the id of what it answers cannot be told; here it is
+  two requests'. The duplicate is recorded in the audit log and is never
+  answered.
+- **Ids are one id wherever a client would match them as one.** The Rust
+  SDK's client takes `"1"` for `1`; the TypeScript SDK looks a response up
+  by `Number(id)`, so `"1.0"`, `" 1"`, `"1e0"`, `"0x1"` and, for 0, `""`
+  all match. An id is filed under the integer `Number()` makes of it.
+- **A cancelled request's id is not free.** `2025-11-25` allows no reuse
+  of an id in a session; `2026-07-28` allows it once the request has had a
+  response, and a cancelled request has had none. Neither says a
+  cancellation frees the id, and a server need not honour one, so its
+  late answer would be taken for the new request's. A request under the
+  id of a cancelled one is answered with `-32600` (under its id: the
+  client has nothing else waiting there) until the late answer has come
+  and been dropped. A server that honours cancellations never sends one,
+  so the entries are bounded: the last 1024 are kept exactly, each told
+  from an earlier cancellation of the same id by a counter, and the ids of
+  older ones go into a Bloom filter of fixed size (128 KiB). An id that
+  went in is always refused. An id that did not is refused by mistake
+  about once in a thousand after 50,000 such cancellations in one session,
+  and more often past that.
+- **An error that names no request frees no id either.** On stdio such an
+  error answers nothing, but a client on the far side of a bridge from
+  HTTP receives it as one request's response and may use that id again.
+  If it does, the first request is retired as a cancelled one is, and the
+  second is refused under its id. Nothing is done if the id is not used
+  again.
+- **A task's result is the call's result.** The handle a call was
+  answered with is remembered against the call, and whatever later carries
+  the result (`tasks/get`, `tasks/result`, a status notification) is put
+  through the same cap, scan and record. The last 1024 handles are kept; a
+  result for any other task is scanned as raw JSON and not capped.
+- **What cannot be read is not passed on where it would have been
+  checked.** A sampling request, an elicitation or a result that says it is
+  `input_required`, which the SDK cannot read as that, is refused. A log,
+  progress, cancellation or task notification it cannot read is scanned as
+  the JSON it was kept as, since that JSON is what is forwarded.
 - **A sampling prompt or an elicitation that scans as an injection is
   refused, whatever `results` says to do with a result.** A marker turns
   a tool result into data a model is told not to act on. A sampling
