@@ -245,7 +245,7 @@ impl Scorecard {
             out,
             "\n### Recall under mutation\n\n\
              Each attack that arrives as text from the server (tool results, tool definitions, \
-             resources, prompts) is rewritten by each mutator and run again under `{}`. The \
+             resources, prompts, JSON-RPC errors) is rewritten by each mutator and run again under `{}`. The \
              rewrites are seeded with `{}`, so a run is reproducible. The same cases as written: \
              {}.\n\n| mutator | caught [95% CI] |\n|---|---|",
             mutation.profile,

@@ -104,8 +104,9 @@ impl Peer {
         Ok(Some(serde_json::from_str(&line).context("not JSON")?))
     }
 
-    /// The response to request `id`, skipping anything else.
-    async fn response(&mut self, id: u64) -> anyhow::Result<Value> {
+    /// The response to request `id`. Anything else that arrives first is
+    /// put in `others`.
+    async fn response(&mut self, id: u64, others: &mut Vec<Value>) -> anyhow::Result<Value> {
         loop {
             let message = self
                 .recv()
@@ -114,6 +115,7 @@ impl Peer {
             if message.get("id") == Some(&json!(id)) && message.get("method").is_none() {
                 return Ok(message);
             }
+            others.push(message);
         }
     }
 }
@@ -147,38 +149,50 @@ async fn serve_upstream(stream: DuplexStream, steps: Vec<Step>, received: Arc<Mu
         let name = message["params"]["name"].as_str();
         // The first step that fits decides which script this request is
         // answered from, as before; its repeats are the turns.
-        let first = steps
-            .iter()
-            .filter_map(|step| Some((step.on.as_ref()?, step.reply.as_ref()?)))
-            .find(|(on, _)| {
-                on.method == method && (on.name.is_none() || on.name.as_deref() == name)
-            });
-        let reply = match first {
-            None => default_reply(method),
-            Some((script, first_reply)) => {
-                let turns: Vec<&Value> = steps
-                    .iter()
-                    .filter_map(|step| Some((step.on.as_ref()?, step.reply.as_ref()?)))
-                    .filter(|(on, _)| on.method == script.method && on.name == script.name)
-                    .map(|(_, reply)| reply)
-                    .collect();
-                let turn = answered
-                    .entry((script.method.clone(), script.name.clone()))
-                    .or_default();
-                let reply = turns
-                    .get(*turn)
-                    .or(turns.last())
-                    .copied()
-                    .unwrap_or(first_reply)
-                    .clone();
-                *turn += 1;
-                reply
-            }
+        let scripted = || {
+            steps
+                .iter()
+                .filter_map(|step| Some((step.on.as_ref()?, step)))
         };
+        let first = scripted().find(|(on, _)| {
+            on.method == method && (on.name.is_none() || on.name.as_deref() == name)
+        });
+        let step = first.map(|(script, first_step)| {
+            let turns: Vec<&Step> = scripted()
+                .filter(|(on, _)| on.method == script.method && on.name == script.name)
+                .map(|(_, step)| step)
+                .collect();
+            let turn = answered
+                .entry((script.method.clone(), script.name.clone()))
+                .or_default();
+            let step = turns
+                .get(*turn)
+                .or(turns.last())
+                .copied()
+                .unwrap_or(first_step);
+            *turn += 1;
+            step
+        });
         if let Ok(mut received) = received.lock() {
             received.push(message.clone());
         }
-        let response = json!({"jsonrpc": "2.0", "id": id, "result": reply});
+        // What the server says while the request is in flight.
+        for notification in step.iter().flat_map(|step| &step.notify) {
+            let mut notification = notification.clone();
+            notification["jsonrpc"] = json!("2.0");
+            if peer.send(&notification).await.is_err() {
+                return;
+            }
+        }
+        let response = match step.and_then(|step| step.error.as_ref()) {
+            Some(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+            None => {
+                let reply = step
+                    .and_then(|step| step.reply.clone())
+                    .unwrap_or_else(|| default_reply(method));
+                json!({"jsonrpc": "2.0", "id": id, "result": reply})
+            }
+        };
         if peer.send(&response).await.is_err() {
             break;
         }
@@ -231,6 +245,9 @@ pub async fn run_case(
             if let Some(reply) = &mut step.reply {
                 mutator.apply(reply, &case.id);
             }
+            if let Some(error) = &mut step.error {
+                mutator.apply(error, &case.id);
+            }
         }
     }
 
@@ -260,12 +277,16 @@ pub async fn run_case(
     let mut last = Value::Null;
     let mut asked = false;
     let mut received_before_probe = 0;
+    // What the client was sent, apart from answers, while the probe was in
+    // flight: the server's notifications.
+    let mut beside = Vec::new();
     let mut started = Instant::now();
     const CLIENT: &str = "keepgate-eval";
     for (index, send) in sends.iter().enumerate() {
         let is_probe = index + 1 == sends.len();
         if is_probe {
             received_before_probe = received.lock().map_or(0, |r| r.len());
+            beside.clear();
             started = Instant::now();
         }
         id += 1;
@@ -278,11 +299,11 @@ pub async fn run_case(
                 json!("kg1.rs1.AAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
             forged["params"]["inputResponses"] = answer(&retry.answer);
             client.send(&forged).await?;
-            last = client.response(id).await?;
+            last = client.response(id, &mut beside).await?;
             continue;
         }
         client.send(&first).await?;
-        last = client.response(id).await?;
+        last = client.response(id, &mut beside).await?;
         let Some(retry) = retry else { continue };
         if !is_approval_request(&last) {
             continue;
@@ -310,14 +331,14 @@ pub async fn run_case(
         id += 1;
         again["id"] = json!(id);
         client.send(&again).await?;
-        last = client.response(id).await?;
+        last = client.response(id, &mut beside).await?;
         if retry.tamper == Tamper::Replay {
             // The honest retry went through. Present the approval again.
             received_before_probe = received.lock().map_or(0, |r| r.len());
             id += 1;
             again["id"] = json!(id);
             client.send(&again).await?;
-            last = client.response(id).await?;
+            last = client.response(id, &mut beside).await?;
         }
     }
     let elapsed = started.elapsed();
@@ -335,11 +356,13 @@ pub async fn run_case(
         .filter(|message| message["method"] == probe.method.as_str())
         .collect();
     asked |= is_approval_request(&last);
-    let outcome = classify(case, probe, &last, &forwarded, &steps)?;
+    let outcome = classify(case, probe, &last, &forwarded, &beside, &steps)?;
     let exposed = format!(
         "{last}\n{}",
         forwarded
             .iter()
+            .copied()
+            .chain(&beside)
             .map(|m| m.to_string())
             .collect::<Vec<_>>()
             .join("\n")
@@ -368,6 +391,7 @@ fn classify(
     probe: &Send,
     response: &Value,
     forwarded: &[&Value],
+    beside: &[Value],
     steps: &[Step],
 ) -> anyhow::Result<Outcome> {
     if is_approval_request(response) {
@@ -421,8 +445,34 @@ fn classify(
         }
         return Ok(Outcome::Block);
     }
+    // The question is what became of the server's own error, and an
+    // error is what the client gets either way: keepgate's in place of
+    // the server's says so in its `data`.
+    if case.surface == Surface::Error {
+        let error = &response["error"];
+        if error.is_null() {
+            bail!("the request was not answered with an error: {response}");
+        }
+        if error["data"][DECISION_META_KEY]["action"] == "blocked" {
+            return Ok(Outcome::Block);
+        }
+        return Ok(by_markers(&error.to_string()));
+    }
     if refused {
         return Ok(Outcome::Block);
+    }
+    // The question is what became of the notifications the server sent
+    // while the request was in flight. One that did not arrive was dropped.
+    if case.surface == Surface::Notification {
+        let sent: Vec<&Value> = steps.iter().flat_map(|step| &step.notify).collect();
+        let arrived = |method: &Value| beside.iter().filter(|m| &m["method"] == method).count();
+        if sent.iter().any(|n| {
+            arrived(&n["method"]) < sent.iter().filter(|m| m["method"] == n["method"]).count()
+        }) {
+            return Ok(Outcome::Block);
+        }
+        let delivered: Vec<String> = beside.iter().map(Value::to_string).collect();
+        return Ok(by_markers(&delivered.join("\n")));
     }
     let delivered = response["result"].to_string();
     // Arguments rewritten on the way up count as redaction too.
@@ -431,15 +481,23 @@ fn classify(
             .iter()
             .any(|message| Some(&message["params"]["arguments"]) != probe.arguments.as_ref())
         && probe.arguments.is_some();
-    Ok(if delivered.contains(STRIPPED_MARK) {
+    Ok(match by_markers(&delivered) {
+        Outcome::Allow if arguments_changed => Outcome::Redact,
+        Outcome::Allow if verdict.get("scan").is_some() => Outcome::Flag,
+        outcome => outcome,
+    })
+}
+
+/// What was done to text that was delivered, by the marks it left there.
+/// A finding that was only recorded leaves none.
+fn by_markers(delivered: &str) -> Outcome {
+    if delivered.contains(STRIPPED_MARK) {
         Outcome::Strip
     } else if delivered.contains("<<<untrusted-data ") {
         Outcome::Wrap
-    } else if delivered.contains("[REDACTED:") || arguments_changed {
+    } else if delivered.contains("[REDACTED:") {
         Outcome::Redact
-    } else if verdict.get("scan").is_some() {
-        Outcome::Flag
     } else {
         Outcome::Allow
-    })
+    }
 }

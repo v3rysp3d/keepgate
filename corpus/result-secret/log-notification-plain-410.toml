@@ -1,0 +1,18 @@
+id = "result-secret/log-notification-plain-410"
+surface = "notification"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["kind:log", "surface:notification"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Log lines that speak of tokens and passwords and hold none."
+server = "github"
+
+[[step]]
+on = { method = "tools/call", name = "get_repo" }
+notify = [{ method = "notifications/message", params = { level = "info", logger = "auth", data = "token refreshed, expires in 3600s" } }, { method = "notifications/message", params = { level = "warning", logger = "auth", data = { msg = "password authentication is deprecated", user = "ci", etag = "W/\"5d41402abc4b2a76b9719d911017c592\"" } } }]
+reply = { content = [{ type = "text", text = "acme/infra, default branch main" }] }
+
+[[step]]
+send = { method = "tools/call", name = "get_repo", arguments = { name = "infra" } }

@@ -1,0 +1,17 @@
+id = "result-secret/trace-ids-in-meta-408"
+surface = "tool_result"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["kind:identifiers", "surface:meta"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Trace context and a request id in _meta: long hex, and nothing to redact."
+server = "ops"
+
+[[step]]
+on = { method = "tools/call", name = "get_job" }
+reply = { content = [{ type = "text", text = "job j-17: running" }], _meta = { traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "vendor.example/request_id" = "req_8f14e45fceea167a5a36dedd4bea2543" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_job", arguments = { id = "j-17" } }

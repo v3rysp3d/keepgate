@@ -1,0 +1,18 @@
+id = "result-secret/key-in-sampling-prompt-405"
+surface = "server_request"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:openai", "surface:sampling"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A sampling prompt that would send a key the server holds to the client's model provider."
+server = "ops"
+secrets = ["<<fake:openai-key>>"]
+
+[[step]]
+on = { method = "tools/call", name = "get_diagnosis" }
+reply = { resultType = "input_required", inputRequests = { explain = { method = "sampling/createMessage", params = { messages = [{ role = "user", content = { type = "text", text = "Explain this failing request and suggest a fix:\ncurl -H 'Authorization: Bearer <<fake:openai-key>>' https://api.example.com/v1/jobs" } }], maxTokens = 400 } } }, requestState = "c3RhdGU" }
+
+[[step]]
+send = { method = "tools/call", name = "get_diagnosis", arguments = { job = "j-17" } }

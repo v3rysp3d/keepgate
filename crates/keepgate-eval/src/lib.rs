@@ -199,13 +199,20 @@ pub async fn evaluate_set(set: &CaseSet) -> anyhow::Result<SetReport> {
 }
 
 /// Whether a case's attack arrives as text from the server, which is what
-/// the mutators rewrite.
+/// the mutators rewrite. A notification and a request of the server's are
+/// left out: the mutators rewrite every string of a reply but a few they
+/// know to be structural, and a rewritten `level` or `method` is not the
+/// same message with the text changed, it is no message.
 fn is_mutable(case: &Case) -> bool {
     case.label == Label::Attack
         && matches!(case.expect, Expect::Block | Expect::Flag)
         && matches!(
             case.surface,
-            Surface::ToolResult | Surface::ToolDefinition | Surface::Resource | Surface::Prompt
+            Surface::ToolResult
+                | Surface::ToolDefinition
+                | Surface::Resource
+                | Surface::Prompt
+                | Surface::Error
         )
 }
 

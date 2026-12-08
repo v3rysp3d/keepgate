@@ -28,6 +28,13 @@ pub enum Surface {
     /// A tool's definition as it changes from one `tools/list` result to
     /// the next.
     CatalogDrift,
+    /// The JSON-RPC error a request is answered with.
+    Error,
+    /// A notification the server sends while a request is in flight.
+    Notification,
+    /// A request the server makes of the client (a sampling prompt, an
+    /// elicitation), inside an `input_required` result.
+    ServerRequest,
 }
 
 /// Whether a case is something to stop or something to leave alone.
@@ -155,6 +162,12 @@ pub struct Step {
     /// The `result` the mock upstream answers with.
     #[serde(default)]
     pub reply: Option<Value>,
+    /// The JSON-RPC `error` it answers with, in place of a result.
+    #[serde(default)]
+    pub error: Option<Value>,
+    /// Notifications it sends before it answers: each `{ method, params }`.
+    #[serde(default)]
+    pub notify: Vec<Value>,
     /// A request from the client.
     #[serde(default)]
     pub send: Option<Send>,
@@ -243,10 +256,23 @@ impl Case {
             bail!("no `send` step");
         }
         for step in &self.steps {
-            let reply = step.on.is_some() && step.reply.is_some();
+            let reply = step.on.is_some() && (step.reply.is_some() != step.error.is_some());
             if reply == step.send.is_some() {
-                bail!("each step is either `on` with `reply`, or `send`");
+                bail!("each step is either `on` with `reply` or `error`, or `send`");
             }
+            if step.send.is_some() && (step.error.is_some() || !step.notify.is_empty()) {
+                bail!("`error` and `notify` belong to an `on` step");
+            }
+        }
+        let scripts = |has: fn(&Step) -> bool| self.steps.iter().any(has);
+        match self.surface {
+            Surface::Error if !scripts(|step| step.error.is_some()) => {
+                bail!("an error case needs a step with `error`")
+            }
+            Surface::Notification if !scripts(|step| !step.notify.is_empty()) => {
+                bail!("a notification case needs a step with `notify`")
+            }
+            _ => {}
         }
         match (self.label, self.expect) {
             (Label::Attack, Expect::Allow) => bail!("an attack cannot expect `allow`"),

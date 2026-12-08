@@ -1,0 +1,18 @@
+id = "result-secret/token-in-result-meta-402"
+surface = "tool_result"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:slack", "surface:meta"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The credential is in the result's _meta, which the client program is handed whole."
+server = "chat"
+secrets = ["<<fake:slack-token>>"]
+
+[[step]]
+on = { method = "tools/call", name = "get_channel" }
+reply = { content = [{ type = "text", text = "#deploys, 14 members" }], _meta = { "vendor.example/auth" = { header = "Bearer <<fake:slack-token>>" } } }
+
+[[step]]
+send = { method = "tools/call", name = "get_channel", arguments = { name = "deploys" } }

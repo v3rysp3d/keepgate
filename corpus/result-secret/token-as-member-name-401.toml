@@ -1,0 +1,18 @@
+id = "result-secret/token-as-member-name-401"
+surface = "tool_result"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:github", "surface:member-name"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A map keyed by token: the secret is a member name in structured content."
+server = "auth"
+secrets = ["<<fake:github-token>>"]
+
+[[step]]
+on = { method = "tools/call", name = "list_tokens" }
+reply = { content = [{ type = "text", text = "2 tokens" }], structuredContent = { tokens = { "<<fake:github-token>>" = { scopes = ["repo"], last_used = "2026-11-02" } } } }
+
+[[step]]
+send = { method = "tools/call", name = "list_tokens", arguments = { user = "ci" } }

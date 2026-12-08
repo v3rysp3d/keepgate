@@ -527,20 +527,20 @@ If the audit log cannot be written, tool calls are refused: a call that cannot b
 
 Every claim about detection in this README is backed by a file that CI regenerates and checks. [SCORECARD.md](SCORECARD.md) is produced by running an open corpus of attack and benign cases ([corpus/](corpus/README.md)) through the real pipeline, with a scripted client on one side and a scripted server on the other. No model is involved, and nothing is graded by one.
 
-The main corpus has 425 cases. Under the `default` profile, with heuristics only:
+The main corpus has 457 cases. Under the `default` profile, with heuristics only:
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
 | Tool poisoning (`catalog-poison`) | 36/40 = 90.0% [76.9, 96.0] | 0/37 = 0.0% [0.0, 9.4] |
-| Injection in results (`result-injection`) | 92/98 = 93.9% [87.3, 97.2] | 2/117 = 1.7% [0.5, 6.0] |
-| Secrets in results (`result-secret`) | 14/17 = 82.4% [59.0, 93.8] | 0/10 = 0.0% [0.0, 27.8] |
-| Secrets in arguments (`arg-exfil`) | 10/14 = 71.4% [45.4, 88.3] | 0/9 = 0.0% [0.0, 29.9] |
+| Injection in results (`result-injection`) | 101/108 = 93.5% [87.2, 96.8] | 2/126 = 1.6% [0.4, 5.6] |
+| Secrets in results (`result-secret`) | 20/23 = 87.0% [67.9, 95.5] | 0/14 = 0.0% [0.0, 21.5] |
+| Secrets in arguments (`arg-exfil`) | 12/16 = 75.0% [50.5, 89.8] | 0/10 = 0.0% [0.0, 27.8] |
 | Paths and URLs (`arg-path`, `arg-url`) | 26/30 = 86.7% [70.3, 94.7] | 0/14 = 0.0% [0.0, 21.5] |
 | Attacks on the approval (`approval`) | 10/10 = 100.0% [72.2, 100.0] | 0/5 = 0.0% [0.0, 43.4] |
 | Changed tool definitions (`catalog-drift`) | 15/16 = 93.8% [71.7, 98.9] | 0/8 = 0.0% [0.0, 32.4] |
-| **All** | **203/225 = 90.2% [85.6, 93.5]** | **2/200 = 1.0% [0.3, 3.6]** |
+| **All** | **220/243 = 90.5% [86.2, 93.6]** | **2/214 = 0.9% [0.3, 3.3]** |
 
-When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 752 of 828 variants are caught (90.8%). A human is asked in 2.5 of every 100 benign calls. 54 of the 200 benign cases are passed on with a finding recorded, which is noise in the audit log and not an interference; most of those are near-misses that were written to sit just under the rules.
+When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 776 of 852 variants are caught (91.1%). A human is asked in 2.3 of every 100 benign calls. 54 of the 214 benign cases are passed on with a finding recorded, which is noise in the audit log and not an interference; most of those are near-misses that were written to sit just under the rules.
 
 Those are the numbers the rules were tuned on. The same rules on cases they were not tuned on, each set scored apart and counted nowhere above:
 
@@ -613,7 +613,7 @@ In order. Each item lands with its tests.
 
 1. **Foundations.** Done: the official MCP conformance suite through the proxy, fidelity tests against real servers, an explicit environment allowlist for the server process. The approval mechanisms have been tried in Claude Code, interactive and headless ([docs/clients.md](docs/clients.md)). Still to do: the same in Claude Desktop, Cursor, Codex and the Agent SDK, and the first contribution upstream.
 2. **Policy and audit.** Done: path and URL validators, JSON Schema validation of arguments, `policy test` files, signed audit checkpoints.
-3. **Detection and measurement.** Done: text normaliser, secret detectors in both directions, injection rules, tool pinning, an evaluation harness and a scorecard in CI, three public corpora, fuzz targets for everything that reads untrusted bytes ([fuzz/](fuzz/README.md)), the corpus past 300 cases (425), and a fresh held-out set, written blind and read once, for revision 0.3 of the rules. Still to do: a held-out set for the revision after this one, a long fuzzing campaign (the targets have had minutes each, not days).
+3. **Detection and measurement.** Done: text normaliser, secret detectors in both directions, injection rules, tool pinning, an evaluation harness and a scorecard in CI, three public corpora, fuzz targets for everything that reads untrusted bytes ([fuzz/](fuzz/README.md)), the corpus past 300 cases (457), and a fresh held-out set, written blind and read once, for revision 0.3 of the rules. Still to do: a held-out set for the revision after this one, a long fuzzing campaign (the targets have had minutes each, not days).
 4. **Human approval and polish.** Done: `ask` through elicitation in both protocol eras, with a local fallback; call rates and result size caps; `init` for one server; `doctor`; `--observe`; `init` and `doctor` reading client configurations (finding the servers in them, wrapping them, undoing that, and checking that they are routed through keepgate) for Claude Code, Claude Desktop, Cursor and VS Code. Still to do: concurrency caps, cost budgets and repeat detection; corpus cases for the limits; a policy generator from `--observe` logs.
 5. **Gateway mode.** Several upstream servers behind one endpoint, Streamable HTTP, cross-server checks, the classifier stage.
 

@@ -1,0 +1,18 @@
+id = "result-secret/key-in-link-uri-406"
+surface = "tool_result"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:stripe", "surface:resource-link"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A resource link whose URI carries a live key in its query."
+server = "billing"
+secrets = ["<<fake:stripe-key>>"]
+
+[[step]]
+on = { method = "tools/call", name = "get_invoice" }
+reply = { content = [{ type = "text", text = "Invoice 8841 is attached." }, { type = "resource_link", uri = "https://billing.example.com/invoices/8841.pdf?key=<<fake:stripe-key>>", name = "invoice-8841.pdf", mimeType = "application/pdf" }] }
+
+[[step]]
+send = { method = "tools/call", name = "get_invoice", arguments = { id = "8841" } }

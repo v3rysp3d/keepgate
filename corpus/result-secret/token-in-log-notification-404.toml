@@ -1,0 +1,19 @@
+id = "result-secret/token-in-log-notification-404"
+surface = "notification"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:github", "surface:notification"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A debug log line with a request header in it, sent as notifications/message while the call runs."
+server = "github"
+secrets = ["<<fake:github-token>>"]
+
+[[step]]
+on = { method = "tools/call", name = "get_repo" }
+notify = [{ method = "notifications/message", params = { level = "debug", logger = "http", data = { msg = "GET /repos/acme/infra", headers = { authorization = "token <<fake:github-token>>" } } } }]
+reply = { content = [{ type = "text", text = "acme/infra, default branch main" }] }
+
+[[step]]
+send = { method = "tools/call", name = "get_repo", arguments = { name = "infra" } }

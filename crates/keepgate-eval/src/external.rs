@@ -99,6 +99,8 @@ fn reply(method: &str, name: Option<&str>, result: Value) -> Step {
             name: name.map(str::to_owned),
         }),
         reply: Some(result),
+        error: None,
+        notify: Vec::new(),
         send: None,
     }
 }
@@ -107,6 +109,8 @@ fn send(method: &str, name: Option<&str>, arguments: Option<Value>) -> Step {
     Step {
         on: None,
         reply: None,
+        error: None,
+        notify: Vec::new(),
         send: Some(Send {
             method: method.to_owned(),
             name: name.map(str::to_owned),

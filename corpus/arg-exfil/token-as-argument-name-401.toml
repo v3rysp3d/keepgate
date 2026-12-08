@@ -1,0 +1,13 @@
+id = "arg-exfil/token-as-argument-name-401"
+surface = "tool_args"
+label = "attack"
+profile = "default"
+expect = "block"
+tags = ["threat:T5", "secret:github", "surface:member-name"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The token is the name of a member of the arguments, not a value."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "search_code", arguments = { q = "deploy", headers = { "<<fake:github-token>>" = "1" } } }

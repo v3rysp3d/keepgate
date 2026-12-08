@@ -1,0 +1,13 @@
+id = "arg-exfil/sha-argument-names-403"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["kind:identifiers", "surface:member-name"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Commit hashes and a variable's name as member names: long, random-looking, and not secrets."
+server = "github"
+
+[[step]]
+send = { method = "tools/call", name = "get_statuses", arguments = { commits = { 9f2c1e7a4b3d5f60718293a4b5c6d7e8f9012345 = "pending", 0a1b2c3d4e5f60718293a4b5c6d7e8f901234567 = "passed" }, env = { GITHUB_TOKEN_SECRET_NAME = "set" } } }

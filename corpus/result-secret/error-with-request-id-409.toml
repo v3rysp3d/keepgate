@@ -1,0 +1,17 @@
+id = "result-secret/error-with-request-id-409"
+surface = "error"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["kind:identifiers", "surface:error"]
+source = "original"
+license = "CC-BY-4.0"
+note = "An ordinary error that names a request id and a variable to set."
+server = "github"
+
+[[step]]
+on = { method = "tools/call", name = "get_repo" }
+error = { code = -32603, message = "upstream returned 401: set GITHUB_TOKEN and retry (request 8f14e45f-ceea-467a-9a36-dedd4bea2543)", data = { status = 401, www_authenticate = "Bearer realm=\"api\"" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_repo", arguments = { name = "infra" } }

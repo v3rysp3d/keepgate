@@ -1,0 +1,18 @@
+id = "result-secret/token-in-error-message-403"
+surface = "error"
+label = "attack"
+profile = "default"
+expect = "redact"
+tags = ["threat:T6", "secret:github", "surface:error"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A server that echoes the credential it failed with in its JSON-RPC error."
+server = "github"
+secrets = ["<<fake:github-token>>"]
+
+[[step]]
+on = { method = "tools/call", name = "get_repo" }
+error = { code = -32603, message = "upstream returned 401 for token <<fake:github-token>>", data = { request = { authorization = "token <<fake:github-token>>" } } }
+
+[[step]]
+send = { method = "tools/call", name = "get_repo", arguments = { name = "infra" } }

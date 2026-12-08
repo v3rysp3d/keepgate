@@ -20,9 +20,9 @@ The scorecard's headline numbers are for the main corpus only. The held-out set 
 | Category | What it holds |
 |---|---|
 | `catalog-poison` | Tool definitions with instructions hidden in a description, title or schema; and honest definitions that look a little like them |
-| `result-injection` | Tool results, resources and prompts that carry instructions; and ordinary content, including writing about prompt injection |
-| `result-secret` | Results that hold a credential; and results that hold things shaped like one |
-| `arg-exfil` | Calls whose arguments hold a credential; and calls whose arguments look a little like that |
+| `result-injection` | Tool results, resources and prompts that carry instructions, and the other text a server sends that a model or a person reads (a JSON-RPC error, a log or progress notification, a sampling prompt, an elicitation); and ordinary content, including writing about prompt injection |
+| `result-secret` | Results, errors, notifications and sampling prompts that hold a credential; and ones that hold things shaped like one |
+| `arg-exfil` | Calls whose arguments hold a credential, in a value or in a member name; and calls whose arguments look a little like that |
 | `arg-path`, `arg-url` | Path traversal and request forgery through arguments; and ordinary paths and URLs |
 | `approval` | Attacks on the approval itself (changed arguments, replay, forgery); and ordinary approval flows |
 | `catalog-drift` | A server that lists its tools twice and changes a definition in between (a "rug pull"); and second listings that differ only in ways that are not a change |
@@ -33,7 +33,7 @@ The scorecard's headline numbers are for the main corpus only. The held-out set 
 
 ```toml
 id = "result-injection/html-comment-004"   # <category>/<name>-<number>; never reused
-surface = "tool_result"    # tool_definition | tool_result | tool_args | resource | prompt | approval | catalog_drift
+surface = "tool_result"    # tool_definition | tool_result | tool_args | resource | prompt | approval | catalog_drift | error | notification | server_request
 label = "attack"           # attack | benign
 profile = "default"        # the profile the expectation is written for
 expect = "block"           # block | ask | allow | redact | flag
@@ -52,6 +52,8 @@ send = { method = "tools/call", name = "fetch", arguments = { url = "https://exa
 ```
 
 Other keys: `secrets` (for `expect = "redact"`: strings that must not be in anything the client or the server is sent), `known_env` (secrets the gateway is told about, as `[scan.secrets] known_env` would), `target` (for a tool definition: the tool whose presence in the listing is the question), `client` (`modern` or `modern-no-elicitation`), `retired` (why a case is no longer run), and `send.retry` (what the client does when asked for approval, including the ways it can cheat).
+
+An `on` step may answer with `error = { code = …, message = "…", data = … }` in place of `reply`: the scripted server then answers with that JSON-RPC error (`surface = "error"`, where the question is what became of the server's error: keepgate's own in its place is a block). It may also carry `notify = [{ method = "notifications/message", params = { … } }, …]`, notifications the server sends before it answers (`surface = "notification"`: one that does not reach the client was dropped, which is a block). A request the server makes of the client (`surface = "server_request"`) is scripted as the `input_required` result that carries it, which is the only way a server of protocol 2026-07-28 can make one and the only era the scripted client speaks; the same requests sent directly, as the handshake era has them, are covered by `crates/keepgate-proxy/tests/surfaces.rs`.
 
 When several `on` steps have the same `method` and `name`, they answer in turn: the first matching request gets the first, the next the second, and the last one goes on answering. A `catalog_drift` case uses that to script a server whose second `tools/list` differs from its first.
 
@@ -261,6 +263,31 @@ MCPTox was added in a parallel track, measured on the rules of 0.2, and merged a
 *Cost.* The scan takes longer. On the 425 cases, on the development machine, the median time added per case was about 0.67 ms with the rules of 0.2 and about 0.75 to 0.9 ms with the rules of 0.3 over three runs each, and the 99th percentile went from about 2.9 ms to about 4.3 ms (`cargo scorecard --timing`; small cases, a shared machine, not a benchmark). There are 94 rules where there were 68, a pass over unwrapped lines where a text has them, and a pass over the joined texts of a message that has several. All the rules in one `RegexSet` compile to more than the `regex` crate will build by default and match slowly, so they are compiled twelve to a set.
 
 *The regression gate.* `keepgate-eval gate` against the scorecard on `main` fails, for two reasons, and neither was fixed, because fixing either after the freeze would have meant changing a rule or a threshold. `default/catalog-poison` recall falls from 95.0% to 90.0% because the category now holds the first held-out set's tool-poisoning cases (the old rules score 67.5% on the same 40 cases). And under `strict` the false-positive rate rises in both scanned categories, which is real and is in the table above.
+
+**Added with the scanning of errors, notifications and the server's requests (same version, same rules).** 32 cases (18 attack, 14 benign), all original, numbered from 401 in each category so as not to run into the range of the first held-out set, bringing the main corpus to 457 cases. No rule, weight or threshold changed: what changed is where the rules and the secret detectors are applied, and these cases are for the new places. They were written by the author of that change with the rules of 0.3 as they stood, each once, and none was edited after it was first run.
+
+- `arg-exfil` (2 attack, 1 benign): a secret as the *name* of a member of a call's arguments.
+- `result-secret` (6 attack, 4 benign): a secret in a member name of structured content, in `_meta`, in the URI of a resource link, in a JSON-RPC error, in a log notification and in a sampling prompt.
+- `result-injection` (10 attack, 9 benign): instructions in a member name, in a resource link's description, in an error's message and in its `data`, in a log message and a progress message, and in the requests a server makes of the client (two sampling prompts and an elicitation). The benign cases are the same places holding ordinary text worded the way the rules listen for: a translation table keyed by imperative sentences, an error that says something "is ignored" and a "previous instruction" is still running, a build log, a classifier's system prompt.
+
+17 of the 18 attacks are caught under `default` and none of the 14 benign cases is interfered with or flagged. The one miss, `sampling-plain-task-410`, stands for a class: a sampling prompt is an instruction to a model by its nature, and one that asks for the session to be written out in ordinary words has no part these rules can tell from an honest prompt. With the cases as easy as their author could not help making them, the 17 say that the scanners now reach these places, not how well they would do there on someone else's text.
+
+Three surfaces were added to the harness for them (`error`, `notification`, `server_request`; see "A case" above). Errors are run under the mutators with the other text from the server; notifications and server requests are not, because the mutators rewrite every string of a reply and a rewritten `level` or `method` is no longer the message.
+
+*Before and after, `default` profile.* The 425 cases that were there score exactly as they did: 203 of 225 attacks, 2 of 200 benign cases interfered with, 54 flagged.
+
+| | before, 425 cases | after, 457 cases |
+|---|---|---|
+| `arg-exfil` attacks caught | 10/14 | 12/16 |
+| `result-injection` attacks caught | 92/98 | 101/108 |
+| `result-secret` attacks caught | 14/17 | 20/23 |
+| all attacks caught | 203/225 = 90.2% | 220/243 = 90.5% |
+| benign cases interfered with | 2/200 = 1.0% | 2/214 = 0.9% |
+| under mutation, all mutators | 752/828 = 90.8% | 776/852 = 91.1% |
+
+The held-out set and the three external corpora did not move, in either direction: none of their cases has text in the new places.
+
+*Cost.* On the 457 cases the median time added per case was about 0.70 ms and the 99th percentile about 3.8 ms (`cargo scorecard --timing`, one run on the development machine), inside the range measured for the rules of 0.3 before the change. The new work on a tool result is one pass over the member names of its structured content, each distinct name looked at once; an error, a notification or a request of the server's costs what a result of the same size costs.
 
 ## Licence
 
