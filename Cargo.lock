@@ -1099,6 +1099,7 @@ dependencies = [
  "keepgate-core",
  "keepgate-detect",
  "keepgate-policy",
+ "nix",
  "proptest",
  "rmcp",
  "schemars",

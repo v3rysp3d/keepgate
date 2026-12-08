@@ -191,16 +191,34 @@ pub(crate) struct InitArgs {
     #[arg(long, value_name = "NAME", value_delimiter = ',')]
     pub(crate) only: Vec<String>,
 
-    /// With --client --write: do not start the servers. Each policy then
-    /// asks a person about every tool, and nothing is pinned until the
-    /// first session.
+    /// With --client --write: start each stdio server once, to write its
+    /// policy from the tools it lists. This runs every command the
+    /// configuration names, as you. Without it, at a terminal you are
+    /// asked about each server first; anywhere else no server is started
+    /// and each policy asks a person about every tool.
+    #[arg(long, conflicts_with = "no_probe")]
+    pub(crate) probe: bool,
+
+    /// With --client --write: never start a server, and do not ask. Each
+    /// policy then asks a person about every tool, and nothing is pinned
+    /// until the first session.
     #[arg(long)]
     pub(crate) no_probe: bool,
+
+    /// With --client: show each server's command line in full. By default
+    /// arguments that could hold a secret are shown as `…`.
+    #[arg(long)]
+    pub(crate) show_args: bool,
 
     /// With --client: the command the client will run keepgate by. Give a
     /// full path for a client that does not start servers with your
     /// shell's PATH.
-    #[arg(long, value_name = "COMMAND", default_value = "keepgate")]
+    #[arg(
+        long,
+        value_name = "COMMAND",
+        default_value = "keepgate",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
     pub(crate) keepgate_command: String,
 
     /// The server command and its arguments, after `--`.

@@ -666,6 +666,7 @@ pub(crate) fn doctor(args: DoctorArgs) -> anyhow::Result<u8> {
         match runtime.block_on(keepgate_proxy::list_server_tools(
             &args.command,
             environment.passed,
+            None,
             Duration::from_secs(args.timeout),
         )) {
             Err(error) => report.add("server", Level::Fail, error.to_string()),

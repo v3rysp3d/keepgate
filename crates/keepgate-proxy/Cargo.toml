@@ -36,6 +36,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "process", "rt", "time"] }
 tracing = { workspace = true }
 
+# Killing a probed server's whole process group.
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
 [dev-dependencies]
 proptest = { workspace = true }
 rmcp = { workspace = true, features = ["client", "server", "macros"] }

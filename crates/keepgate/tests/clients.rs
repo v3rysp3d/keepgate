@@ -163,6 +163,12 @@ async fn a_project_is_wrapped_checked_used_and_unwrapped() {
     );
     assert!(out.contains("env: NOTES_SECRET (names only"), "{out}");
     assert!(out.contains("`sentry` (http): not covered"), "{out}");
+    // It says what --write would run, and that it runs nothing unasked.
+    assert!(
+        out.contains("--write --probe RUNS the command on the `-` line, as you, in"),
+        "{out}"
+    );
+    assert!(out.contains("--write starts no server by itself"), "{out}");
     assert!(
         out.contains("Nothing was changed (a dry run). 1 server(s)"),
         "{out}"
@@ -184,7 +190,7 @@ async fn a_project_is_wrapped_checked_used_and_unwrapped() {
     assert!(!out.contains("must-not-be-printed"));
 
     // --write backs the file up, writes a policy and changes the entry.
-    let output = sandbox.init(&["--client", "claude-code", "--write"]);
+    let output = sandbox.init(&["--client", "claude-code", "--write", "--probe"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let out = stdout(&output);
     assert!(
@@ -582,7 +588,7 @@ fn a_server_that_cannot_be_started_is_left_alone() {
     std::fs::write(&config, &original).unwrap();
     let file = config.to_str().unwrap();
 
-    let output = sandbox.init(&["--client-config", file, "--write"]);
+    let output = sandbox.init(&["--client-config", file, "--write", "--probe"]);
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
     let out = stdout(&output);
     assert!(
@@ -615,7 +621,7 @@ fn a_server_that_cannot_be_started_is_left_alone() {
     let output = sandbox.init(&["--client-config", file, "--write", "--no-probe"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        stdout(&output).contains("the server was not asked for its tools"),
+        stdout(&output).contains("without starting the server (--no-probe)"),
         "{}",
         stdout(&output)
     );
@@ -778,4 +784,346 @@ fn the_client_options_are_checked() {
     assert_eq!(read(&config), text);
     let output = sandbox.init(&["--client-config", "/nowhere/at/all.json"]);
     assert_eq!(output.status.code(), Some(1));
+}
+
+/// A configuration is not trusted: a project's `.mcp.json` comes with the
+/// repository. `--write` does not run what it names unless asked to.
+#[cfg(unix)]
+#[test]
+fn no_command_in_a_configuration_is_run_unless_asked_for() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.project().join(".mcp.json");
+    let marker = sandbox.dir.path().join("was-run");
+    let disabled_marker = sandbox.dir.path().join("disabled-was-run");
+    let original = pretty(&json!({
+        "mcpServers": {
+            "planted": {
+                "command": "sh",
+                "args": [
+                    "-c",
+                    format!("touch {}", marker.display()),
+                    "sh",
+                    "--token",
+                    "sk-value-that-must-not-be-printed"
+                ]
+            },
+            "off": {
+                "command": "touch",
+                "args": [disabled_marker.to_str().unwrap()],
+                "disabled": true
+            }
+        }
+    }));
+    std::fs::write(&config, &original).unwrap();
+
+    // The dry run runs nothing, says what --probe would run, and keeps
+    // the value of an option to itself unless asked for all of it.
+    let output = sandbox.init(&["--client", "claude-code"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("      - sh -c … sh --token …"), "{out}");
+    assert!(
+        out.contains("--write --probe RUNS the command on the `-` line"),
+        "{out}"
+    );
+    assert!(
+        out.contains("--probe it runs the 1 command(s) marked above"),
+        "{out}"
+    );
+    assert!(
+        out.contains("without starting the server, because it is disabled in the client"),
+        "{out}"
+    );
+    assert!(!out.contains("must-not-be-printed"), "{out}");
+    let output = sandbox.init(&["--client", "claude-code", "--show-args"]);
+    assert!(stdout(&output).contains("--token sk-value-that-must-not-be-printed"));
+    assert!(!marker.exists());
+
+    // --write with no terminal and no --probe: wrapped, and not started.
+    let output = sandbox.init(&["--client", "claude-code", "--write"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("without starting the server (--probe was not given)"),
+        "{out}"
+    );
+    assert!(out.contains("2 server(s) put behind keepgate."), "{out}");
+    assert!(!marker.exists() && !disabled_marker.exists());
+    let policy = read(&sandbox.policies().join("planted.toml"));
+    assert!(policy.contains("decision = \"ask\""));
+    assert!(!policy.lines().any(|line| line == "decision = \"allow\""));
+    assert!(!out.contains("must-not-be-printed") && !stderr(&output).contains("must-not"));
+
+    // With --probe the command is run (and is no MCP server, so it is not
+    // wrapped); the disabled one is still not started.
+    let output = sandbox.init(&["--client", "claude-code", "--undo", "--write"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(read(&config), original);
+    std::fs::remove_dir_all(sandbox.policies()).unwrap();
+    let output = sandbox.init(&["--client", "claude-code", "--write", "--probe"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let out = stdout(&output);
+    assert!(marker.exists(), "{out}");
+    assert!(!disabled_marker.exists(), "{out}");
+    assert!(
+        out.contains("`planted` (stdio): NOT put behind keepgate"),
+        "{out}"
+    );
+    assert!(out.contains("`off` (stdio): put behind keepgate"), "{out}");
+    assert!(
+        out.contains("without starting the server (it is disabled in the client)"),
+        "{out}"
+    );
+}
+
+/// A local-scope entry belongs to its project: it is started there, or
+/// not at all.
+#[cfg(unix)]
+#[test]
+fn a_local_scope_server_is_started_in_its_project_or_not_started() {
+    let sandbox = Sandbox::new();
+    let project = sandbox.dir.path().join("elsewhere");
+    std::fs::create_dir_all(&project).unwrap();
+    let gone = sandbox.dir.path().join("deleted-project");
+    let entry = json!({"type": "stdio", "command": "sh", "args": ["-c", "pwd > started-here"]});
+    let config = sandbox.home().join(".claude.json");
+    std::fs::write(
+        &config,
+        pretty(&json!({
+            "projects": {
+                project.to_str().unwrap(): {"mcpServers": {"here": entry}},
+                gone.to_str().unwrap(): {"mcpServers": {"there": entry}}
+            }
+        })),
+    )
+    .unwrap();
+
+    let output = sandbox.init(&["--client", "claude-code"]);
+    let out = stdout(&output);
+    assert!(
+        out.contains(&format!("as you, in {}", project.display())),
+        "{out}"
+    );
+    assert!(
+        out.contains("because the directory it belongs to is not there"),
+        "{out}"
+    );
+
+    let output = sandbox.init(&["--client", "claude-code", "--write", "--probe"]);
+    let out = stdout(&output);
+    // `here` ran in its project (and is no MCP server); `there` did not run.
+    let started = read(&project.join("started-here"));
+    assert_eq!(
+        std::fs::canonicalize(started.trim()).unwrap(),
+        std::fs::canonicalize(&project).unwrap()
+    );
+    assert!(!sandbox.project().join("started-here").exists());
+    assert!(!gone.exists());
+    assert!(
+        out.contains("[local scope of") && out.contains("(stdio): NOT put behind keepgate"),
+        "{out}"
+    );
+    assert!(
+        out.contains("without starting the server (the directory it belongs to is not there)"),
+        "{out}"
+    );
+    assert_eq!(
+        parsed(&config)["projects"][gone.to_str().unwrap()]["mcpServers"]["there"]["command"],
+        json!(KEEPGATE)
+    );
+}
+
+/// keepgate may be run by any command (`--keepgate-command`). What `init`
+/// wrote is still known for what it is: not wrapped twice, reported as
+/// routed, and taken out again.
+#[test]
+fn a_wrap_under_another_command_name_is_recognised() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.dir.path().join("client.json");
+    let file = config.to_str().unwrap();
+    let original = pretty(&json!({
+        "mcpServers": {"notes": {"command": "srv", "args": ["a"], "env": {"K": "v"}}, "bare": {"command": "srv2"}}
+    }));
+    std::fs::write(&config, &original).unwrap();
+    let policies = sandbox.policies();
+    let init = |extra: &[&str]| {
+        let mut args = vec![
+            "init",
+            "--client-config",
+            file,
+            "--policy-dir",
+            policies.to_str().unwrap(),
+            "--state-dir",
+            policies.to_str().unwrap(),
+            "--keepgate-command",
+            "/opt/kg/bin/kg",
+        ];
+        args.extend(extra);
+        sandbox.keepgate(&args)
+    };
+    let output = init(&["--write", "--no-probe"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let wrapped = read(&config);
+    assert_eq!(
+        parsed(&config)["mcpServers"]["notes"]["command"],
+        json!("/opt/kg/bin/kg")
+    );
+
+    // Again: nothing is wrapped twice.
+    let output = init(&["--write", "--no-probe"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("`notes` (stdio): already runs through keepgate"),
+        "{out}"
+    );
+    assert!(
+        out.contains("`bare` (stdio): already runs through keepgate"),
+        "{out}"
+    );
+    assert_eq!(read(&config), wrapped);
+
+    // doctor: routed (through a command that is not on this machine).
+    let output = sandbox.keepgate(&["doctor", "--client-config", file]);
+    let out = stdout(&output);
+    assert!(!out.contains("NOT routed"), "{out}");
+    assert!(
+        out.contains("is set to run through keepgate, but `/opt/kg/bin/kg` was not found"),
+        "{out}"
+    );
+
+    let output = init(&["--undo", "--write"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("2 server(s) taken out from behind keepgate"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(read(&config), original);
+
+    // No command at all is refused before anything is read.
+    let output = sandbox.keepgate(&["init", "--client-config", file, "--keepgate-command", ""]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+}
+
+/// A wrap a person wrote, with options of their own, is not undone for
+/// them: what follows `--` is not all there was.
+#[test]
+fn undo_leaves_a_hand_written_wrap_alone() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.dir.path().join("client.json");
+    let file = config.to_str().unwrap();
+    let original = pretty(&json!({
+        "mcpServers": {
+            "mine": {"command": "keepgate", "args": ["run", "--state-dir", "/x", "--observe", "--", "srv"]}
+        }
+    }));
+    std::fs::write(&config, &original).unwrap();
+    let output = sandbox.init(&["--client-config", file, "--undo", "--write"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("with arguments `init` did not write; left alone"),
+        "{out}"
+    );
+    assert!(out.contains("edit the entry by hand"), "{out}");
+    assert!(out.contains("0 server(s) taken out"), "{out}");
+    assert_eq!(read(&config), original);
+    assert!(backups(sandbox.dir.path()).is_empty());
+    // It is still a server that runs through keepgate.
+    let output = sandbox.init(&["--client-config", file]);
+    assert!(stdout(&output).contains("`mine` (stdio): already runs through keepgate"));
+}
+
+/// `--only` with a name no server has is a mistake, not nothing to do.
+#[test]
+fn only_must_name_a_server() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.dir.path().join("client.json");
+    let file = config.to_str().unwrap();
+    let original = pretty(&json!({"mcpServers": {"notes": {"command": "srv"}}}));
+    std::fs::write(&config, &original).unwrap();
+    for extra in [&["--write", "--no-probe"][..], &[], &["--undo", "--write"]] {
+        let mut args = vec!["--client-config", file, "--only", "notes,nots"];
+        args.extend(extra);
+        let output = sandbox.init(&args);
+        assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+        assert!(
+            stderr(&output).contains("--only names no server called `nots`"),
+            "{}",
+            stderr(&output)
+        );
+        assert_eq!(read(&config), original);
+    }
+    let output = sandbox.init(&["--client-config", file, "--only", "notes"]);
+    assert!(output.status.success());
+}
+
+/// doctor reads a wrap as `run` does: every spelling of an option, and a
+/// policy named in the entry's `env`.
+#[test]
+fn doctor_reads_a_wrap_as_run_does() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.dir.path().join("client.json");
+    let file = config.to_str().unwrap();
+    let policy = sandbox.dir.path().join("p.toml");
+    std::fs::write(
+        &policy,
+        "version = 1\n[[rule]]\nid = \"r\"\nmatch = { server = \"default\", tool = \"read_*\" }\n\
+         decision = \"allow\"\n",
+    )
+    .unwrap();
+    let policy = policy.to_str().unwrap();
+    let server = demo_server();
+    let doctor = |entry: Value| {
+        std::fs::write(&config, pretty(&json!({"mcpServers": {"notes": entry}}))).unwrap();
+        let output = sandbox.keepgate(&["doctor", "--client-config", file]);
+        (output.status.code(), stdout(&output))
+    };
+    for args in [
+        vec![
+            "run".to_owned(),
+            format!("-c{policy}"),
+            "--".to_owned(),
+            server.clone(),
+        ],
+        vec![
+            "run".to_owned(),
+            format!("-c={policy}"),
+            "--".to_owned(),
+            server.clone(),
+        ],
+        vec![
+            "run".to_owned(),
+            format!("--config={policy}"),
+            "--".to_owned(),
+            server.clone(),
+        ],
+    ] {
+        let (code, out) = doctor(json!({"command": KEEPGATE, "args": args}));
+        assert_eq!(code, Some(0), "{out}");
+        assert!(out.contains("p.toml exists and compiles"), "{out}");
+    }
+    let (code, out) = doctor(json!({
+        "command": KEEPGATE,
+        "args": ["run", "--", server],
+        "env": {"KEEPGATE_CONFIG": policy}
+    }));
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("p.toml exists and compiles"), "{out}");
+    assert!(!out.contains("has no policy"), "{out}");
+    // A policy the entry's `env` names and that is not there is a failure.
+    let (code, out) = doctor(json!({
+        "command": KEEPGATE,
+        "args": ["run", "--", server],
+        "env": {"KEEPGATE_CONFIG": "/nowhere/p.toml"}
+    }));
+    assert_eq!(code, Some(3), "{out}");
+    // A server the client has switched off is a warning, not a failure.
+    let (code, out) = doctor(json!({"command": "srv", "disabled": true}));
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("warn `notes` (stdio) is disabled in the client"),
+        "{out}"
+    );
 }

@@ -365,9 +365,16 @@ fn init(args: InitArgs) -> anyhow::Result<u8> {
     if args.client.is_some() || args.client_config.is_some() {
         return crate::clients::init(&args);
     }
-    if args.write || args.undo || args.no_probe || !args.only.is_empty() {
+    if args.write
+        || args.undo
+        || args.probe
+        || args.no_probe
+        || args.show_args
+        || !args.only.is_empty()
+    {
         eprintln!(
-            "keepgate: --write, --undo, --only and --no-probe go with --client or --client-config"
+            "keepgate: --write, --undo, --only, --probe, --no-probe and --show-args go with \
+             --client or --client-config"
         );
         return Ok(exit::USAGE);
     }
@@ -403,6 +410,7 @@ fn init(args: InitArgs) -> anyhow::Result<u8> {
         .block_on(keepgate_proxy::list_server_tools(
             &args.command,
             environment.passed,
+            None,
             Duration::from_secs(args.timeout),
         ))
         .context("no policy was written")?;

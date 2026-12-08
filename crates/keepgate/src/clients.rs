@@ -37,23 +37,29 @@
 //! A file is changed by replacing the text of the two values that change
 //! (`command` and `args`) and nothing else, so everything around them, and
 //! every other member of the entry, stays byte for byte as it was. The
-//! values of `env` and `headers` are never printed.
+//! values of `env` and `headers` are never printed, and a server's
+//! arguments are printed only where they read as harmless.
+//!
+//! A configuration is not trusted. A project's `.mcp.json` comes with the
+//! repository, so no command in one is run unless the person asks for that
+//! (`--probe`, or a yes at the terminal).
 
 use std::{
     collections::HashMap,
+    fs::File,
     ops::Range,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 use anyhow::Context as _;
-use keepgate_detect::secrets::{Redactor, SecretScanner};
+use keepgate_detect::secrets::SecretScanner;
 use keepgate_policy::{Config, EnvAllowlist};
 use keepgate_proxy::{PinStore, printable};
 use serde_json::Value;
 
 use crate::{
-    cli::{Client, DoctorArgs, InitArgs},
+    cli::{Cli, Client, DoctorArgs, InitArgs, RunArgs},
     commands::{expand_home, state_dir},
     doctor::{Level, Report, check_policy, resolve_program, unpinned_package},
     exit,
@@ -164,13 +170,15 @@ pub(crate) fn locations(client: Client, places: &Places) -> Vec<Location> {
 // ---------------------------------------------------------------------------
 
 /// How a stdio server is started, as its entry says.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Launch {
     pub(crate) command: String,
     /// `None` when the entry has no `args` member.
     pub(crate) args: Option<Vec<String>>,
     /// The names in the entry's `env`. Names only.
     pub(crate) env: Vec<String>,
+    /// The entry says `"disabled": true`: the client does not start it.
+    pub(crate) disabled: bool,
 }
 
 impl Launch {
@@ -192,6 +200,9 @@ pub(crate) struct Wrap {
     pub(crate) bare: bool,
     /// The server command and its arguments: what follows `--`.
     pub(crate) original: Vec<String>,
+    /// The arguments are exactly of the form `init --client` writes, so
+    /// taking what follows `--` loses nothing a person put there.
+    pub(crate) by_init: bool,
 }
 
 /// What kind of entry a server has.
@@ -220,63 +231,80 @@ pub(crate) struct Server {
     pub(crate) kind: Kind,
 }
 
-/// Whether `command` runs keepgate: its file name, without `.exe`, is
-/// `keepgate`.
+/// Whether `command` runs keepgate going by its name: its file name,
+/// without `.exe`, is `keepgate`.
 fn is_keepgate(command: &str) -> bool {
     let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
     let lower = file.to_ascii_lowercase();
     lower.strip_suffix(".exe").unwrap_or(&lower) == "keepgate"
 }
 
-/// Read the arguments of a `keepgate run` invocation as `run` would. The
-/// environment is not consulted: this is what the entry says.
-pub(crate) fn parse_run(args: &[String]) -> Result<Wrap, String> {
-    let mut wrap = Wrap {
-        server: "default".to_owned(),
-        ..Wrap::default()
-    };
-    let mut words = args.iter().skip(1);
-    while let Some(word) = words.next() {
-        if word == "--" {
-            wrap.original = words.cloned().collect();
-            if wrap.original.is_empty() {
-                return Err("no server command follows `--`".to_owned());
-            }
-            return Ok(wrap);
-        }
-        let (flag, inline) = match word.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
-            _ => (word.as_str(), None),
-        };
-        let mut value = || {
-            inline
-                .clone()
-                .or_else(|| words.next().cloned())
-                .ok_or_else(|| format!("`{flag}` has no value"))
-        };
-        match flag {
-            "--config" | "-c" => wrap.config = Some(value()?),
-            "--server" => wrap.server = value()?,
-            "--inherit-env" => wrap
-                .inherit_env
-                .extend(value()?.split(',').map(str::to_owned)),
-            "--audit-log" | "--state-dir" => {
-                value()?;
-            }
-            "--observe" => wrap.observe = true,
-            "--init-bare" => wrap.bare = true,
-            other => {
-                return Err(format!(
-                    "`{}` is not an option of `keepgate run`",
-                    printable(other, 40)
-                ));
-            }
-        }
+/// Whether `args` are exactly of the form [`run_args`] writes:
+/// `run --config P --server N [--inherit-env V]… [--init-bare] -- COMMAND…`.
+///
+/// This is how an entry `init --client` wrapped is known again, whatever
+/// the command it was told to run keepgate by (`--keepgate-command`).
+fn init_wrote(args: &[String]) -> bool {
+    let word = |at: usize| args.get(at).map(String::as_str);
+    if word(0) != Some("run") || word(1) != Some("--config") || word(3) != Some("--server") {
+        return false;
     }
-    Err("there is no `--` before the server command".to_owned())
+    let mut at = 5;
+    while word(at) == Some("--inherit-env") {
+        at += 2;
+    }
+    if word(at) == Some("--init-bare") {
+        at += 1;
+    }
+    word(at) == Some("--") && args.len() > at + 1
 }
 
-/// The arguments `init --client` gives `keepgate run` for a server.
+/// Read the arguments of a `keepgate run` invocation with `run`'s own
+/// parser, so that what is accepted here is what `run` accepts.
+///
+/// `run` takes its policy from `KEEPGATE_CONFIG` when `--config` is not
+/// given. Here that variable is read from the entry's `env` (`entry_env`),
+/// which is what the client will set, and not from this process.
+pub(crate) fn parse_run(
+    args: &[String],
+    entry_env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Wrap, String> {
+    use clap::{CommandFactory as _, FromArgMatches as _, parser::ValueSource};
+
+    // The parser's own message quotes the argument it stopped at, which
+    // may be anything; the kind of error says enough.
+    let refused = |error: clap::Error| {
+        error
+            .kind()
+            .as_str()
+            .unwrap_or("these are not arguments `keepgate run` takes")
+            .to_owned()
+    };
+    let line = std::iter::once("keepgate".to_owned()).chain(args.iter().cloned());
+    let matches = Cli::command().try_get_matches_from(line).map_err(refused)?;
+    let Some(("run", matches)) = matches.subcommand() else {
+        return Err("it is not `keepgate run`".to_owned());
+    };
+    let run = RunArgs::from_arg_matches(matches).map_err(refused)?;
+    let on_the_line = matches.value_source("config") == Some(ValueSource::CommandLine);
+    let config = if on_the_line {
+        run.config.map(|path| path.display().to_string())
+    } else {
+        entry_env("KEEPGATE_CONFIG")
+    };
+    Ok(Wrap {
+        config,
+        server: run.server,
+        inherit_env: run.inherit_env,
+        observe: run.observe,
+        bare: run.init_bare,
+        original: run.command,
+        by_init: init_wrote(args),
+    })
+}
+
+/// The arguments `init --client` gives `keepgate run` for a server. Keep
+/// [`init_wrote`] in step with this.
 fn run_args(policy: &Path, server: &str, inherit_env: &[String], launch: &Launch) -> Vec<String> {
     let mut args = vec![
         "run".to_owned(),
@@ -335,23 +363,27 @@ fn classify(entry: &Value) -> Kind {
         }
         Some(_) => return Kind::Other("its `args` is not a list".to_owned()),
     };
-    let env = entry
-        .get("env")
-        .and_then(Value::as_object)
-        .map(|env| env.keys().cloned().collect())
-        .unwrap_or_default();
+    let env = entry.get("env").and_then(Value::as_object);
     let launch = Launch {
         command: command.to_owned(),
         args,
-        env,
+        env: env
+            .map(|env| env.keys().cloned().collect())
+            .unwrap_or_default(),
+        disabled: entry.get("disabled") == Some(&Value::Bool(true)),
     };
-    let runs_keepgate = is_keepgate(&launch.command)
-        && launch
-            .args
-            .as_ref()
-            .is_some_and(|args| args.first().is_some_and(|first| first == "run"));
-    if runs_keepgate {
-        let wrap = parse_run(launch.args.as_deref().unwrap_or_default());
+    // An entry runs through keepgate if its arguments are the ones `init`
+    // writes, whatever the command is called, or if the command is called
+    // keepgate and is given `run`.
+    let given = launch.args.as_deref().unwrap_or_default();
+    let named = is_keepgate(&launch.command) && given.first().is_some_and(|first| first == "run");
+    if init_wrote(given) || named {
+        let entry_env = |name: &str| {
+            env.and_then(|env| env.get(name))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let wrap = parse_run(given, &entry_env);
         Kind::Wrapped(launch, wrap)
     } else {
         Kind::Stdio(launch)
@@ -769,68 +801,208 @@ pub(crate) fn rewrite(text: &str, changes: &[Change]) -> Result<String, String> 
 // Showing things to a person
 // ---------------------------------------------------------------------------
 
-/// Words in an option's name that say its value is a secret.
-const SECRET_OPTION_WORDS: [&str; 9] = [
-    "key",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "auth",
-    "credential",
-    "bearer",
-    "header",
+/// Options that take no value, for the runners servers are usually started
+/// with. The word after any other option is taken for its value.
+const SWITCHES: [&str; 16] = [
+    "-y",
+    "--yes",
+    "-i",
+    "--interactive",
+    "-q",
+    "--quiet",
+    "-v",
+    "--verbose",
+    "--rm",
+    "--stdio",
+    "--offline",
+    "--no-install",
+    "--silent",
+    "--debug",
+    "--read-only",
+    "--readonly",
 ];
 
-fn names_a_secret(option: &str) -> bool {
-    let lower = option.to_ascii_lowercase();
-    option.starts_with('-') && SECRET_OPTION_WORDS.iter().any(|word| lower.contains(word))
+/// What stands in for something not shown.
+const HIDDEN: &str = "…";
+
+/// Whether a word has a stretch in it that reads as a made-up value and
+/// not as a name: eight or more characters mixing letters and digits, or
+/// two dozen with nothing to divide them.
+fn opaque(word: &str) -> bool {
+    word.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| {
+            let mixed = part.chars().any(|c| c.is_ascii_digit())
+                && part.chars().any(|c| c.is_ascii_alphabetic());
+            (part.len() >= 8 && mixed) || part.len() >= 24
+        })
 }
 
-/// A command line for a person to read. Arguments are where people put
-/// tokens, so: the value of an option whose name says it is a secret is
-/// not shown, nor the user part or the query of a URL, and whatever the
-/// secret detectors recognise is replaced.
-pub(crate) fn shown(words: &[String]) -> String {
-    let mut out = Vec::new();
-    let mut hide_next = false;
-    for word in words {
-        let mut word = if hide_next {
-            "…".to_owned()
-        } else {
-            word.clone()
-        };
-        hide_next = false;
-        if names_a_secret(&word) {
-            match word.split_once('=') {
-                Some((option, _)) => word = format!("{option}=…"),
-                None => hide_next = true,
-            }
+/// Whether a word is made only of what package names, versions and paths
+/// are made of.
+fn plain(word: &str) -> bool {
+    let word = match word.as_bytes() {
+        // A Windows drive: `C:\…`.
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => {
+            word.get(2..).unwrap_or_default()
         }
-        if let Some((scheme, rest)) = word.split_once("://") {
-            let (address, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
-            let host = address.rsplit_once('@').map_or(address, |(_, host)| host);
-            let user = if host.len() < address.len() {
-                "…@"
-            } else {
-                ""
-            };
-            let (path, query) = match path.split_once('?') {
-                Some((path, _)) => (path, "?…"),
-                None => (path, ""),
-            };
-            word = format!("{scheme}://{user}{host}{path}{query}");
+        _ => word,
+    };
+    word.len() <= 200
+        && word.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '\\' | '@' | '~' | '+' | '-')
+        })
+}
+
+/// `--name` or `-x`: an option with no value attached.
+fn bare_option(word: &str) -> bool {
+    match word.strip_prefix("--") {
+        Some(name) => {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         }
-        if word.is_empty() || word.contains(char::is_whitespace) {
-            word = format!("{word:?}");
-        }
-        out.push(word);
+        None => matches!(word.as_bytes(), [b'-', letter] if letter.is_ascii_alphabetic()),
     }
-    let line = out.join(" ");
-    let line = Redactor::new()
-        .redact(&SecretScanner::default(), &line, true)
-        .unwrap_or(line);
-    printable(&line, 600)
+}
+
+/// An argument that is not an option, as it may be shown: a package, a
+/// version, a path, a host. Anything else is not shown.
+fn positional(word: &str) -> String {
+    if let Some((scheme, rest)) = word.split_once("://") {
+        // A URL keeps its scheme, host and, if it reads as a path of
+        // names, its path. The user part, the query and the fragment go.
+        let scheme_ok = !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        let (rest, fragment) = match rest.split_once('#') {
+            Some((rest, _)) => (rest, "#…"),
+            None => (rest, ""),
+        };
+        let (rest, query) = match rest.split_once('?') {
+            Some((rest, _)) => (rest, "?…"),
+            None => (rest, ""),
+        };
+        let (address, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let (user, host) = match address.rsplit_once('@') {
+            Some((_, host)) => ("…@", host),
+            None => ("", address),
+        };
+        let host_ok = !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+        if !scheme_ok || !host_ok {
+            return HIDDEN.to_owned();
+        }
+        let path = if plain(path) && !opaque(path) {
+            path
+        } else {
+            "/…"
+        };
+        return format!("{scheme}://{user}{host}{path}{query}{fragment}");
+    }
+    if let Some((name, _)) = word.split_once('=') {
+        // `NAME=value`: the name, if it is one.
+        let is_name =
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        return if is_name {
+            format!("{name}={HIDDEN}")
+        } else {
+            HIDDEN.to_owned()
+        };
+    }
+    if !word.is_empty() && plain(word) && !opaque(word) {
+        word.to_owned()
+    } else {
+        HIDDEN.to_owned()
+    }
+}
+
+fn quoted_word(word: &str) -> String {
+    let word = printable(word, 300);
+    if word.is_empty() || word.contains(char::is_whitespace) {
+        format!("{word:?}")
+    } else {
+        word
+    }
+}
+
+/// A server's command line for a person to read.
+///
+/// Arguments are where people put tokens, so by default an argument is
+/// shown only when it reads as something harmless: the program, an option's
+/// name, a package or version, a path of plain names, the scheme and host
+/// of a URL. The value of an option (the word after one, or what follows
+/// `=` or `:` in one), `NAME=value`, the user, query and fragment of a URL,
+/// and anything that reads as a made-up value are replaced with `…`, and
+/// each word is put to the secret detectors on its own. `all` shows the
+/// line as it is.
+pub(crate) fn shown_server(words: &[String], all: bool) -> String {
+    if all {
+        return words
+            .iter()
+            .map(|word| quoted_word(word))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let scanner = SecretScanner::default();
+    let mut out = Vec::new();
+    let mut value_next = false;
+    for (at, word) in words.iter().enumerate() {
+        let is_value = std::mem::take(&mut value_next);
+        let shown = if at == 0 {
+            // The program. A path here is a path.
+            quoted_word(word)
+        } else if word == "--" || word == "-" {
+            word.clone()
+        } else if bare_option(word) {
+            value_next = !SWITCHES.contains(&word.as_str());
+            word.clone()
+        } else if word.starts_with('-') {
+            // `--name=value`, `--name:value`, `-pvalue`: the option and
+            // not what is attached to it.
+            let name = match word.find(['=', ':']) {
+                Some(cut) if bare_option(word.get(..cut).unwrap_or_default()) => {
+                    word.get(..=cut).unwrap_or_default()
+                }
+                _ => "-",
+            };
+            format!("{name}{HIDDEN}")
+        } else if is_value {
+            HIDDEN.to_owned()
+        } else {
+            positional(word)
+        };
+        let shown = if at > 0 && scanner.find(word, true).is_empty() {
+            shown
+        } else if at > 0 {
+            HIDDEN.to_owned()
+        } else {
+            shown
+        };
+        out.push(shown);
+    }
+    out.join(" ")
+}
+
+/// A `keepgate run … -- server…` line: keepgate's own part as it is (it
+/// holds a policy path and names), the server's part as [`shown_server`]
+/// shows it.
+pub(crate) fn shown_wrapped(words: &[String], all: bool) -> String {
+    let split = words
+        .iter()
+        .position(|word| word == "--")
+        .map_or(words.len(), |at| at + 1);
+    let (keepgate, server) = words.split_at(split);
+    let mut line = keepgate
+        .iter()
+        .map(|word| quoted_word(word))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !server.is_empty() {
+        line.push(' ');
+        line.push_str(&shown_server(server, all));
+    }
+    line
 }
 
 fn name_shown(name: &str) -> String {
@@ -865,7 +1037,6 @@ struct Loaded {
 fn load(
     client: Option<Client>,
     file: Option<&Path>,
-    only: &[String],
 ) -> anyhow::Result<Option<(String, Vec<Loaded>)>> {
     let (label, wanted) = match (file, client) {
         (Some(path), _) => (
@@ -894,10 +1065,7 @@ fn load(
                 location.path.display()
             )
         })?;
-        let mut found = servers(&document);
-        if !only.is_empty() {
-            found.retain(|server| only.contains(&server.name));
-        }
+        let found = servers(&document);
         loaded.push(Loaded {
             location: location.clone(),
             text,
@@ -936,7 +1104,14 @@ fn server_title(server: &Server) -> String {
 // keepgate init --client
 // ---------------------------------------------------------------------------
 
-/// A name policy rules can use, made from a client's name for a server.
+/// File names Windows keeps for devices, whatever follows a dot.
+const RESERVED_NAMES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// A name policy rules can use, and a file can have on any system, made
+/// from a client's name for a server.
 fn policy_name(name: &str) -> String {
     let mut out: String = name
         .chars()
@@ -949,6 +1124,14 @@ fn policy_name(name: &str) -> String {
             }
         })
         .collect();
+    let stem = out
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if RESERVED_NAMES.contains(&stem.as_str()) || out.starts_with('.') {
+        out = format!("server-{out}");
+    }
     if out.is_empty() || !is_plain_name(&out) {
         out = "server".to_owned();
     }
@@ -956,10 +1139,13 @@ fn policy_name(name: &str) -> String {
 }
 
 /// Gives each distinct server a policy name of its own: two entries share
-/// a name only when they start the same command.
+/// a name only when they start the same command. Names that differ only
+/// in case count as the same name, since on some file systems they are the
+/// same file.
 #[derive(Default)]
 struct Names {
-    taken: HashMap<String, Vec<String>>,
+    /// By the name in lower case: the name as first given, and the command.
+    taken: HashMap<String, (String, Vec<String>)>,
 }
 
 impl Names {
@@ -968,13 +1154,17 @@ impl Names {
         let mut candidate = base.clone();
         let mut n = 1;
         loop {
-            match self.taken.get(&candidate) {
-                Some(owner) if owner != words => {
+            match self.taken.get(&candidate.to_ascii_lowercase()) {
+                Some((first, owner)) if owner == words => return first.clone(),
+                Some(_) => {
                     n += 1;
                     candidate = format!("{base}-{n}");
                 }
-                _ => {
-                    self.taken.insert(candidate.clone(), words.to_owned());
+                None => {
+                    self.taken.insert(
+                        candidate.to_ascii_lowercase(),
+                        (candidate.clone(), words.to_owned()),
+                    );
                     return candidate;
                 }
             }
@@ -985,7 +1175,7 @@ impl Names {
 /// Expand the references a client would expand before starting a server:
 /// `${NAME}` and `${NAME:-default}` (Claude Code) and `${env:NAME}`
 /// (Cursor). Anything else in `${…}`, or a variable that is not set, is an
-/// error that names it.
+/// error that names it, without the default, which may be a secret.
 pub(crate) fn expand(
     text: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -1014,7 +1204,10 @@ pub(crate) fn expand(
             .then(|| lookup(name))
             .flatten()
             .or_else(|| default.filter(|_| is_name).map(str::to_owned))
-            .ok_or_else(|| format!("${{{}}}", printable(inner, 64)))?;
+            .ok_or_else(|| {
+                let named = inner.split_once(":-").map_or(inner, |(name, _)| name);
+                format!("${{{}}}", printable(named, 64))
+            })?;
         out.push_str(&value);
         rest = after.get(end + 1..).unwrap_or_default();
     }
@@ -1042,25 +1235,14 @@ enum Step {
     Leave(String),
 }
 
-struct Planned<'a> {
-    server: &'a Server,
-    step: Step,
-}
-
-fn plan<'a>(
+fn plan(
     args: &InitArgs,
     policy_dir: &Path,
     names: &mut Names,
     location: &Location,
-    server: &'a Server,
-) -> Planned<'a> {
-    let managed = || {
-        Step::Leave(
-            "left alone: this file is deployed by an administrator and keepgate does not write it"
-                .to_owned(),
-        )
-    };
-    let step = match (&server.kind, args.undo) {
+    server: &Server,
+) -> Step {
+    match (&server.kind, args.undo) {
         (Kind::Remote(_), _) => Step::Leave(NOT_COVERED.to_owned()),
         (Kind::Other(why), _) => Step::Leave(format!("not covered: {why}")),
         (Kind::Stdio(_), true) => Step::Leave("does not run through keepgate".to_owned()),
@@ -1068,7 +1250,18 @@ fn plan<'a>(
             "runs `keepgate run` in a way keepgate cannot read ({why}); left alone"
         )),
         (Kind::Wrapped(_, Ok(_)), false) => Step::Leave("already runs through keepgate".to_owned()),
-        (Kind::Stdio(_) | Kind::Wrapped(..), _) if location.managed => managed(),
+        (Kind::Stdio(_) | Kind::Wrapped(..), _) if location.managed => Step::Leave(
+            "left alone: this file is deployed by an administrator and keepgate does not write it"
+                .to_owned(),
+        ),
+        // Only what `init` wrote is taken out by `init`. A person who wrote
+        // `keepgate run --observe --state-dir … -- server` chose those
+        // options, and undoing it for them would throw the choice away.
+        (Kind::Wrapped(_, Ok(wrap)), true) if !wrap.by_init => Step::Leave(
+            "runs through keepgate with arguments `init` did not write; left alone. To take it \
+             out, edit the entry by hand: the server's command is what follows `--`"
+                .to_owned(),
+        ),
         (Kind::Wrapped(_, Ok(wrap)), true) => {
             let (command, rest) = wrap
                 .original
@@ -1105,8 +1298,7 @@ fn plan<'a>(
                 launch: launch.clone(),
             }
         }
-    };
-    Planned { server, step }
+    }
 }
 
 fn change_words(change: &Change) -> Vec<String> {
@@ -1127,6 +1319,34 @@ fn stamp(now: SystemTime) -> String {
         .unwrap_or_default()
 }
 
+/// Create a file that must not be there yet, for its owner alone. A client
+/// configuration holds tokens: nothing made from one is readable by anyone
+/// else, even for the moment before it is given the original's
+/// permissions, and a file someone put in the way is not written through.
+fn create_private(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Give an open file the permissions of another and, where this user may,
+/// its owner.
+fn make_like(file: &File, like: &std::fs::Metadata) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // Only root, or the owner changing to a group of theirs, can do
+        // this; for anyone else the file is already theirs.
+        let _ = std::os::unix::fs::fchown(file, Some(like.uid()), Some(like.gid()));
+    }
+    file.set_permissions(like.permissions())
+}
+
 /// Copy `path` to a new file beside it named for the time, and give its
 /// path. An existing file is never overwritten.
 fn back_up(path: &Path) -> anyhow::Result<PathBuf> {
@@ -1142,32 +1362,94 @@ fn back_up(path: &Path) -> anyhow::Result<PathBuf> {
             format!("-{attempt}")
         };
         let backup = path.with_file_name(format!("{name}.keepgate-backup-{stamp}{suffix}"));
-        if backup.exists() {
-            continue;
-        }
-        std::fs::copy(path, &backup)
-            .with_context(|| format!("cannot write the backup {}", backup.display()))?;
+        let mut to = match create_private(&backup) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(anyhow::Error::new(error)
+                    .context(format!("cannot write the backup {}", backup.display())));
+            }
+        };
+        let mut copy = || -> std::io::Result<()> {
+            let mut from = File::open(path)?;
+            std::io::copy(&mut from, &mut to)?;
+            make_like(&to, &from.metadata()?)?;
+            to.sync_all()
+        };
+        copy().with_context(|| format!("cannot write the backup {}", backup.display()))?;
         return Ok(backup);
     }
     anyhow::bail!("cannot find a free name for a backup of {}", path.display())
 }
 
-/// Replace the contents of `path` in one step, keeping its permissions.
-fn replace_file(path: &Path, text: &str) -> anyhow::Result<()> {
+/// What tells one state of a file from another without reading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// The device and the inode, where there are such things.
+    file: (u64, u64),
+}
+
+fn identity(path: &Path) -> std::io::Result<Identity> {
+    let meta = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let file = (0, 0);
+    Ok(Identity {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        file,
+    })
+}
+
+/// Replace the contents of `path` in one step, keeping its permissions and
+/// owner, provided the file is still the one `expected` describes.
+///
+/// The new contents go to a new file beside it, made for the owner alone
+/// and under a name not used before, which is flushed to disk and then
+/// renamed over the original. The check against `expected` is made last,
+/// straight before the rename.
+fn replace_file(path: &Path, text: &str, expected: &Identity) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let temporary = path.with_file_name(format!(".{name}.keepgate-{}", std::process::id()));
-    let write = || -> std::io::Result<()> {
-        std::fs::write(&temporary, text)?;
-        std::fs::set_permissions(&temporary, std::fs::metadata(path)?.permissions())?;
-        std::fs::rename(&temporary, path)
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    let temporary = path.with_file_name(format!(".{name}.keepgate-{}-{nanos}", std::process::id()));
+    let mut file = create_private(&temporary)
+        .with_context(|| format!("cannot write beside {}", path.display()))?;
+    let mut write = || -> anyhow::Result<()> {
+        file.write_all(text.as_bytes())?;
+        make_like(&file, &std::fs::metadata(path)?)?;
+        file.sync_all()?;
+        if identity(path)? != *expected {
+            anyhow::bail!(
+                "it changed while keepgate was working (is the client running?). Nothing was \
+                 written to it; quit the client and run this again"
+            );
+        }
+        std::fs::rename(&temporary, path)?;
+        Ok(())
     };
-    write().map_err(|error| {
+    if let Err(error) = write() {
         let _ = std::fs::remove_file(&temporary);
-        anyhow::Error::new(error).context(format!("cannot write {}", path.display()))
-    })
+        return Err(error.context(format!("{} was not changed", path.display())));
+    }
+    // The rename is in the directory; flush that too, where a directory
+    // can be opened.
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        let _ = File::open(dir).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
 }
 
 /// Write the starter policy for a server from its tool definitions (none,
@@ -1207,29 +1489,38 @@ struct Setup {
     timeout: u64,
 }
 
+/// One server to start: its entry, and where.
+struct Start<'a> {
+    document: &'a Value,
+    server: &'a Server,
+    launch: &'a Launch,
+    /// The directory the client would start it in.
+    cwd: &'a Path,
+}
+
 /// Start a server as its client would, ask for its tools, write a starter
 /// policy from them and pin them. Gives a line that says what was done.
 fn probe_and_write(
     setup: &Setup,
-    document: &Value,
-    server: &Server,
-    launch: &Launch,
+    start: &Start<'_>,
     name: &str,
     path: &Path,
 ) -> Result<String, String> {
     let unset = |what: String| {
         format!("{what} is not something keepgate can fill in here, so the server was not started")
     };
-    let command: Vec<String> = launch
+    let command: Vec<String> = start
+        .launch
         .words()
         .iter()
         .map(|word| expand(word, &from_environment))
         .collect::<Result<_, _>>()
         .map_err(unset)?;
-    let entry = server
+    let entry = start
+        .server
         .pointer
         .iter()
-        .try_fold(document, |value, name| value.get(name));
+        .try_fold(start.document, |value, name| value.get(name));
     let mut given = Vec::new();
     if let Some(env) = entry.and_then(|entry| entry["env"].as_object()) {
         for (name, value) in env {
@@ -1244,7 +1535,7 @@ fn probe_and_write(
         }
     }
     let allowlist = EnvAllowlist::default()
-        .with(launch.env.iter().chain(&setup.more_env).cloned())
+        .with(start.launch.env.iter().chain(&setup.more_env).cloned())
         .map_err(|message| format!("its environment cannot be passed on: {message}"))?;
     let mut environment = allowlist.select(std::env::vars_os()).passed;
     environment.extend(
@@ -1257,6 +1548,7 @@ fn probe_and_write(
         .block_on(keepgate_proxy::list_server_tools(
             &command,
             environment,
+            Some(start.cwd),
             Duration::from_secs(setup.timeout),
         ))
         .map_err(|error| error.to_string())?;
@@ -1293,11 +1585,83 @@ fn probe_and_write(
     Ok(note)
 }
 
+/// Why a server is never started by `init`, whatever was asked for.
+fn never_started(launch: &Launch, cwd: &Path) -> Option<&'static str> {
+    if launch.disabled {
+        Some("it is disabled in the client")
+    } else if !cwd.is_dir() {
+        Some("the directory it belongs to is not there")
+    } else {
+        None
+    }
+}
+
+/// Whether this server may be started to ask for its tools: `Err` says why
+/// not.
+///
+/// A configuration can come from anywhere (a project's `.mcp.json` comes
+/// with the repository), and starting a server runs the command it names
+/// as this user. So nothing is started unless that was asked for: with
+/// `--probe`, or by a yes at the terminal to a question that shows the
+/// command.
+fn may_start(args: &InitArgs, start: &Start<'_>) -> Result<(), String> {
+    use std::io::{IsTerminal as _, Write as _};
+
+    if let Some(why) = never_started(start.launch, start.cwd) {
+        return Err(why.to_owned());
+    }
+    if args.no_probe {
+        return Err("--no-probe".to_owned());
+    }
+    if args.probe {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err("--probe was not given".to_owned());
+    }
+    eprint!(
+        "keepgate: start `{}` to ask for its tools?\n  it runs, as you: {}\n  in: {}\n  [y/N] ",
+        name_shown(&start.server.name),
+        shown_server(&start.launch.words(), args.show_args),
+        start.cwd.display()
+    );
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        Err("you did not say yes".to_owned())
+    }
+}
+
 pub(crate) fn init(args: &InitArgs) -> anyhow::Result<u8> {
-    let Some((label, loaded)) = load(args.client, args.client_config.as_deref(), &args.only)?
-    else {
+    let Some((label, mut loaded)) = load(args.client, args.client_config.as_deref())? else {
         return Ok(exit::FAILURE);
     };
+    if !args.only.is_empty() {
+        let missing: Vec<String> = args
+            .only
+            .iter()
+            .filter(|name| {
+                !loaded
+                    .iter()
+                    .any(|file| file.servers.iter().any(|server| &server.name == *name))
+            })
+            .map(|name| format!("`{}`", name_shown(name)))
+            .collect();
+        if !missing.is_empty() {
+            eprintln!(
+                "keepgate: --only names no server called {}. Nothing was changed",
+                missing.join(", ")
+            );
+            return Ok(exit::FAILURE);
+        }
+        for file in &mut loaded {
+            file.servers
+                .retain(|server| args.only.contains(&server.name));
+        }
+    }
     let policy_dir = expand_home(&args.policy_dir);
     let policy_dir = std::path::absolute(&policy_dir).unwrap_or(policy_dir);
     let state = state_dir(args.state_dir.clone(), None);
@@ -1311,9 +1675,16 @@ pub(crate) fn init(args: &InitArgs) -> anyhow::Result<u8> {
         more_env: args.inherit_env.clone(),
         timeout: args.timeout,
     };
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if args.write {
+        println!(
+            "Close the client before its configuration is changed: one that is running can \
+             write the file back as it was."
+        );
+    }
 
     let mut names = Names::default();
-    let (mut done, mut pending, mut failed) = (0usize, 0usize, 0usize);
+    let (mut done, mut pending, mut failed, mut would_start) = (0usize, 0usize, 0usize, 0usize);
     for file in &loaded {
         println!("{}", heading(&label, &file.location));
         if file.servers.is_empty() {
@@ -1323,9 +1694,8 @@ pub(crate) fn init(args: &InitArgs) -> anyhow::Result<u8> {
         let document: Value = serde_json::from_str(&file.text)?;
         let mut changes = Vec::new();
         for server in &file.servers {
-            let planned = plan(args, &policy_dir, &mut names, &file.location, server);
-            let title = server_title(planned.server);
-            match planned.step {
+            let title = server_title(server);
+            match plan(args, &policy_dir, &mut names, &file.location, server) {
                 Step::Leave(why) => println!("  {title}: {why}"),
                 Step::Unwrap { wrap, change } => {
                     println!(
@@ -1337,9 +1707,12 @@ pub(crate) fn init(args: &InitArgs) -> anyhow::Result<u8> {
                         }
                     );
                     if let Kind::Wrapped(launch, _) = &server.kind {
-                        println!("      - {}", shown(&launch.words()));
+                        println!("      - {}", shown_wrapped(&launch.words(), args.show_args));
                     }
-                    println!("      + {}", shown(&change_words(&change)));
+                    println!(
+                        "      + {}",
+                        shown_server(&change_words(&change), args.show_args)
+                    );
                     if let Some(policy) = &wrap.config {
                         println!("      its policy stays at {}", printable(policy, 300));
                     }
@@ -1351,9 +1724,24 @@ pub(crate) fn init(args: &InitArgs) -> anyhow::Result<u8> {
                     launch,
                     change,
                 } => {
+                    // Where the client starts it: a local-scope entry
+                    // belongs to its project's directory.
+                    let cwd = server
+                        .project
+                        .as_ref()
+                        .map_or_else(|| here.clone(), PathBuf::from);
+                    let start = Start {
+                        document: &document,
+                        server,
+                        launch: &launch,
+                        cwd: &cwd,
+                    };
                     let mut lines = vec![
-                        format!("      - {}", shown(&launch.words())),
-                        format!("      + {}", shown(&change_words(&change))),
+                        format!("      - {}", shown_server(&launch.words(), args.show_args)),
+                        format!(
+                            "      + {}",
+                            shown_wrapped(&change_words(&change), args.show_args)
+                        ),
                     ];
                     if !launch.env.is_empty() {
                         lines.push(format!(
@@ -1370,24 +1758,35 @@ pub(crate) fn init(args: &InitArgs) -> anyhow::Result<u8> {
                     let kept = policy.exists();
                     if !args.write {
                         println!("  {title}: would be put behind keepgate");
-                        lines.push(format!(
-                            "      policy: {}{}",
-                            policy.display(),
-                            if kept {
-                                " (already there; kept)"
-                            } else if args.no_probe {
-                                " (would be written without asking the server for its tools)"
-                            } else {
-                                " (would be written from the server's tool list)"
-                            }
-                        ));
+                        let how = if kept {
+                            "already there; kept".to_owned()
+                        } else if let Some(why) = never_started(&launch, &cwd) {
+                            format!(
+                                "would be written without starting the server, because {why}: a \
+                                 person is asked about every call"
+                            )
+                        } else if args.no_probe {
+                            "would be written without starting the server: a person is asked \
+                             about every call"
+                                .to_owned()
+                        } else {
+                            would_start += 1;
+                            "not there yet".to_owned()
+                        };
+                        lines.push(format!("      policy: {} ({how})", policy.display()));
+                        if how == "not there yet" {
+                            lines.push(format!(
+                                "      probe: --write --probe RUNS the command on the `-` line, \
+                                 as you, in {}, to write the policy from its tool list. Not \
+                                 started, the policy asks a person about every call",
+                                cwd.display()
+                            ));
+                        }
                         lines.iter().for_each(|line| println!("{line}"));
                         changes.push(change);
                         continue;
                     }
-                    let policy_note = if kept {
-                        Ok(format!("kept the policy already at {}", policy.display()))
-                    } else if args.no_probe {
+                    let unasked = |why: &str| {
                         write_policy(
                             &policy_name,
                             &policy,
@@ -1397,18 +1796,26 @@ pub(crate) fn init(args: &InitArgs) -> anyhow::Result<u8> {
                         )
                         .map(|_| {
                             format!(
-                                "wrote {}: the server was not asked for its tools, so a person \
-                                 is asked about every call",
+                                "wrote {} without starting the server ({why}): a person is \
+                                 asked about every call",
                                 policy.display()
                             )
                         })
                         .map_err(|error| format!("{error:#}"))
+                    };
+                    let policy_note = if kept {
+                        Ok(format!("kept the policy already at {}", policy.display()))
                     } else {
-                        eprintln!(
-                            "keepgate: starting `{}` to ask for its tools",
-                            name_shown(&server.name)
-                        );
-                        probe_and_write(&setup, &document, server, &launch, &policy_name, &policy)
+                        match may_start(args, &start) {
+                            Err(why) => unasked(&why),
+                            Ok(()) => {
+                                eprintln!(
+                                    "keepgate: starting `{}` to ask for its tools",
+                                    name_shown(&server.name)
+                                );
+                                probe_and_write(&setup, &start, &policy_name, &policy)
+                            }
+                        }
                     };
                     match policy_note {
                         Ok(note) => {
@@ -1442,6 +1849,9 @@ pub(crate) fn init(args: &InitArgs) -> anyhow::Result<u8> {
         // one replaced.
         let path = std::fs::canonicalize(&file.location.path)
             .unwrap_or_else(|_| file.location.path.clone());
+        // What the file is now, taken before it is read again, so that a
+        // change after the comparison below is seen before the rename.
+        let seen = identity(&path).with_context(|| format!("cannot read {}", path.display()))?;
         let now = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read {}", path.display()))?;
         if now != file.text {
@@ -1452,7 +1862,7 @@ pub(crate) fn init(args: &InitArgs) -> anyhow::Result<u8> {
             );
         }
         let backup = back_up(&path)?;
-        replace_file(&path, &rewritten)?;
+        replace_file(&path, &rewritten, &seen)?;
         done += changes.len();
         println!("  backup: {}", backup.display());
     }
@@ -1465,14 +1875,28 @@ pub(crate) fn init(args: &InitArgs) -> anyhow::Result<u8> {
     if !args.write {
         if pending == 0 {
             println!("Nothing to change.");
-        } else {
+            return Ok(exit::SUCCESS);
+        }
+        println!(
+            "Nothing was changed (a dry run). {pending} server(s) would be {}; run this again \
+             with --write, with the client closed. Each file is backed up first.",
+            if args.undo {
+                "taken out from behind keepgate"
+            } else {
+                "put behind keepgate"
+            }
+        );
+        if would_start > 0 {
             println!(
-                "Nothing was changed (a dry run). {pending} server(s) would be {}; run this \
-                 again with --write. Each file is backed up first.",
-                if args.undo {
-                    "taken out from behind keepgate"
+                "--write starts no server by itself. With --probe it runs the {would_start} \
+                 command(s) marked above, once each, to ask for their tools; at a terminal \
+                 without --probe it asks about each first. Only allow commands you would run \
+                 yourself: a project's configuration comes with the project.{}",
+                if args.show_args {
+                    ""
                 } else {
-                    "put behind keepgate"
+                    " Arguments that could hold a secret are shown as …; --show-args shows \
+                     every command in full."
                 }
             );
         }
@@ -1681,7 +2105,7 @@ fn check_wrapped(
 }
 
 pub(crate) fn doctor(args: &DoctorArgs) -> anyhow::Result<u8> {
-    let Some((label, loaded)) = load(args.client, args.client_config.as_deref(), &[])? else {
+    let Some((label, loaded)) = load(args.client, args.client_config.as_deref())? else {
         return Ok(exit::FAILURE);
     };
     let target = match (&args.client_config, args.client) {
@@ -1699,6 +2123,23 @@ pub(crate) fn doctor(args: &DoctorArgs) -> anyhow::Result<u8> {
         for server in &file.servers {
             let title = server_title(server);
             match &server.kind {
+                Kind::Stdio(launch) if launch.disabled => report.add(
+                    &section,
+                    Level::Warn,
+                    format!(
+                        "{title} is disabled in the client, and is not routed through keepgate: \
+                         it would not be if it were turned on"
+                    ),
+                ),
+                Kind::Stdio(_) if file.location.managed => report.add(
+                    &section,
+                    Level::Fail,
+                    format!(
+                        "{title} is NOT routed through keepgate: its calls are not checked or \
+                         recorded. This file is deployed by an administrator and keepgate does \
+                         not write it; the change has to be made where the file comes from"
+                    ),
+                ),
                 Kind::Stdio(_) => report.add(
                     &section,
                     Level::Fail,
@@ -1819,6 +2260,7 @@ mod tests {
                 command: "npx".to_owned(),
                 args: Some(strings(&["-y", "pkg"])),
                 env: strings(&["TOKEN"]),
+                disabled: false,
             })
         );
         assert_eq!(kind("remote"), Kind::Remote("http".to_owned()));
@@ -1838,8 +2280,7 @@ mod tests {
             kind("db"),
             Kind::Stdio(Launch {
                 command: "db-server".to_owned(),
-                args: None,
-                env: Vec::new(),
+                ..Launch::default()
             })
         );
         assert_eq!(found.len(), 9);
@@ -1847,6 +2288,10 @@ mod tests {
         // A `servers` member that is not a map of entries is something else.
         assert!(servers(&json!({"servers": {"count": 3}})).is_empty());
         assert!(servers(&json!([1, 2])).is_empty());
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
     }
 
     #[test]
@@ -1863,52 +2308,147 @@ mod tests {
             assert_eq!(wrap.original, strings(&["npx", "pkg"]));
             assert_eq!(wrap.server, "default");
             assert_eq!(wrap.config, None);
+            // Not what `init` writes: a person wrote it.
+            assert!(!wrap.by_init);
         }
-        // Another program, or another subcommand, is not a wrap.
+        // Another program, or another subcommand, is not a wrap. Nor is a
+        // runner that happens to be given `run … --`.
         for entry in [
             json!({"command": "keepgate-helper", "args": ["run", "--", "x"]}),
             json!({"command": "keepgate", "args": ["scan"]}),
             json!({"command": "keepgate"}),
+            json!({"command": "uv", "args": ["run", "--", "python", "server.py"]}),
+            json!({"command": "docker", "args": ["run", "--rm", "-i", "--", "image"]}),
+            json!({"command": "npm", "args": ["run", "--config", "x", "--", "serve"]}),
         ] {
             assert!(matches!(classify(&entry), Kind::Stdio(_)), "{entry}");
         }
-        // A wrap `run` would refuse is said to be one, with the reason.
+        // A wrap `run` would refuse is said to be one, with the reason, and
+        // the reason does not repeat what the arguments were.
         for args in [
             strings(&["run", "npx"]),
             strings(&["run", "--"]),
             strings(&["run", "--config"]),
-            strings(&["run", "--frobnicate", "--", "x"]),
+            strings(&["run", "--frobnicate=sk-secret", "--", "x"]),
         ] {
             let entry = json!({"command": "keepgate", "args": args});
-            assert!(
-                matches!(classify(&entry), Kind::Wrapped(_, Err(_))),
-                "{entry}"
-            );
+            let Kind::Wrapped(_, Err(why)) = classify(&entry) else {
+                panic!("{entry} was accepted");
+            };
+            assert!(!why.contains("sk-secret") && !why.is_empty(), "{why}");
         }
-        let wrap = parse_run(&strings(&[
-            "run",
-            "-c",
-            "p.toml",
-            "--server=fs",
-            "--inherit-env",
-            "A,B",
-            "--inherit-env=C",
-            "--state-dir",
-            "/s",
-            "--audit-log",
-            "/a",
-            "--observe",
-            "--",
-            "srv",
-            "--",
-            "--config",
-        ]))
+        let wrap = parse_run(
+            &strings(&[
+                "run",
+                "-c",
+                "p.toml",
+                "--server=fs",
+                "--inherit-env",
+                "A,B",
+                "--inherit-env=C",
+                "--state-dir",
+                "/s",
+                "--audit-log",
+                "/a",
+                "--observe",
+                "--",
+                "srv",
+                "--",
+                "--config",
+            ]),
+            &no_env,
+        )
         .unwrap();
         assert_eq!(wrap.config.as_deref(), Some("p.toml"));
         assert_eq!(wrap.server, "fs");
         assert_eq!(wrap.inherit_env, strings(&["A", "B", "C"]));
-        assert!(wrap.observe && !wrap.bare);
+        assert!(wrap.observe && !wrap.bare && !wrap.by_init);
         assert_eq!(wrap.original, strings(&["srv", "--", "--config"]));
+    }
+
+    /// The reader here is `run`'s own parser, so every spelling `run`
+    /// takes is taken here, and the policy can come from the entry's `env`.
+    #[test]
+    fn a_wrap_is_read_as_run_reads_it() {
+        for (args, config) in [
+            (
+                strings(&["run", "-c/etc/p.toml", "--", "srv"]),
+                "/etc/p.toml",
+            ),
+            (
+                strings(&["run", "-c=/etc/p.toml", "--", "srv"]),
+                "/etc/p.toml",
+            ),
+            (
+                strings(&["run", "--config=/etc/p.toml", "--", "srv"]),
+                "/etc/p.toml",
+            ),
+        ] {
+            let wrap = parse_run(&args, &no_env).unwrap();
+            assert_eq!(wrap.config.as_deref(), Some(config), "{args:?}");
+        }
+        let from_entry =
+            |name: &str| (name == "KEEPGATE_CONFIG").then(|| "/from/env.toml".to_owned());
+        let wrap = parse_run(&strings(&["run", "--", "srv"]), &from_entry).unwrap();
+        assert_eq!(wrap.config.as_deref(), Some("/from/env.toml"));
+        // The command line wins, as it does for `run`.
+        let wrap = parse_run(
+            &strings(&["run", "-c", "/line.toml", "--", "srv"]),
+            &from_entry,
+        )
+        .unwrap();
+        assert_eq!(wrap.config.as_deref(), Some("/line.toml"));
+        let entry = json!({
+            "command": "keepgate",
+            "args": ["run", "--", "srv"],
+            "env": {"KEEPGATE_CONFIG": "/from/entry.toml"}
+        });
+        let Kind::Wrapped(_, Ok(wrap)) = classify(&entry) else {
+            panic!("not recognised");
+        };
+        assert_eq!(wrap.config.as_deref(), Some("/from/entry.toml"));
+    }
+
+    /// An entry `init` wrote is known by the arguments it wrote, whatever
+    /// the command keepgate is run by.
+    #[test]
+    fn what_init_wrote_is_known_by_its_shape() {
+        let launch = Launch {
+            command: "npx".to_owned(),
+            args: Some(strings(&["-y", "pkg"])),
+            env: strings(&["TOKEN"]),
+            disabled: false,
+        };
+        for command in ["keepgate", "/opt/kg/bin/kg", "C:\\kg\\gate.cmd"] {
+            let args = run_args(Path::new("/p/fs.toml"), "fs", &launch.env, &launch);
+            let entry = json!({"command": command, "args": args});
+            let Kind::Wrapped(_, Ok(wrap)) = classify(&entry) else {
+                panic!("{command}: not recognised");
+            };
+            assert!(wrap.by_init, "{command}");
+            assert_eq!(wrap.original, launch.words());
+        }
+        // The same command with anything else in its arguments is not
+        // taken for something `init` wrote.
+        for args in [
+            strings(&[
+                "run",
+                "--config",
+                "/p",
+                "--server",
+                "fs",
+                "--observe",
+                "--",
+                "srv",
+            ]),
+            strings(&["run", "--server", "fs", "--config", "/p", "--", "srv"]),
+            strings(&["run", "--config", "/p", "--server", "fs", "--"]),
+            strings(&["run", "--config", "/p", "--server", "fs", "srv"]),
+        ] {
+            assert!(!init_wrote(&args), "{args:?}");
+            let entry = json!({"command": "/opt/kg/bin/kg", "args": args});
+            assert!(matches!(classify(&entry), Kind::Stdio(_)), "{entry}");
+        }
     }
 
     /// What `init --client` writes is read the same way by `run` itself and
@@ -1920,11 +2460,11 @@ mod tests {
                 command: "npx".to_owned(),
                 args: Some(strings(&["-y", "pkg", "--", "--observe"])),
                 env: strings(&["TOKEN", "OTHER"]),
+                disabled: false,
             },
             Launch {
                 command: "server".to_owned(),
-                args: None,
-                env: Vec::new(),
+                ..Launch::default()
             },
         ] {
             let args = run_args(Path::new("/p/fs.toml"), "fs", &launch.env, &launch);
@@ -1934,7 +2474,8 @@ mod tests {
             let crate::cli::Command::Run(run) = cli.command else {
                 panic!("not a run");
             };
-            let wrap = parse_run(&args).unwrap();
+            let wrap = parse_run(&args, &no_env).unwrap();
+            assert!(wrap.by_init);
             assert_eq!(run.command, launch.words());
             assert_eq!(wrap.original, launch.words());
             assert_eq!(run.config.as_deref(), Some(Path::new("/p/fs.toml")));
@@ -2120,6 +2661,9 @@ mod tests {
         // Set to nothing counts as set.
         assert_eq!(expand("a${EMPTY:-d}b").unwrap(), "ab");
         assert_eq!(expand("${UNSET}").unwrap_err(), "${UNSET}");
+        // What cannot be filled in is named without its default, which is
+        // as likely as anything to be a token.
+        assert_eq!(expand("${bad name:-sk-secret}").unwrap_err(), "${bad name}");
         assert_eq!(
             expand("${workspaceFolder}/x").unwrap_err(),
             "${workspaceFolder}"
@@ -2130,48 +2674,102 @@ mod tests {
 
     #[test]
     fn a_command_line_is_shown_without_its_secrets() {
-        let line = shown(&strings(&[
-            "npx",
-            "-y",
-            "db-server",
-            "--api-key",
+        let secrets = [
             "hunter2hunter2",
-            "--password=opensesame",
-            "postgres://admin:pw123@db.example.com:5432/prod?sslmode=require&token=abc",
-            "https://example.com/path",
-            "two words",
-            "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
-        ]));
-        for secret in [
-            "hunter2",
             "opensesame",
             "pw123",
             "admin",
-            "token=abc",
+            "tokenvalue",
+            "Bearer",
+            "abc123def",
+            "shortpw",
+            "patvalue",
+            "Password=",
+            "T00000000",
+            "XXXXXXXXXXXXXXXXXXXXXXXX",
+            "colonvalue",
             "ghp_0123",
-        ] {
+            "attached",
+            "fragmentvalue",
+        ];
+        let words = strings(&[
+            "npx",
+            "-y",
+            "@scope/db-server@1.2.3",
+            "--api-key",
+            "hunter2hunter2",
+            "--password=opensesame",
+            "postgres://admin:pw123@db.example.com:5432/prod?sslmode=require&token=tokenvalue",
+            "https://example.com/docs/path",
+            "-H",
+            "Authorization: Bearer abc123def",
+            "-p",
+            "shortpw",
+            "--pat",
+            "patvalue",
+            "--connection-string",
+            "Server=x;Password=pw123;",
+            "admin:pw123@host/x",
+            "https://example.com/cb#access_token=fragmentvalue",
+            "https://hooks.example.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+            "--api-key:colonvalue",
+            "-pattached",
+            "API_TOKEN=tokenvalue",
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
+            "/home/me/project dir",
+            "/home/me/project",
+            "--",
+            ".",
+        ]);
+        let line = shown_server(&words, false);
+        for secret in secrets {
             assert!(!line.contains(secret), "{secret} is shown in: {line}");
         }
-        assert!(
-            line.starts_with("npx -y db-server --api-key … --password=… "),
-            "{line}"
+        assert_eq!(
+            line,
+            "npx -y @scope/db-server@1.2.3 --api-key … --password=… \
+             postgres://…@db.example.com:5432/prod?… https://example.com/docs/path -H … -p … \
+             --pat … --connection-string … … https://example.com/cb#… \
+             https://hooks.example.com/… --api-key:… -… API_TOKEN=… … … /home/me/project -- ."
         );
-        assert!(
-            line.contains("postgres://…@db.example.com:5432/prod?…"),
-            "{line}"
-        );
-        assert!(line.contains("https://example.com/path"), "{line}");
-        assert!(line.contains("\"two words\""), "{line}");
-        // The names of variables passed on are names, and are shown.
-        let line = shown(&strings(&[
+        // One secret does not blank the line: every other word is there.
+        assert!(!line.contains("REDACTED"));
+        // The usual shapes read as they are.
+        for plain in [
+            "npx -y @modelcontextprotocol/server-filesystem@2.4.1 /home/me/notes",
+            "uvx mcp-server-git",
+            "docker run -i --rm ghcr.io/github/github-mcp-server",
+            "node /opt/servers/build/index.js",
+            "/usr/local/bin/company-mcp-server",
+        ] {
+            let words: Vec<String> = plain.split(' ').map(str::to_owned).collect();
+            assert_eq!(shown_server(&words, false), plain);
+        }
+        // Asked for, everything is shown.
+        let all = shown_server(&words, true);
+        assert!(all.contains("hunter2hunter2") && all.contains("\"/home/me/project dir\""));
+
+        // keepgate's own part of a wrapped line is shown; the server's part
+        // is treated as above.
+        let wrapped = strings(&[
             "keepgate",
             "run",
+            "--config",
+            "/p/fs.toml",
+            "--server",
+            "fs",
             "--inherit-env",
             "GITHUB_TOKEN",
             "--",
-            "x",
-        ]));
-        assert_eq!(line, "keepgate run --inherit-env GITHUB_TOKEN -- x");
+            "srv",
+            "--token",
+            "hunter2hunter2",
+        ]);
+        assert_eq!(
+            shown_wrapped(&wrapped, false),
+            "keepgate run --config /p/fs.toml --server fs --inherit-env GITHUB_TOKEN -- srv \
+             --token …"
+        );
     }
 
     #[test]
@@ -2180,6 +2778,13 @@ mod tests {
         assert_eq!(policy_name("my server/α"), "my-server--");
         assert_eq!(policy_name(""), "server");
         assert!(is_plain_name(&policy_name(&"x".repeat(500))));
+        // Names Windows keeps for devices would not be files there.
+        assert_eq!(policy_name("CON"), "server-CON");
+        assert_eq!(policy_name("nul"), "server-nul");
+        assert_eq!(policy_name("aux.backup"), "server-aux.backup");
+        assert_eq!(policy_name("Lpt1"), "server-Lpt1");
+        assert_eq!(policy_name("console"), "console");
+        assert_eq!(policy_name(".."), "server-..");
         let mut names = Names::default();
         let npx = strings(&["npx", "a"]);
         let other = strings(&["npx", "b"]);
@@ -2189,6 +2794,95 @@ mod tests {
         assert_eq!(names.claim("db", &other), "db-2");
         assert_eq!(names.claim("db", &strings(&["c"])), "db-3");
         assert_eq!(names.claim("db", &other), "db-2");
+        // `Fs` and `fs` are one file where case is not kept apart, so they
+        // are one name here: shared by the same server, and not by another.
+        assert_eq!(names.claim("Fs", &npx), "Fs");
+        assert_eq!(names.claim("fs", &npx), "Fs");
+        assert_eq!(names.claim("FS", &other), "FS-2");
+        assert_eq!(names.claim("DB", &strings(&["d"])), "DB-4");
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A file made on the way to replacing a configuration is the owner's
+    /// alone from the moment it exists, and is never written through
+    /// something already there.
+    #[test]
+    fn a_new_file_is_private_and_never_follows_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new");
+        let file = create_private(&path).unwrap();
+        #[cfg(unix)]
+        assert_eq!(mode(&path), 0o600);
+        drop(file);
+        let again = create_private(&path).unwrap_err();
+        assert_eq!(again.kind(), std::io::ErrorKind::AlreadyExists);
+        #[cfg(unix)]
+        {
+            // A link put where the file is to go is not followed.
+            let target = dir.path().join("target");
+            std::fs::write(&target, "theirs").unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(create_private(&link).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "theirs");
+        }
+    }
+
+    #[test]
+    fn a_file_is_replaced_whole_with_its_permissions_and_only_if_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "old").unwrap();
+        #[cfg(unix)]
+        set_mode(&path, 0o640);
+        let entries = || std::fs::read_dir(dir.path()).unwrap().count();
+
+        let seen = identity(&path).unwrap();
+        replace_file(&path, "new", &seen).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        #[cfg(unix)]
+        assert_eq!(mode(&path), 0o640);
+        assert_eq!(entries(), 1, "nothing is left beside it");
+
+        // The backup has the original's permissions too, and is not
+        // written over one that is there.
+        let backup = back_up(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "new");
+        #[cfg(unix)]
+        assert_eq!(mode(&backup), 0o640);
+        assert_ne!(back_up(&path).unwrap(), backup);
+
+        // Someone else writes the file after it was looked at: it is left
+        // as they wrote it.
+        let seen = identity(&path).unwrap();
+        std::fs::write(&path, "written by the client meanwhile").unwrap();
+        let error = replace_file(&path, "ours", &seen).unwrap_err();
+        assert!(format!("{error:#}").contains("changed while keepgate was working"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "written by the client meanwhile"
+        );
+        assert_eq!(entries(), 3, "the file and two backups");
+        // Replaced by another file of the same size and content: still not
+        // the file that was looked at.
+        let seen = identity(&path).unwrap();
+        let other = dir.path().join("other");
+        std::fs::write(&other, "written by the client meanwhile").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        #[cfg(unix)]
+        assert!(replace_file(&path, "ours", &seen).is_err());
+        let _ = seen;
     }
 
     #[test]
