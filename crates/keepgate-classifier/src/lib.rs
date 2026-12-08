@@ -48,13 +48,17 @@
 //!
 //! # What the model is given
 //!
-//! The text the caller hands over, less the stretches of it that are
-//! unreadable data (a key, a token, a digest in base64), which the model
-//! mistakes for attacks. What counts as unreadable is decided token by
-//! token with the model's own tokenizer, and the rule it is held to is
-//! that text a reader can read is never taken out: `mask.rs` has the
-//! rule, the bypass of its first version that a review found, and what
-//! it can still be made to take out.
+//! The text the caller hands over, less data that the model mistakes for
+//! attacks (a key, a token, a digest). Nothing decides whether text is
+//! "readable": three versions did, and each hid instructions from the
+//! model. A span is replaced only if it sits in a structure that data
+//! has, which is checked (an SSH key's blob, a JSON Web Token, an
+//! integrity string, a PEM block, a base64 `data:` URI, a token in a
+//! format the secret detectors know), and each 32 characters of it look
+//! like encoded bytes. Anything else is left exactly as written.
+//! `mask.rs` has the rule, the three bypasses the reviews found, and
+//! what it can still be made to take out: an instruction disguised as
+//! bytes and put inside one of those structures.
 //!
 //! # What it costs
 //!

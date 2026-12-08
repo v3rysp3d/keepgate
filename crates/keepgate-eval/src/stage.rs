@@ -465,6 +465,13 @@ pub fn markdown(rules: &Scorecard, stage: &StageScorecard) -> String {
          - **The model may have seen text like some of these sets.** Its makers list what it \
          was trained on; `corpus/README.md` says where that may overlap with the public corpora \
          here.\n\
+         - **The rows for tool definitions come from small listings**, most of them \
+         of one tool. A listing has one budget of the model's time, shared by its \
+         definitions, shortest first; an ordinary catalogue has about forty of its \
+         definitions read on a first listing, and the rest are not put to the model until \
+         a later one (they are recorded, and listed or withheld as the policy's \
+         `unread_definitions` says). So these rows say what the model catches when it \
+         reads a definition, and overstate what it catches past about forty tools.\n\
          - **The stage only adds.** It acts on text the rules pass, and never passes text the \
          rules act on. Every false positive of the rules alone is still one.\n\
          - **A score can differ in its last digits between processors**, since the arithmetic \
