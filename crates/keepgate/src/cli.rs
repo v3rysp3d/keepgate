@@ -103,7 +103,8 @@ pub(crate) enum ModelCommand {
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
         /// Download from this address instead: a mirror that serves the
-        /// same paths. The files are held to the same digests.
+        /// same paths, over https (or http on this machine). The files
+        /// are held to the same digests.
         #[arg(long, value_name = "URL", default_value = "https://huggingface.co")]
         from: String,
     },

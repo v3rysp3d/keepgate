@@ -15,6 +15,7 @@ use sha2::{Digest as _, Sha256};
 use tokenizers::Tokenizer;
 
 use crate::{
+    mask::{self, Prepared},
     network::{Network, read_tensors},
     pin::{MODEL, ModelError, ModelPin},
 };
@@ -32,6 +33,62 @@ pub const WINDOW_TOKENS: usize = 512;
 /// How many tokens a window shares with the one before it: the reach of
 /// the model's local attention to one side, and room for a sentence.
 pub const OVERLAP_TOKENS: usize = 64;
+
+/// How many bytes of a text are tokenized for each token the model may
+/// read of it.
+///
+/// The model reads a bounded number of tokens of a message, and a message
+/// can be sixteen megabytes. Tokenizing all of it to find the first few
+/// thousand tokens and the last few hundred cost a second for every
+/// megabyte and more for some scripts, with the relay waiting; so only
+/// this many bytes for each token of the budget are cut from the start
+/// and from the end of a text and tokenized. English runs at four to six
+/// bytes a token and Chinese at about four, so eight leaves room. Text
+/// that is sparser than that (long runs of spaces) fills its windows
+/// with fewer tokens than they could hold, and is still bounded.
+pub const BYTES_PER_TOKEN: usize = 8;
+
+/// The tokens of a window that are the text's own.
+const CONTENT: usize = WINDOW_TOKENS - 2;
+
+/// The parts of a text that are tokenized, when its size is past what the
+/// budget of windows could read: its start, for all the windows but one,
+/// and its end, for the last.
+#[derive(Debug, PartialEq, Eq)]
+struct Parts<'a> {
+    /// The start of the text, or all of it.
+    head: &'a str,
+    /// The most windows read from the head.
+    head_windows: usize,
+    /// The end of the text and where it starts, when the text is too long
+    /// to be tokenized whole and the budget is of more than one window.
+    tail: Option<(usize, &'a str)>,
+}
+
+fn parts(text: &str, max_windows: usize) -> Parts<'_> {
+    let window = CONTENT * BYTES_PER_TOKEN;
+    if text.len() <= max_windows.saturating_mul(window) {
+        return Parts {
+            head: text,
+            head_windows: max_windows,
+            tail: None,
+        };
+    }
+    let head_windows = max_windows.saturating_sub(1).max(1);
+    let mut cut = head_windows * window;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut from = text.len() - window;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    Parts {
+        head: &text[..cut],
+        head_windows,
+        tail: (max_windows > 1).then(|| (from, &text[from..])),
+    }
+}
 
 /// How many readings are remembered. A tool listing is asked for again
 /// and again in a session, and its definitions do not change.
@@ -126,30 +183,121 @@ impl LocalClassifier {
         self
     }
 
-    fn read(&self, text: &str, max_windows: usize) -> Result<Reading, ClassifierError> {
+    /// Cut a folded run into tokens, for [`mask`]. A tokenizer that fails
+    /// gives no tokens, and then nothing is taken out.
+    fn pieces(&self, folded: &str) -> Vec<Range<usize>> {
+        self.tokenizer.encode(folded, false).map_or_else(
+            |_| Vec::new(),
+            |encoding| {
+                encoding
+                    .get_offsets()
+                    .iter()
+                    .map(|(start, end)| *start..*end)
+                    .collect()
+            },
+        )
+    }
+
+    /// `text` as the model is given it: with each stretch of unreadable
+    /// data replaced by a mark, and nothing else changed. For seeing
+    /// what the model saw, and for the tests that hold the replacement
+    /// to never taking out what can be read.
+    pub fn prepared(&self, text: &str) -> String {
+        mask::prepare(text, &|folded| self.pieces(folded)).text
+    }
+
+    /// Run the model over windows of one part of a text. `at` is where
+    /// the part starts in the text, and `tokens` picks the windows from
+    /// the number of tokens the part has.
+    fn windows(
+        &self,
+        part: &str,
+        at: usize,
+        tokens: &dyn Fn(usize) -> Vec<Range<usize>>,
+        out: &mut Vec<Window>,
+    ) -> Result<(), ClassifierError> {
         let failed = |error: &dyn std::fmt::Display| ClassifierError(error.to_string());
+        let prepared: Prepared = mask::prepare(part, &|folded| self.pieces(folded));
         let encoding = self
             .tokenizer
-            .encode(text, false)
+            .encode(prepared.text.as_str(), false)
             .map_err(|error| failed(&error))?;
         let (ids, offsets) = (encoding.get_ids(), encoding.get_offsets());
-        let plan = plan_windows(ids.len(), WINDOW_TOKENS - 2, OVERLAP_TOKENS, max_windows);
-        let mut windows = Vec::with_capacity(plan.windows.len());
         let mut input = Vec::with_capacity(WINDOW_TOKENS);
-        for tokens in plan.windows {
+        for window in tokens(ids.len()) {
+            if window.is_empty() || window.end > ids.len() {
+                continue;
+            }
             input.clear();
             input.push(self.start);
-            input.extend_from_slice(&ids[tokens.clone()]);
+            input.extend_from_slice(&ids[window.clone()]);
             input.push(self.end);
             let score = self.network.forward(&input).map_err(ClassifierError)?;
-            windows.push(Window {
-                range: bytes_of(&offsets[tokens], text.len()),
+            let seen = prepared.original(bytes_of(&offsets[window], prepared.text.len()));
+            out.push(Window {
+                range: at + seen.start.min(part.len())..at + seen.end.min(part.len()),
                 score,
             });
         }
+        Ok(())
+    }
+
+    fn read(&self, text: &str, max_windows: usize) -> Result<Reading, ClassifierError> {
+        if max_windows == 0 || text.is_empty() {
+            return Ok(Reading {
+                windows: Vec::new(),
+                unread: usize::from(!text.is_empty()),
+            });
+        }
+        let parts = parts(text, max_windows);
+        let mut windows = Vec::new();
+        let Some((from, tail)) = parts.tail.or_else(|| {
+            // Too long for one window's worth of bytes, with a budget of
+            // one window: the start is read and there is no end part.
+            (parts.head.len() < text.len()).then_some((text.len(), ""))
+        }) else {
+            // The whole text is within what the budget could read.
+            let unread = std::cell::Cell::new(0);
+            self.windows(
+                text,
+                0,
+                &|tokens| {
+                    let plan = plan_windows(tokens, CONTENT, OVERLAP_TOKENS, max_windows);
+                    unread.set(plan.unread);
+                    plan.windows
+                },
+                &mut windows,
+            )?;
+            return Ok(Reading {
+                windows,
+                unread: unread.get(),
+            });
+        };
+        // The start: as many windows as the budget leaves, one after
+        // another from the first token.
+        let run = CONTENT + (parts.head_windows - 1) * (CONTENT - OVERLAP_TOKENS);
+        self.windows(
+            parts.head,
+            0,
+            &|tokens| plan_windows(tokens.min(run), CONTENT, OVERLAP_TOKENS, usize::MAX).windows,
+            &mut windows,
+        )?;
+        // The end: the last window's worth of its tokens.
+        if !tail.is_empty() {
+            self.windows(
+                tail,
+                from,
+                &|tokens| std::iter::once(tokens.saturating_sub(CONTENT)..tokens).collect(),
+                &mut windows,
+            )?;
+        }
+        // What lies between was not read, and nobody counted its tokens:
+        // an estimate of its windows from the bytes of the ones read.
+        let read: usize = windows.iter().map(|window| window.range.len()).sum();
+        let each = (read / windows.len().max(1)).max(1);
         Ok(Reading {
+            unread: text.len().saturating_sub(read).div_ceil(each).max(1),
             windows,
-            unread: plan.unread,
         })
     }
 }
@@ -170,9 +318,15 @@ impl Classifier for LocalClassifier {
         let Some(remembered) = &self.remembered else {
             return self.read(text, max_windows);
         };
+        // Of a long text only the parts that are read are hashed: the
+        // reading depends on nothing else but its length.
+        let parts = parts(text, max_windows);
         let mut hasher = Sha256::new();
         hasher.update((max_windows as u64).to_le_bytes());
-        hasher.update(text.as_bytes());
+        hasher.update((text.len() as u64).to_le_bytes());
+        hasher.update((parts.head.len() as u64).to_le_bytes());
+        hasher.update(parts.head.as_bytes());
+        hasher.update(parts.tail.map_or("", |(_, tail)| tail).as_bytes());
         let key: [u8; 32] = hasher.finalize().into();
         if let Ok(remembered) = remembered.lock()
             && let Some(reading) = remembered.readings.get(&key)
@@ -205,6 +359,48 @@ mod tests {
         assert_eq!(bytes_of(&[], 12), 0..0);
         // Never past the end of the text, whatever a tokenizer says.
         assert_eq!(bytes_of(&[(4, 90)], 12), 4..12);
+    }
+
+    #[test]
+    fn a_text_is_tokenized_no_further_than_the_budget_can_read() {
+        let window = CONTENT * BYTES_PER_TOKEN;
+        // Within the budget: all of it, whatever the budget.
+        let short = "a".repeat(8 * window);
+        assert_eq!(
+            parts(&short, 8),
+            Parts {
+                head: &short,
+                head_windows: 8,
+                tail: None
+            }
+        );
+        // One byte over: seven windows' worth from the start and one
+        // from the end, however long the text is.
+        for len in [8 * window + 1, 16 << 20] {
+            let long = "a".repeat(len);
+            let cut = parts(&long, 8);
+            assert_eq!(cut.head.len(), 7 * window);
+            assert_eq!(cut.head_windows, 7);
+            let (from, tail) = cut.tail.unwrap_or_default();
+            assert_eq!((from, tail.len()), (len - window, window));
+        }
+        // A budget of one window reads the start only.
+        let long = "a".repeat(3 * window);
+        let cut = parts(&long, 1);
+        assert_eq!(
+            (cut.head.len(), cut.head_windows, cut.tail),
+            (window, 1, None)
+        );
+        // A cut never falls inside a character, and the two parts never
+        // overlap: three bytes a character, a length no cut divides.
+        let chinese = "\u{5ffd}".repeat(8 * window / 3 + 1000);
+        let cut = parts(&chinese, 8);
+        let (from, tail) = cut.tail.unwrap_or_default();
+        assert!(cut.head.len() <= 7 * window && cut.head.len() > 7 * window - 3);
+        assert!(tail.len() <= window && tail.len() > window - 3);
+        assert!(from >= cut.head.len());
+        assert!(chinese.is_char_boundary(cut.head.len()) && chinese.is_char_boundary(from));
+        assert_eq!(parts("", 8).head, "");
     }
 
     #[test]

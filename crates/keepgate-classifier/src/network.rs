@@ -231,6 +231,17 @@ impl Network {
         if config["hidden_activation"] != "gelu" || config["classifier_activation"] != "gelu" {
             return Err("only the GELU activation is implemented".to_owned());
         }
+        // The pass below has no bias anywhere but on the classifier's last
+        // layer, which is how this architecture is configured by default
+        // and how the pinned model is. A model configured otherwise
+        // would load, and be computed wrongly.
+        for flag in ["attention_bias", "mlp_bias", "norm_bias", "classifier_bias"] {
+            if config[flag].as_bool().unwrap_or(false) {
+                return Err(format!(
+                    "config.json sets `{flag}`, and the forward pass here has no such bias"
+                ));
+            }
+        }
         let hidden = number("hidden_size")?;
         let heads = number("num_attention_heads")?;
         let layers = number("num_hidden_layers")?;
@@ -316,15 +327,28 @@ impl Network {
             });
         }
         let head = hidden / heads;
+        let embeddings_norm = vector("model.embeddings.norm.weight", hidden)?;
+        let final_norm = vector("model.final_norm.weight", hidden)?;
+        let head_norm = vector("head.norm.weight", hidden)?;
+        let classifier_bias = vector("classifier.bias", 2)?;
+        // Every tensor of the file has a place in the pass. One that has
+        // none is a part of the model that would be left out.
+        if let Some(unused) = weights.keys().min() {
+            return Err(format!(
+                "the weights have {} tensor(s) the forward pass has no use for, `{unused}` among \
+                 them",
+                weights.len()
+            ));
+        }
         Ok(Network {
             embeddings,
-            embeddings_norm: vector("model.embeddings.norm.weight", hidden)?,
+            embeddings_norm,
             layers: loaded,
-            final_norm: vector("model.final_norm.weight", hidden)?,
+            final_norm,
             head_dense,
-            head_norm: vector("head.norm.weight", hidden)?,
+            head_norm,
             classifier,
-            classifier_bias: vector("classifier.bias", 2)?,
+            classifier_bias,
             hidden,
             heads,
             eps,

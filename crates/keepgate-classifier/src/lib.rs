@@ -46,18 +46,42 @@
 //! call; a matrix product and a tokenizer are all a model of this shape
 //! needs. Everything linked is Rust: no C or C++ library is built.
 //!
+//! # What the model is given
+//!
+//! The text the caller hands over, less the stretches of it that are
+//! unreadable data (a key, a token, a digest in base64), which the model
+//! mistakes for attacks. What counts as unreadable is decided token by
+//! token with the model's own tokenizer, and the rule it is held to is
+//! that text a reader can read is never taken out: `mask.rs` has the
+//! rule, the bypass of its first version that a review found, and what
+//! it can still be made to take out.
+//!
 //! # What it costs
 //!
-//! A run of the model takes tens of milliseconds for a sentence and
-//! about half a second for a full window of 512 tokens on a desktop
-//! processor, against well under a millisecond for the rules. The relay
-//! waits for it. `corpus/README.md` has the measurements.
+//! **Time.** A run of the model takes about 30 ms for a sentence and
+//! about 0.3 s for a full window of 512 tokens on a desktop processor,
+//! against well under a millisecond for the rules, and the caller waits.
+//! A message costs at most its budget of windows, whatever its size:
+//! only the bytes the windows can read are tokenized
+//! ([`BYTES_PER_TOKEN`]), so sixteen megabytes cost what thirty kilobytes
+//! do, about 2.4 s for eight windows on the machine this was measured
+//! on.
+//!
+//! **Memory.** The weights are 563 MB and are held in memory, not mapped:
+//! about 0.6 to 0.75 GB resident for as long as the classifier lives, and
+//! about 1.2 GB for the three seconds of loading, while the file as read
+//! and the tensors made from it exist together. That is for each process
+//! that loads the model, and `keepgate run` is one process for each
+//! server it wraps.
+//!
+//! `corpus/README.md` has the measurements.
 
 mod fetch;
+mod mask;
 mod model;
 mod network;
 mod pin;
 
 pub use fetch::{Progress, fetch};
-pub use model::{LocalClassifier, OVERLAP_TOKENS, WINDOW_TOKENS};
+pub use model::{BYTES_PER_TOKEN, LocalClassifier, OVERLAP_TOKENS, WINDOW_TOKENS};
 pub use pin::{FileState, MODEL, ModelError, ModelPin, PinnedFile, default_root};

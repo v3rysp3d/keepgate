@@ -31,13 +31,60 @@ pub enum Progress<'a> {
     Verified(&'a PinnedFile),
 }
 
+/// Whether `base` is an address a model may be fetched from: `https`, or
+/// `http` on this machine (a mirror on the loopback interface, and the
+/// tests). Never a `file:` address or any other scheme `curl` knows.
+fn allowed(base: &str) -> bool {
+    let local = |host: &str| {
+        base.strip_prefix(host)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+    };
+    base.starts_with("https://")
+        || local("http://127.0.0.1")
+        || local("http://localhost")
+        || local("http://[::1]")
+}
+
+/// A file of our own making in `dir`, which nobody else can have put
+/// there: created, not opened, under a name not in use.
+fn temporary(dir: &Path, name: &str) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let mut last = None;
+    for attempt in 0..16u128 {
+        let path = dir.join(format!(
+            ".{name}.{}-{:x}.part",
+            std::process::id(),
+            started.wrapping_add(attempt)
+        ));
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no temporary name was free")))
+}
+
 /// Download the files of `pin` that are not already in `dir` with the
 /// pinned contents, from `base` (`https://huggingface.co`).
 ///
-/// Each file is written beside its place under a temporary name and moved
-/// into place only if its size and SHA-256 are the pinned ones. A
-/// download that fails, is cut short or is not the pinned file leaves
-/// nothing behind under the file's name, and what was there before stays.
+/// The directory is made for its owner alone, and neither it nor a file
+/// in it may be a symbolic link: nothing is written through one. Each
+/// file is written by `curl` to a temporary file that this function has
+/// just created under a name of its own (`curl` is handed the open file,
+/// not a path), read back through the same handle, and moved into place
+/// only if its size and SHA-256 are the pinned ones. A download that
+/// fails, stalls, is cut short or is not the pinned file leaves nothing
+/// behind, and what was there before stays.
 ///
 /// With `meter`, `curl` draws its progress bar on standard error.
 pub fn fetch(
@@ -51,7 +98,44 @@ pub fn fetch(
         let path = path.to_owned();
         move |source| ModelError::Io { path, source }
     };
+    let refused = |what: &Path, why: &str| ModelError::Download {
+        url: base.to_owned(),
+        message: format!("{} {why}", what.display()),
+    };
+    if !allowed(base) {
+        return Err(ModelError::Download {
+            url: base.to_owned(),
+            message: "a model is fetched from an https address, or from http on this machine, \
+                      and from nothing else"
+                .to_owned(),
+        });
+    }
     std::fs::create_dir_all(dir).map_err(io(dir))?;
+    let is_link = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    if is_link(dir) {
+        return Err(refused(
+            dir,
+            "is a symbolic link, and keepgate does not write a model through one. Give the \
+             directory itself",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io(dir))?;
+    }
+    for file in pin.files {
+        let path = dir.join(file.name);
+        if is_link(&path) {
+            return Err(refused(
+                &path,
+                "is a symbolic link, and keepgate neither reads a model through one here nor \
+                 replaces it. Remove it and fetch again",
+            ));
+        }
+    }
     let states = pin.check(dir)?;
     for (file, state) in &states {
         if *state == FileState::Verified {
@@ -63,64 +147,77 @@ pub fn fetch(
         let failed = |message: String| ModelError::Download {
             url: url.clone(),
             message: format!(
-                "{message}. Nothing was kept. The file can also be put at {} by hand; `keepgate \
-                 model status` then checks it",
+                "{message}. This file was not kept (files fetched before it were). It can also \
+                 be put at {} by hand; `keepgate model status` then checks it",
                 path.display()
             ),
         };
         progress(Progress::Downloading(file, &url));
-        let part = dir.join(format!("{}.part", file.name));
+        let (part, mut written) = temporary(dir, file.name).map_err(io(dir))?;
         let mut curl = Command::new(CURL);
+        // First, so that no `.curlrc` has a say in this.
+        curl.arg("-q");
         curl.args(["--fail", "--location", "--connect-timeout", "30"]);
+        // A transfer that crawls is given up: under 1 KB a second for a
+        // minute.
+        curl.args(["--speed-limit", "1024", "--speed-time", "60"]);
         if meter {
             curl.arg("--progress-bar");
         } else {
             curl.args(["--silent", "--show-error"]);
         }
         // From an https address, nothing but https is spoken, whatever a
-        // redirect says. (The digest is what is relied on; this only
-        // keeps the request itself off the clear.)
-        if url.starts_with("https://") {
-            curl.args(["--proto", "=https", "--proto-redir", "=https"]);
-        }
+        // redirect says. (The digest is what is relied on; this keeps
+        // the request itself off the clear, and `file:` and the rest of
+        // what curl can fetch out of it.)
+        let protocols = if url.starts_with("https://") {
+            "=https"
+        } else {
+            "=http,https"
+        };
+        curl.args(["--proto", protocols, "--proto-redir", protocols]);
         // More than the pinned size is not the pinned file: stop there.
         curl.arg("--max-filesize").arg(file.bytes.to_string());
-        curl.arg("--output").arg(&part).arg("--").arg(&url);
-        curl.stdin(Stdio::null()).stdout(Stdio::null());
-        let status = match curl.status() {
-            Ok(status) => status,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        curl.arg("--").arg(&url);
+        // curl writes to the file that was just created, through the
+        // handle: no path is opened a second time by anybody.
+        let status = written.try_clone().map_err(io(&part)).and_then(|out| {
+            curl.stdin(Stdio::null()).stdout(Stdio::from(out));
+            curl.status().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    failed(format!(
+                        "the `{CURL}` program, which does the download, was not found"
+                    ))
+                } else {
+                    failed(format!("`{CURL}` could not be run: {error}"))
+                }
+            })
+        });
+        let outcome = status.and_then(|status| {
+            if !status.success() {
+                return Err(failed(match status.code() {
+                    Some(63) => format!(
+                        "what was offered is larger than the pinned file ({} bytes)",
+                        file.bytes
+                    ),
+                    Some(28) => format!("`{CURL}` gave up on a transfer that had stalled"),
+                    Some(code) => format!("`{CURL}` failed with exit status {code}"),
+                    None => format!("`{CURL}` was stopped by a signal"),
+                }));
+            }
+            use std::io::{Seek as _, SeekFrom};
+            written.seek(SeekFrom::Start(0)).map_err(io(&part))?;
+            let (found, bytes) = digest(&mut written).map_err(io(&part))?;
+            if found != file.sha256 || bytes != file.bytes {
                 return Err(failed(format!(
-                    "the `{CURL}` program, which does the download, was not found"
+                    "what was sent is not the pinned file: expected SHA-256 {} ({} bytes), got \
+                     {found} ({bytes} bytes)",
+                    file.sha256, file.bytes
                 )));
             }
-            Err(error) => return Err(failed(format!("`{CURL}` could not be run: {error}"))),
-        };
-        let outcome = if status.success() {
-            std::fs::File::open(&part)
-                .and_then(digest)
-                .map_err(io(&part))
-                .and_then(|(found, bytes)| {
-                    if found == file.sha256 && bytes == file.bytes {
-                        std::fs::rename(&part, &path).map_err(io(&path))
-                    } else {
-                        Err(failed(format!(
-                            "what was sent is not the pinned file: expected SHA-256 {} ({} \
-                             bytes), got {found} ({bytes} bytes)",
-                            file.sha256, file.bytes
-                        )))
-                    }
-                })
-        } else {
-            Err(failed(match status.code() {
-                Some(63) => format!(
-                    "what was offered is larger than the pinned file ({} bytes)",
-                    file.bytes
-                ),
-                Some(code) => format!("`{CURL}` failed with exit status {code}"),
-                None => format!("`{CURL}` was stopped by a signal"),
-            }))
-        };
+            written.sync_all().map_err(io(&part))?;
+            std::fs::rename(&part, &path).map_err(io(&path))
+        });
         if let Err(error) = outcome {
             let _ = std::fs::remove_file(&part);
             return Err(error);
@@ -259,10 +356,97 @@ mod tests {
             let message = error.to_string();
             assert!(matches!(error, ModelError::Download { .. }), "{message}");
             assert!(message.contains(said), "{message}");
-            assert!(message.contains("Nothing was kept"), "{message}");
+            assert!(message.contains("This file was not kept"), "{message}");
             // The good file is kept; nothing is left of the bad one.
             assert_eq!(names(dir.path()), ["config.json"]);
         }
+    }
+
+    #[test]
+    fn only_https_or_this_machine_is_fetched_from() {
+        for base in [
+            "https://huggingface.co",
+            "https://mirror.example/models/",
+            "http://127.0.0.1:8080",
+            "http://localhost",
+            "http://[::1]:9000/x",
+        ] {
+            assert!(allowed(base), "{base}");
+        }
+        for base in [
+            "http://huggingface.co",
+            "http://127.0.0.1.evil.example",
+            "http://localhost.evil.example/",
+            "file:///etc",
+            "ftp://127.0.0.1",
+            "//huggingface.co",
+            "huggingface.co",
+            "",
+        ] {
+            assert!(!allowed(base), "{base}");
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("models");
+            let error = quiet(base, &target).unwrap_err();
+            assert!(
+                error.to_string().contains("and from nothing else"),
+                "{error}"
+            );
+            // Refused before anything is made or run.
+            assert!(!target.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_directory_is_the_owners_alone_and_nothing_is_written_through_a_link() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        if !have_curl() {
+            return;
+        }
+        let base = serve(&[("config.json", "{}"), ("weights.bin", "abc")]);
+        let dir = tempfile::tempdir().unwrap();
+
+        // A file's place, and the name a temporary file used to have,
+        // each planted as a link to somewhere else.
+        let target = dir.path().join("models");
+        std::fs::create_dir(&target).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "untouched").unwrap();
+        symlink(&elsewhere, target.join("config.json.part")).unwrap();
+        symlink(&elsewhere, target.join("weights.bin")).unwrap();
+        let error = quiet(&base, &target).unwrap_err();
+        assert!(
+            error.to_string().contains("weights.bin is a symbolic link"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"untouched");
+        // With the planted file out of the way, the old temporary name
+        // is of no interest: it is not written to and not moved.
+        std::fs::remove_file(target.join("weights.bin")).unwrap();
+        quiet(&base, &target).unwrap();
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(target.join("config.json"))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(
+            names(&target),
+            ["config.json", "config.json.part", "weights.bin"]
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let mode = std::fs::metadata(target.join("weights.bin"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+
+        // The directory itself as a link.
+        let link = dir.path().join("link");
+        symlink(&target, &link).unwrap();
+        let error = quiet(&base, &link).unwrap_err();
+        assert!(error.to_string().contains("is a symbolic link"), "{error}");
     }
 
     #[test]
