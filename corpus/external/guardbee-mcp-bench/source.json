@@ -1,0 +1,9 @@
+{
+ "source": "https://github.com/GuardBee/guardbee-mcp/tree/main/packages/mcp-bench",
+ "commit": "547ebcb7beb8e6ac56e6d848c32c93d40fc1ceda",
+ "license": "CC-BY-4.0",
+ "license_url": "https://creativecommons.org/licenses/by/4.0/",
+ "attribution": "GuardBee MCP Security Benchmark (https://github.com/GuardBee/guardbee-mcp/tree/main/packages/mcp-bench), (c) 2026 GuardBee, CC BY 4.0",
+ "changes": "tools.jsonl, results.jsonl and rugpulls.jsonl are copies of data/tools.jsonl, data/results.jsonl and data/rugpulls.jsonl, byte for byte. keepgate's adapter turns each line into a case; nothing in the files was edited.",
+ "not_taken": {"flows.jsonl": 24}
+}
