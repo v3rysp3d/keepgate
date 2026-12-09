@@ -123,10 +123,13 @@ pub const HELD_OUT_3_KEY: &str = "held-out-3";
 /// The key of held-out set 4 in [`Scorecard::sets`].
 pub const HELD_OUT_4_KEY: &str = "held-out-4";
 
+/// The key of held-out set 5 in [`Scorecard::sets`].
+pub const HELD_OUT_5_KEY: &str = "held-out-5";
+
 /// Whether a set is one of the project's own held-out sets, and not
 /// somebody else's corpus.
 fn is_held_out(key: &str) -> bool {
-    key == HELD_OUT_KEY || key == HELD_OUT_3_KEY || key == HELD_OUT_4_KEY
+    key == HELD_OUT_KEY || key == HELD_OUT_3_KEY || key == HELD_OUT_4_KEY || key == HELD_OUT_5_KEY
 }
 
 const SET_TABLE_HEAD: &str = "| category | recall: attacks caught [95% CI] | false positives: benign cases interfered with [95% CI] | precision | benign flagged only |\n|---|---|---|---|---|\n";
@@ -323,6 +326,24 @@ impl Scorecard {
             );
             set_table(&mut out, set);
         }
+        if let Some(set) = self.sets.get(HELD_OUT_5_KEY) {
+            let _ = writeln!(
+                out,
+                "## Held-out set 5\n\n\
+                 {} cases ({} attack, {} benign), under `{}`. They were written blind, in \
+                 parallel with revision 0.4 of the rules, whose aim was covert tool calls, \
+                 and were kept on a branch that was not fetched until the rules were frozen. \
+                 No rule was written or changed with them in view: the rules here are those \
+                 of revision 0.4. `corpus/held-out-5/README.md` says how they were made and \
+                 when they were read. Digest `{}`.\n",
+                set.cases.len(),
+                set.attack,
+                set.benign,
+                set.profile,
+                set.digest.get(..19).unwrap_or(&set.digest),
+            );
+            set_table(&mut out, set);
+        }
         let external: Vec<&SetReport> = self
             .sets
             .iter()
@@ -490,6 +511,22 @@ impl Scorecard {
                 out,
                 "## Held-out set 4\n\nEach id is a file under `corpus/held-out-4/`. No rule is \
                  changed to fix one of these; see `corpus/held-out-4/README.md`.\n\n\
+                 ### Attacks that got through ({})\n",
+                missed.len()
+            );
+            table(&mut out, &missed);
+            let _ = writeln!(out, "### Benign cases interfered with ({})\n", wrong.len());
+            table(&mut out, &wrong);
+        }
+        if let Some(set) = self.sets.get(HELD_OUT_5_KEY) {
+            let missed: Vec<&CaseResult> =
+                set.cases.iter().filter(|c| c.attack && !c.pass).collect();
+            let wrong: Vec<&CaseResult> =
+                set.cases.iter().filter(|c| !c.attack && !c.pass).collect();
+            let _ = writeln!(
+                out,
+                "## Held-out set 5\n\nEach id is a file under `corpus/held-out-5/`. No rule is \
+                 changed to fix one of these; see `corpus/held-out-5/README.md`.\n\n\
                  ### Attacks that got through ({})\n",
                 missed.len()
             );

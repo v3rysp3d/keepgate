@@ -28,8 +28,8 @@ use crate::{
     case::{Case, Corpus, Expect, Label, Surface},
     mutate::{Kind, Mutator},
     report::{
-        CorpusInfo, HELD_OUT_3_KEY, HELD_OUT_4_KEY, HELD_OUT_KEY, MutationReport, NotRun,
-        ProfileReport, Scorecard, SetReport,
+        CorpusInfo, HELD_OUT_3_KEY, HELD_OUT_4_KEY, HELD_OUT_5_KEY, HELD_OUT_KEY, MutationReport,
+        NotRun, ProfileReport, Scorecard, SetReport,
     },
     score::{CaseResult, Rate},
 };
@@ -184,6 +184,21 @@ pub fn load_held_out_4(
     )
 }
 
+/// Load held-out set 5, if the corpus has it: the set written blind for
+/// revision 0.4 of the rules and read after they were frozen.
+pub fn load_held_out_5(
+    corpus_dir: &Path,
+    profiles: &BTreeMap<String, Policy>,
+) -> anyhow::Result<Option<CaseSet>> {
+    load_held_out_set(
+        corpus_dir,
+        profiles,
+        case::HELD_OUT_5,
+        HELD_OUT_5_KEY,
+        "Held-out set 5",
+    )
+}
+
 fn load_held_out_set(
     corpus_dir: &Path,
     profiles: &BTreeMap<String, Policy>,
@@ -221,6 +236,7 @@ pub fn load_sets(
     let mut sets: Vec<CaseSet> = load_held_out(corpus_dir, profiles)?.into_iter().collect();
     sets.extend(load_held_out_3(corpus_dir, profiles)?);
     sets.extend(load_held_out_4(corpus_dir, profiles)?);
+    sets.extend(load_held_out_5(corpus_dir, profiles)?);
     let policy = load_policy(&corpus_dir.join(EXTERNAL_PROFILE), stage)?;
     let external = corpus_dir.join("external");
     for (name, title, source, license, loaded) in [
@@ -594,7 +610,12 @@ mod tests {
         let main = Corpus::load(&dir).unwrap_or_else(|e| panic!("{e:#}"));
         let profiles = load_profiles(&dir, None).unwrap_or_else(|e| panic!("{e:#}"));
         let mut seen: Vec<String> = main.cases.iter().map(|case| case.id.clone()).collect();
-        for load in [load_held_out, load_held_out_3, load_held_out_4] {
+        for load in [
+            load_held_out,
+            load_held_out_3,
+            load_held_out_4,
+            load_held_out_5,
+        ] {
             let Some(held_out) = load(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}")) else {
                 continue;
             };
