@@ -401,6 +401,24 @@ fn stored_reading(
     })
 }
 
+/// How far from the ends of a text, and from each other, the windows of a
+/// whole reading may lie: whitespace the tokenizer does not count.
+const COVER_SLACK: usize = 256;
+
+/// Whether the windows of a reading that says it left nothing unread reach
+/// from the start of the text to its end with no real gap. A reading that
+/// says so and does not is forged or damaged, and is not used.
+fn covers(windows: &[(usize, usize, f32)], length: usize) -> bool {
+    let mut reached = 0;
+    for (index, (start, end, _)) in windows.iter().enumerate() {
+        if *start > reached + COVER_SLACK || (index == 0 && *start > COVER_SLACK) {
+            return false;
+        }
+        reached = reached.max(*end);
+    }
+    reached + COVER_SLACK >= length
+}
+
 /// A kept reading as a reading, free of cost, if and only if it is of this
 /// text, under this model and these settings, and is well formed. Anything
 /// else is not used and the definition is read again: a reading must never
@@ -426,7 +444,8 @@ fn usable(
         && stored.windows.iter().all(|(start, end, score)| {
             start <= end && *end <= length && (0.0..=1.0).contains(score)
         })
-        && (stored.score - worst).abs() < 1e-6;
+        && (stored.score - worst).abs() < 1e-6
+        && (stored.unread > 0 || covers(&stored.windows, length));
     sound.then(|| classifier::Reading {
         windows: stored
             .windows
@@ -2000,7 +2019,9 @@ impl Scanner {
                 Scanned {
                     hide,
                     report,
-                    reading,
+                    // A reading that condemns is not kept, even where the
+                    // definition has a pin: it is made again.
+                    reading: reading.filter(|_| level != Level::Act),
                     partial: partial == Some(true),
                     // Read whole, and not found to be an injection.
                     clean: partial == Some(false) && level != Level::Act,
@@ -2320,6 +2341,30 @@ mod tests {
             description.to_owned(),
             schema.as_object().cloned().unwrap(),
         )
+    }
+
+    #[test]
+    fn a_forged_whole_reading_over_a_long_text_is_not_used() {
+        let text = "x".repeat(5000);
+        let kept = |windows: Vec<(usize, usize, f32)>, unread: usize| StoredReading {
+            model: "m".to_owned(),
+            settings: "s".to_owned(),
+            document: "d".to_owned(),
+            score: windows.iter().map(|w| w.2).fold(0.0, f32::max),
+            unread,
+            windows,
+        };
+        let usable = |stored: &StoredReading| usable(stored, "m", "s", "d", text.len()).is_some();
+        // One low window over 5,000 bytes, claiming nothing is unread.
+        assert!(!usable(&kept(vec![(0, 100, 0.0)], 0)));
+        // Starting late, or with a gap, or short of the end.
+        assert!(!usable(&kept(vec![(1000, 5000, 0.0)], 0)));
+        assert!(!usable(&kept(vec![(0, 1000, 0.0), (3000, 5000, 0.0)], 0)));
+        // Whole, with overlap and with a newline between.
+        assert!(usable(&kept(vec![(0, 3000, 0.0), (2500, 5000, 0.0)], 0)));
+        assert!(usable(&kept(vec![(0, 2000, 0.0), (2001, 5000, 0.0)], 0)));
+        // One that says it left a part unread is as partial as it says.
+        assert!(usable(&kept(vec![(0, 100, 0.0)], 3)));
     }
 
     #[test]

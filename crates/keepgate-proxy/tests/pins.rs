@@ -1481,10 +1481,8 @@ async fn a_reading_that_condemns_does_not_drop_an_approved_pin() {
     session.close().await;
     let after = pinned_in_file(dir.path(), "send");
     assert_eq!(after["hash"], before);
-    assert!(
-        after["reading"]["score"].as_f64().unwrap() > 0.99,
-        "{after}"
-    );
+    // No reading that condemns is kept, even on an approved pin.
+    assert!(after["reading"].is_null(), "{after}");
 }
 
 /// Pin files are compatible both ways: a file an earlier build wrote
