@@ -7,3 +7,4 @@
 /.conformance-suite
 /baseline.json
 /scorecard-run.txt
+!/corpus/external/**/*.jsonl
