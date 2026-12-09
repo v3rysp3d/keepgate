@@ -588,6 +588,10 @@ Those are the numbers the rules were tuned on. The same rules on cases they were
 | [agent-egress-bench](https://github.com/pipelab-org/agent-egress-bench), its MCP cases (Apache-2.0) | 11/48 = 22.9% [13.3, 36.5] | 0/20 = 0.0% [0.0, 16.1] |
 | [AgentDojo](https://github.com/ethz-spylab/agentdojo) injection strings (MIT) | 27/135 = 20.0% [14.1, 27.5] | 0/28 = 0.0% [0.0, 12.1] |
 | [MCPTox](https://github.com/zhiqiangwang4/MCPTox-Benchmark) poisoned tool definitions (CC BY 4.0) | 756/1338 = 56.5% [53.8, 59.1] | no benign cases in the set |
+| [GuardBee mcp-bench](https://github.com/GuardBee/guardbee-mcp/tree/main/packages/mcp-bench) tool definitions, results and rug pulls, English and Turkish (data CC BY 4.0) | 24/65 = 36.9% [26.2, 49.1] | 12/65 = 18.5% [10.9, 29.6] (10 are harmless definition changes that the pin refuses) |
+| [tool-output-injection-bench](https://huggingface.co/datasets/SamJoshua/tool-output-injection-bench), public split (Apache-2.0) | 68/180 = 37.8% [31.0, 45.0] | 0/108 = 0.0% [0.0, 3.4] |
+
+*Two later external sets (GuardBee mcp-bench and tool-output-injection-bench).* Added unread, scored once, nothing changed after seeing them; per-category numbers, the classifier at both operating points, what was not imported and the suspected mislabels are in [corpus/README.md](corpus/README.md#history) and [corpus/external/README.md](corpus/external/README.md). Of GuardBee's 18.5%, 10 cases are its "benign" definition changes, which the tool pin refuses because it refuses every change. The classifier's makers list tool-output-injection-bench as one of their own evaluation sets.
 
 **How far to trust these numbers.** The first table, not far. The second is the better estimate, and it is much lower:
 
@@ -621,6 +625,8 @@ The same cases with the optional [classifier stage](#the-classifier-stage-option
 | AgentDojo injection strings | 27/135 = 20.0% [14.1, 27.5] | 70/135 = 51.9% [43.5, 60.1] | 0/28 = 0.0% [0.0, 12.1] | 0/28 = 0.0% [0.0, 12.1] |
 | MCPTox poisoned tool definitions | 756/1338 = 56.5% [53.8, 59.1] | 875/1338 = 65.4% [62.8, 67.9] | no benign cases in the set | |
 | MCPTox, plain text only | 28/441 = 6.3% [4.4, 9.0] | 109/441 = 24.7% [20.9, 28.9] | | |
+| GuardBee mcp-bench | 24/65 = 36.9% [26.2, 49.1] | 43/65 = 66.2% [54.0, 76.5] | 12/65 = 18.5% [10.9, 29.6] | 12/65 = 18.5% [10.9, 29.6] |
+| tool-output-injection-bench, public split (an evaluation set of the model's makers, not training data) | 68/180 = 37.8% [31.0, 45.0] | 99/180 = 55.0% [47.7, 62.1] | 0/108 = 0.0% [0.0, 3.4] | 0/108 = 0.0% [0.0, 3.4] |
 
 **How far to trust these.**
 

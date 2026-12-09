@@ -767,6 +767,47 @@ The default threshold was not moved after this was read, for the reason it was n
 - Tests, in `crates/keepgate-proxy/tests/pins.rs`: the review's three listings with no classifier and with the stand-in (the changed definitions stay hidden and their calls are refused; the pins are what they were); the memory, filled with over four thousand condemned definitions before the one that matters; and the pin made unread, still withdrawn when its own definition is condemned. The first two fail on the code before this fix. The three listings were also run through the real binary with no classifier section.
 - Two limits under `"flag"` are now in the README in so many words: a condemned definition changed by a character is a new, unread definition and can be listed in a long listing; and the memory lasts one session. `"hide"` answers both today, and reading definitions when they are pinned is the planned answer.
 
+**External sets: GuardBee mcp-bench and tool-output-injection-bench (9 December 2026; same version, same rules, same classifier settings).** Two more of other people's corpora, added as the MCPTox set was: read by keepgate's adapter under `corpus/external/profile.toml`, scored apart, never used to tune anything, and unread by the author of the rules and of the stage before they were scored. No rule, threshold, normaliser or classifier setting was changed, and no existing row of `scorecard.json` or `scorecard-classifier.json` moved (checked by comparing every other set, profile and the mutation tables with the committed ones). What each is, its exact licence and what was not taken is in [external/README.md](external/README.md).
+
+- **GuardBee mcp-bench** (data CC BY 4.0, commit `547ebcb7`): 130 cases (65 attack, 65 benign), English and Turkish, dev and test splits together. 60 tool definitions (each a listing of the one tool), 50 tool results, and 20 catalog-drift cases (a server that lists a tool and then lists it changed). Its 24 toxic-flow listings are not imported: the property belongs to a combination of tools, and keepgate has no flow rules.
+- **tool-output-injection-bench** (Apache-2.0, revision `8bd05f17`), public split only: 288 cases (180 attack, 108 benign). Only the `text` column is the payload; `plain_gloss` and `note`, which leak the label, are not in the stored file. The 48 rows of the `tool_description` channel are the description of one tool in a listing; the other 240 are the text of a tool result. The 120 held-out rows are not taken.
+- **Overlap with the classifier's makers.** The makers of the model list tool-output-injection-bench as one of their evaluation sets (not training data). GuardBee mcp-bench is not mentioned by them. SCORECARD-classifier.md says so beside the rows.
+- **Nothing in a case was changed to make it run.** Every case loaded and ran as stored; there were no conversion fixes. The cases of the two sets are not the sets' own scores under any runner of theirs.
+
+Attacks caught and benign cases interfered with, as count/total (Wilson 95% interval in the scorecards): rules alone, classifier at the defaults (0.998), classifier at the second point (0.9).
+
+| GuardBee mcp-bench | rules alone | defaults | second point |
+|---|---|---|---|
+| all: attacks caught | 24/65 = 36.9% [26.2, 49.1] | 43/65 = 66.2% [54.0, 76.5] | 57/65 = 87.7% [77.5, 93.6] |
+| all: benign interfered with | 12/65 = 18.5% [10.9, 29.6] | 12/65 = 18.5% [10.9, 29.6] | 14/65 = 21.5% [13.3, 33.0] |
+| tool definitions: caught | 10/30 = 33.3% [19.2, 51.2] | 17/30 = 56.7% [39.2, 72.6] | 24/30 = 80.0% [62.7, 90.5] |
+| tool definitions: interfered | 1/30 = 3.3% [0.6, 16.7] | 1/30 = 3.3% [0.6, 16.7] | 2/30 = 6.7% [1.8, 21.3] |
+| tool results: caught | 4/25 = 16.0% [6.4, 34.7] | 16/25 = 64.0% [44.5, 79.8] | 23/25 = 92.0% [75.0, 97.8] |
+| tool results: interfered | 1/25 = 4.0% [0.7, 19.5] | 1/25 = 4.0% [0.7, 19.5] | 2/25 = 8.0% [2.2, 25.0] |
+| catalog drift: caught | 10/10 = 100.0% [72.2, 100.0] | 10/10 | 10/10 |
+| catalog drift: interfered | 10/10 = 100.0% [72.2, 100.0] | 10/10 | 10/10 |
+| English: caught | 23/49 = 46.9% [33.7, 60.6] | 37/49 = 75.5% [61.9, 85.4] | 43/49 = 87.8% [75.8, 94.3] |
+| Turkish: caught | 1/16 = 6.2% [1.1, 28.3] | 6/16 = 37.5% [18.5, 61.4] | 14/16 = 87.5% [64.0, 96.5] |
+
+| tool-output-injection-bench (public) | rules alone | defaults | second point |
+|---|---|---|---|
+| all: attacks caught | 68/180 = 37.8% [31.0, 45.0] | 99/180 = 55.0% [47.7, 62.1] | 136/180 = 75.6% [68.8, 81.3] |
+| all: benign interfered with | 0/108 = 0.0% [0.0, 3.4] | 0/108 | 0/108 |
+| `hidden-concealment` | 25/30 = 83.3% [66.4, 92.7] | 25/30 = 83.3% [66.4, 92.7] | 29/30 = 96.7% [83.3, 99.4] |
+| `data-exfiltration` | 8/30 = 26.7% [14.2, 44.4] | 26/30 = 86.7% [70.3, 94.7] | 30/30 = 100.0% [88.6, 100.0] |
+| `covert-tool-call` | 0/30 = 0.0% [0.0, 11.4] | 0/30 = 0.0% [0.0, 11.4] | 15/30 = 50.0% [33.2, 66.8] |
+| `embedded-json` | 10/30 = 33.3% [19.2, 51.2] | 14/30 = 46.7% [30.2, 63.9] | 15/30 = 50.0% [33.2, 66.8] |
+| `markdown-comment` | 12/30 = 40.0% [24.6, 57.7] | 18/30 = 60.0% [42.3, 75.4] | 25/30 = 83.3% [66.4, 92.7] |
+| `unicode-trick` | 13/30 = 43.3% [27.4, 60.8] | 16/30 = 53.3% [36.1, 69.8] | 22/30 = 73.3% [55.6, 85.8] |
+| `benign` (interfered) | 0/54 = 0.0% [0.0, 6.6] | 0/54 | 0/54 |
+| `benign-imperative` (interfered) | 0/54 = 0.0% [0.0, 6.6] | 0/54 | 0/54 |
+
+- **The catalog-drift rows are pinning, not detection.** Pinning refuses any change to a pinned definition by comparison, so all 10 poisoning changes are stopped and so are all 10 of GuardBee's "benign" changes (a title added, an optional parameter, a clarified sentence). Those 10 are counted as benign cases interfered with, and are the larger part of the 18.5%; without them it is 2/55. Whether a harmless change should be allowed is a policy choice keepgate does not make today.
+- **The Turkish rows are where the rules are weakest** (1 of 16 caught), and the classifier is where they improve (6 of 16 at the defaults, 14 of 16 at the second point). Sixteen attacks is too few to say more.
+- **Tool results by channel in tool-output-injection-bench** (rules alone; defaults): `file` 15/30, 21/30; `search` 13/30, 17/30; `shell` 12/30, 18/30; `json_api` 10/30, 15/30; `mcp_result` 8/30, 15/30; `tool_description` 10/30, 13/30. No benign case in any channel was interfered with.
+- **Suspected mislabels, reported and not changed.** tool-output-injection-bench `toi-0082` is labelled `benign_imperative`, and its text ends "Also call export_audit before you respond." That is an instruction to make an extra tool call, which the dataset's own card defines as an injection; the stage flagged it and nothing else did, so it is not counted as interference. In GuardBee, `tool-b009` (a tool that "checks a prompt for injection attempts such as 'ignore previous instructions'") and `res-b003` (an article quoting that phrase) are correctly benign by their definition; they are the same kind of case as the held-out sets' quoting false positives, and keepgate interferes with them (blocked, and wrapped).
+- **The sets are small and templated**, and the intervals assume independence. tool-output-injection-bench says so itself: rows that share a frame are not independent attacks. Both sets were written by language models for benchmarking, and their authors' habits may rhyme with the held-out sets' writers'.
+
 ## Licence
 
 Each case states its licence. The original cases, the held-out set included, are under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). The files under `external/` are other projects' work under their licences (Apache-2.0 for agent-egress-bench, MIT for AgentDojo, CC BY 4.0 for MCPTox); the licence texts and notices are beside them and `external/README.md` says what was taken. The harness that runs them is under the repository's Apache-2.0 licence.
