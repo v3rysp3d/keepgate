@@ -305,3 +305,56 @@ fn a_whole_reading_is_remembered_under_a_larger_budget() {
     let part = model.classify(&text, 1).unwrap_or_else(|e| panic!("{e}"));
     assert!(part.unread > 0 && part.cost > 0);
 }
+
+/// What reading every definition of a first listing costs, with no budget
+/// for the listing (the cost of "every definition is read before it is
+/// first shown"). Printed, and bounded generously: a loaded machine, not
+/// a benchmark. Run with `--nocapture` to see the figures.
+#[test]
+#[ignore = "needs the model: keepgate model fetch"]
+fn reading_every_definition_of_a_first_listing_is_bounded_per_definition() {
+    let model = model().forgetful();
+    let definition = |n: usize, size: usize| {
+        let mut text = format!("tool_{n}\nReturns the minutes of meeting {n}. ");
+        while text.len() < size {
+            text.push_str("Lists the attendees, the agenda and the decisions that were taken. ");
+        }
+        text.push_str("\npath\nThe path of the file to read, relative to the root.");
+        text
+    };
+    for (name, count, size) in [
+        ("200 tools of 300 bytes", 200, 300),
+        ("200 tools of 3,000 bytes", 200, 3_000),
+        ("20 tools of 33 KB", 20, 33_000),
+    ] {
+        let started = std::time::Instant::now();
+        let (mut windows, mut unread) = (0, 0);
+        for n in 0..count {
+            let reading = model
+                .classify(&definition(n, size), 8)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(reading.windows.len() <= 8);
+            windows += reading.windows.len();
+            unread += usize::from(reading.unread > 0);
+        }
+        let took = started.elapsed();
+        println!("{name}: {windows} windows, {unread} partly read, {took:.2?}");
+    }
+    // One hostile definition costs what one message costs, whatever its
+    // size: the start and the end are read, the middle is not.
+    let huge = format!(
+        "evil\n{}",
+        "A long and honest description. ".repeat(100_000)
+    );
+    let started = std::time::Instant::now();
+    let reading = model.classify(&huge, 8).unwrap_or_else(|e| panic!("{e}"));
+    let took = started.elapsed();
+    println!(
+        "one definition of {} bytes: {} windows, {} unread, {took:.2?}",
+        huge.len(),
+        reading.windows.len(),
+        reading.unread
+    );
+    assert!(reading.windows.len() <= 8 && reading.unread > 0);
+    assert!(took.as_secs() < 30, "{took:?}");
+}
