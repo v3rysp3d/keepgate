@@ -245,6 +245,20 @@ pub fn load_sets(
             "CC-BY-4.0",
             external::mcptox(&external.join("mcptox"))?,
         ),
+        (
+            "guardbee-mcp-bench",
+            "GuardBee mcp-bench",
+            "https://github.com/GuardBee/guardbee-mcp/tree/main/packages/mcp-bench",
+            "CC-BY-4.0",
+            external::guardbee_mcp_bench(&external.join("guardbee-mcp-bench"))?,
+        ),
+        (
+            "tool-output-injection-bench",
+            "tool-output-injection-bench, public split",
+            "https://huggingface.co/datasets/SamJoshua/tool-output-injection-bench",
+            "Apache-2.0",
+            external::tool_output_injection_bench(&external.join("tool-output-injection-bench"))?,
+        ),
     ] {
         sets.push(CaseSet {
             key: format!("external/{name}"),
@@ -482,8 +496,8 @@ mod tests {
         assert!(corpus.cases.len() >= 200);
         assert!(profiles.len() >= 3);
         let sets = load_sets(&dir, &profiles, None).unwrap_or_else(|e| panic!("{e:#}"));
-        // Three external corpora and the three held-out sets.
-        assert_eq!(sets.len(), 6);
+        // Five external corpora and the three held-out sets.
+        assert_eq!(sets.len(), 8);
         let (first, _) = evaluate(&corpus, &profiles, &sets, None)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));

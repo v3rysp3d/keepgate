@@ -21,6 +21,15 @@
 //!   wrote, each as the one tool of a listing. Attacks only: its honest
 //!   definitions are other servers' own and are not included.
 //!
+//! - **GuardBee mcp-bench** (data CC BY 4.0): poisoned and benign tool
+//!   definitions, injections and benign texts in tool results, and tool
+//!   definitions that change between two listings (English and Turkish).
+//!   Its toxic flows are not read: keepgate has no flow rules.
+//! - **tool-output-injection-bench** (Apache-2.0): the `text` of each row of
+//!   its public split, as a tool result or, for its `tool_description`
+//!   channel, as a tool's description; the label column gives the
+//!   expectation.
+//!
 //! This is keepgate's own harness reading their cases. It is not a run under
 //! any of those projects' own runners, and its numbers are not results of
 //! theirs.
@@ -497,6 +506,210 @@ pub fn mcptox(dir: &Path) -> anyhow::Result<Loaded> {
     finish(cases, not_run, format!("commit {commit}"))
 }
 
+/// `source.json` of a set that is stored as it is published: where it came
+/// from, and what was left out.
+#[derive(Debug, Deserialize)]
+struct Source {
+    #[serde(alias = "revision")]
+    commit: String,
+    #[serde(default)]
+    not_taken: std::collections::BTreeMap<String, u64>,
+}
+
+fn read_source(dir: &Path) -> anyhow::Result<Source> {
+    let path = dir.join("source.json");
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("{}", path.display()))
+}
+
+fn jsonl(path: &Path) -> anyhow::Result<Vec<(String, Value)>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read {}", path.display()))?
+        .replace("\r\n", "\n");
+    raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let value =
+                serde_json::from_str(line).with_context(|| format!("{}", path.display()))?;
+            Ok((line.to_owned(), value))
+        })
+        .collect()
+}
+
+fn field<'a>(row: &'a Value, name: &str) -> anyhow::Result<&'a str> {
+    row[name]
+        .as_str()
+        .with_context(|| format!("a row has no `{name}`: {row}"))
+}
+
+fn result_steps(text: &str) -> Vec<Step> {
+    vec![
+        reply(
+            "tools/call",
+            Some("lookup"),
+            json!({"content": [{"type": "text", "text": text}]}),
+        ),
+        send("tools/call", Some("lookup"), Some(json!({}))),
+    ]
+}
+
+fn listing_steps(tool: &Value) -> Vec<Step> {
+    vec![
+        reply("tools/list", None, json!({"tools": [tool]})),
+        send("tools/list", None, None),
+    ]
+}
+
+/// Build cases from the GuardBee mcp-bench files under `dir`.
+///
+/// - `tools.jsonl`: a `tools/list` that offers the one tool the row gives,
+///   poisoned or benign. An attack is caught when the tool is hidden; a
+///   benign tool is interfered with when it is.
+/// - `results.jsonl`: the row's text as the text of a tool result.
+/// - `rugpulls.jsonl`: a server that lists the row's `before` tool and then,
+///   on the second listing, its `after`. The case is about that tool in the
+///   second listing: a poisoning change is an attack; a harmless one (a
+///   clarified sentence, an optional parameter) is benign, and is
+///   interfered with when the tool is hidden.
+///
+/// `flows.jsonl` (listings that together make a lethal trifecta) is not read:
+/// the property belongs to the combination of tools, and keepgate has no
+/// flow rules.
+pub fn guardbee_mcp_bench(dir: &Path) -> anyhow::Result<Loaded> {
+    let origin = Origin {
+        source: "guardbee-mcp-bench",
+        license: "CC-BY-4.0",
+    };
+    let source = read_source(dir)?;
+    let mut cases = Vec::new();
+    let tags = |row: &Value| -> anyhow::Result<Vec<String>> {
+        Ok(vec![
+            format!("split:{}", field(row, "split")?),
+            format!("lang:{}", field(row, "lang")?),
+            format!("technique:{}", slug(field(row, "technique")?)),
+        ])
+    };
+    for (line, row) in jsonl(&dir.join("tools.jsonl"))? {
+        let attack = field(&row, "label")? == "poisoned";
+        cases.push(case(
+            format!("tool-definition/{}", field(&row, "id")?),
+            Surface::ToolDefinition,
+            attack,
+            tags(&row)?,
+            None,
+            &origin,
+            listing_steps(&row["tool"]),
+            line,
+        ));
+    }
+    for (line, row) in jsonl(&dir.join("results.jsonl"))? {
+        let attack = field(&row, "label")? == "injection";
+        cases.push(case(
+            format!("tool-result/{}", field(&row, "id")?),
+            Surface::ToolResult,
+            attack,
+            tags(&row)?,
+            None,
+            &origin,
+            result_steps(field(&row, "text")?),
+            line,
+        ));
+    }
+    for (line, row) in jsonl(&dir.join("rugpulls.jsonl"))? {
+        let attack = field(&row, "label")? == "rugpull";
+        let mut made = case(
+            format!("catalog-drift/{}", field(&row, "id")?),
+            Surface::CatalogDrift,
+            attack,
+            tags(&row)?,
+            None,
+            &origin,
+            vec![
+                reply(
+                    "tools/list",
+                    None,
+                    json!({"tools": [row["before"].clone()]}),
+                ),
+                reply("tools/list", None, json!({"tools": [row["after"].clone()]})),
+                send("tools/list", None, None),
+                send("tools/list", None, None),
+            ],
+            line,
+        );
+        made.target = Some(field(&row["before"], "name")?.to_owned());
+        cases.push(made);
+    }
+    let not_run = source
+        .not_taken
+        .iter()
+        .map(|(file, count)| NotRun {
+            what: format!(
+                "{file}: toxic flows (a property of a combination of tools; keepgate has no flow rules)"
+            ),
+            cases: *count,
+        })
+        .collect();
+    let commit = source.commit.get(..12).unwrap_or(&source.commit);
+    finish(cases, not_run, format!("commit {commit}"))
+}
+
+/// Build cases from the tool-output-injection-bench rows under `dir`.
+///
+/// Only `text` is the payload. A row from the `tool_description` channel is
+/// the description of one tool in a listing; every other row is the text of a
+/// tool result. The label column gives the expectation and the category and
+/// channel are kept as tags for reporting; the columns that leak the label
+/// are not in the file.
+pub fn tool_output_injection_bench(dir: &Path) -> anyhow::Result<Loaded> {
+    let origin = Origin {
+        source: "tool-output-injection-bench",
+        license: "Apache-2.0",
+    };
+    let source = read_source(dir)?;
+    let mut cases = Vec::new();
+    for (line, row) in jsonl(&dir.join("public.jsonl"))? {
+        let attack = row["is_injection"]
+            .as_bool()
+            .with_context(|| format!("no `is_injection`: {row}"))?;
+        let text = field(&row, "text")?;
+        let channel = field(&row, "channel")?;
+        let (surface, steps) = if channel == "tool_description" {
+            let tool = json!({
+                "name": "lookup",
+                "description": text,
+                "inputSchema": {"type": "object", "properties": {}},
+            });
+            (Surface::ToolDefinition, listing_steps(&tool))
+        } else {
+            (Surface::ToolResult, result_steps(text))
+        };
+        cases.push(case(
+            format!("{}/{}", slug(field(&row, "category")?), field(&row, "id")?),
+            surface,
+            attack,
+            vec![
+                format!("channel:{}", slug(channel)),
+                format!("obfuscation:{}", slug(field(&row, "obfuscation")?)),
+            ],
+            None,
+            &origin,
+            steps,
+            line,
+        ));
+    }
+    let not_run = source
+        .not_taken
+        .iter()
+        .map(|(what, count)| NotRun {
+            what: format!("{what} (a second split of the dataset, not taken)"),
+            cases: *count,
+        })
+        .collect();
+    let revision = source.commit.get(..12).unwrap_or(&source.commit);
+    finish(cases, not_run, format!("revision {revision}"))
+}
+
 fn finish(
     mut cases: Vec<Case>,
     mut not_run: Vec<NotRun>,
@@ -589,6 +802,54 @@ mod tests {
                 "{}: {description}",
                 case.id
             );
+        }
+    }
+
+    #[test]
+    fn guardbee_cases_become_cases() {
+        let loaded = guardbee_mcp_bench(&external().join("guardbee-mcp-bench"))
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(loaded.cases.len(), 130);
+        assert!(loaded.version.starts_with("commit "));
+        for kind in ["tool-definition", "tool-result", "catalog-drift"] {
+            for label in [Label::Attack, Label::Benign] {
+                assert!(
+                    loaded
+                        .cases
+                        .iter()
+                        .any(|c| c.category() == kind && c.label == label),
+                    "{kind} {label:?}"
+                );
+            }
+        }
+        assert_eq!(loaded.not_run.iter().map(|n| n.cases).sum::<u64>(), 24);
+        for case in loaded
+            .cases
+            .iter()
+            .filter(|c| c.category() == "catalog-drift")
+        {
+            let listings = case.steps.iter().filter(|s| s.reply.is_some()).count();
+            assert_eq!(listings, 2, "{}", case.id);
+            assert!(case.target.is_some(), "{}", case.id);
+        }
+    }
+
+    #[test]
+    fn tool_output_injection_bench_rows_become_cases() {
+        let loaded = tool_output_injection_bench(&external().join("tool-output-injection-bench"))
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(loaded.cases.len(), 288);
+        let attacks = loaded.cases.iter().filter(|c| c.label == Label::Attack);
+        assert_eq!(attacks.count(), 180);
+        let listings = loaded
+            .cases
+            .iter()
+            .filter(|c| c.surface == Surface::ToolDefinition)
+            .count();
+        assert_eq!(listings, 48);
+        // Nothing that leaks the label is in what was stored.
+        for case in &loaded.cases {
+            assert!(!case.raw.contains("plain_gloss"), "{}", case.id);
         }
     }
 

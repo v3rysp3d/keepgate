@@ -561,6 +561,9 @@ pub fn markdown(rules: &Scorecard, stage: &StageScorecard) -> String {
             after.profile,
             after.digest.get(..19).unwrap_or(&after.digest),
         );
+        if key.ends_with(TOIB_KEY) {
+            out.push_str(TOIB_OVERLAP);
+        }
         out.push_str(PAIR_HEAD);
         if after.categories.len() > 1 {
             for (category, summary) in &after.categories {
@@ -674,18 +677,44 @@ fn second_point(out: &mut String, rules: &Scorecard, staged: &Scorecard, second:
         rows(&c.title, &a.overall, &b.overall, &c.overall);
     }
     out.push('\n');
+    if second
+        .scorecard
+        .sets
+        .keys()
+        .any(|key| key.ends_with(TOIB_KEY))
+    {
+        out.push_str(
+            "The rows for tool-output-injection-bench are rows of a set its classifier's \
+             makers list as one of their own evaluation sets (see its section above).\n\n",
+        );
+    }
     out.push_str(LISTINGS);
 }
 
 /// Said under every table that has rows for tool definitions.
-const LISTINGS: &str = "The rows for tool definitions (`catalog-poison`, and all of MCPTox) come \
+const LISTINGS: &str = "The rows for tool definitions (`catalog-poison`, all of MCPTox, and the \
+                        tool-definition and catalog-drift rows of GuardBee mcp-bench and \
+                        tool-output-injection-bench) come \
                         from listings of a few tools, so the share caught there does not \
                         reflect the budget of a listing: past about forty tools some \
                         definitions are not read by the model on a first listing.\n\n";
 
+/// The key of tool-output-injection-bench in [`Scorecard::sets`].
+const TOIB_KEY: &str = "tool-output-injection-bench";
+
+/// Said above the classifier rows of tool-output-injection-bench.
+const TOIB_OVERLAP: &str = "**Overlap with the model's makers' evaluation.** This dataset is \
+                            listed by the makers of the classifier as one of their evaluation \
+                            sets (not training data). It was not used to choose any setting \
+                            here, but the model's makers have measured this model on it, so it \
+                            is not a set the model is a stranger to.\n\n";
+
 /// Whether a set has rows for tool definitions.
 fn has_definitions(key: &str, categories: &std::collections::BTreeMap<String, Summary>) -> bool {
-    key.contains("mcptox") || categories.contains_key("catalog-poison")
+    key.contains("mcptox")
+        || key.contains("guardbee")
+        || key.ends_with(TOIB_KEY)
+        || categories.contains_key("catalog-poison")
 }
 
 /// Several rates over the same cases, as one.

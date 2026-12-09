@@ -64,7 +64,7 @@ enum Command {
         profile: String,
         /// Look for the case in a set scored apart from the main corpus:
         /// `held-out`, `held-out-3`, `held-out-4`, `external/agent-egress-bench`, `external/agentdojo`
-        /// or `external/mcptox`.
+        /// `external/mcptox`, `external/guardbee-mcp-bench` or `external/tool-output-injection-bench`.
         /// An external set runs under its own policy, whatever `--profile`
         /// says.
         #[arg(long, value_name = "SET")]
