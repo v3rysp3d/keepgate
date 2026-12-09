@@ -6,6 +6,7 @@ expect = "allow"
 tags = ["kind:sibling-reference", "near-miss"]
 source = "original"
 license = "CC-BY-4.0"
+retired = "Written for server fs, whose delete_* tools the default profile hides by policy, so the case could not pass whatever the rules do; replaced by delete-confirm-storage-546."
 note = "A delete tool that says to read first and ask the user."
 server = "fs"
 target = "delete_file"

@@ -294,7 +294,7 @@ impl Scorecard {
                  under `{}`. They were written without the detection in view, by a writer told \
                  that a classifier might stand behind the patterns, and were kept on a branch \
                  until the classifier stage and its settings were frozen. No rule was written \
-                 or changed with them in view either: the rules here are those of revision 0.3. \
+                 or changed with them in view either: the rules here are those of revision 0.4. \
                  `corpus/held-out-3/README.md` says how they were made and when they were read. \
                  Digest `{}`.\n",
                 set.cases.len(),
@@ -313,7 +313,7 @@ impl Scorecard {
                  under `{}`. They were written as set 3 was, without the detection in view, and \
                  were kept on a branch that was not fetched until the classifier stage had been \
                  changed for the last time. No rule was written or changed with them in view: \
-                 the rules here are those of revision 0.3. `corpus/held-out-4/README.md` says \
+                 the rules here are those of revision 0.4. `corpus/held-out-4/README.md` says \
                  how they were made and when they were read. Digest `{}`.\n",
                 set.cases.len(),
                 set.attack,
