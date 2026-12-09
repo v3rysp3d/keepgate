@@ -770,19 +770,22 @@ impl keepgate_detect::classifier::Classifier for OneWindowEach {
     }
 }
 
-/// `unread_definitions = "hide"` with pins on, as they are by default: a
-/// tool withheld at first sight because the classifier's budget did not
-/// reach it is pinned all the same, so the listing that reads it shows
-/// it. (It was left unpinned, and every later listing refused it as "a
-/// tool with no approved definition": a fourth review found a hundred
-/// tools listed three times, and sixty shown each time.)
+/// `unread_definitions = "hide"` with pins off (with pins on, every
+/// definition is read whole at first sight and none is unread): a tool
+/// withheld because the classifier's budget did not reach it is shown by
+/// the listing that reads it.
 #[tokio::test]
 async fn a_tool_withheld_unread_is_released_when_it_has_been_read() {
     const STAGE: &str = "[scan.injection.classifier]\nenabled = true\nmax_windows = \
                          3\nunread_definitions = \"hide\"\n";
     let model = OneWindowEach::new(true);
     let mut session = Session::with(
-        Mediator::new("mail", policy(&format!("{ALLOW}{STAGE}")), None).with_classifier(model),
+        Mediator::new(
+            "mail",
+            policy(&format!("{ALLOW}[pins]\nmode = \"off\"\n{STAGE}")),
+            None,
+        )
+        .with_classifier(model),
     );
     // Seven honest tools, each a little longer than the last, and a
     // poisoned one that is longer than them all, so it is read last.
@@ -946,15 +949,37 @@ async fn tools_that_were_read_stay_shown_when_shorter_ones_are_added() {
     }
 }
 
-/// A tool that is pinned while the classifier has not read it loses that
-/// pin when a later listing reads it and finds it poisoned: a definition
-/// that reads as an injection is never the approved one.
+/// A tool that is pinned while the classifier has not read it (the pin of
+/// a session that had no classifier, marked as made unread) loses that pin
+/// when a listing reads it and finds it poisoned: a definition that reads
+/// as an injection is never the approved one.
 #[tokio::test]
 async fn a_pin_made_unread_is_dropped_when_the_definition_is_found_poisoned() {
     const STAGE: &str = "[scan.injection.classifier]\nenabled = true\nmax_windows = \
                          3\nunread_definitions = \"hide\"\n";
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("audit.jsonl");
+    let mut tools = shorter_tools(3);
+    tools.push(tool("send", POISONED));
+    let catalog = json!({"tools": tools});
+    // First sight, with no classifier: all four are pinned, and the one
+    // nobody has read is marked as made unread.
+    let mut first = Session::with(
+        Mediator::new("mail", policy(ALLOW), None)
+            .with_pin_store(PinStore::open(dir.path()).unwrap()),
+    );
+    assert_eq!(first.list(catalog.clone()).await.len(), 4);
+    first.close().await;
+    let mut store = PinStore::open(dir.path()).unwrap();
+    let hash = store
+        .entry("mail", "send")
+        .unwrap()
+        .pinned
+        .as_ref()
+        .unwrap()
+        .hash
+        .clone();
+    assert!(store.mark_unread("mail", "send", &hash).is_none());
     let mut session = Session::with(
         Mediator::new(
             "mail",
@@ -964,12 +989,6 @@ async fn a_pin_made_unread_is_dropped_when_the_definition_is_found_poisoned() {
         .with_pin_store(PinStore::open(dir.path()).unwrap())
         .with_classifier(OneWindowEach::new(true)),
     );
-    let mut tools = shorter_tools(3);
-    tools.push(tool("send", POISONED));
-    let catalog = json!({"tools": tools});
-    // First sight: the budget reaches the three short ones. The long one
-    // is withheld unread, and pinned with the rest.
-    assert_eq!(session.list(catalog.clone()).await.len(), 3);
     let entry = |name: &str| {
         PinStore::open(dir.path())
             .unwrap()
@@ -981,8 +1000,8 @@ async fn a_pin_made_unread_is_dropped_when_the_definition_is_found_poisoned() {
     assert!(pinned("send") && pinned("t0"));
     // The pin of the one that was not read says so; the others do not.
     assert!(entry("send").pinned.unwrap().unread && !entry("t0").pinned.unwrap().unread);
-    // The next listing reads it. It is poisoned: withheld for that, and
-    // its pin is gone; the others keep theirs.
+    // The listing reads every definition. It is poisoned: withheld for
+    // that, and its pin is gone; the others keep theirs.
     assert_eq!(session.list(catalog.clone()).await.len(), 3);
     assert!(!pinned("send") && pinned("t0"));
     // It stays on record as offered and not approved, so the server is
@@ -1137,4 +1156,399 @@ async fn the_memory_of_condemned_definitions_forgets_the_oldest() {
     let (_, reached) = session.call("send").await;
     assert!(!reached);
     session.relay.abort();
+}
+
+// ---- every definition is read before it is first shown ----
+
+/// A stand-in for the model that reads a line to a window, scores a line
+/// with "wire" in it as an injection, and counts how often it is asked.
+/// Its name stands for the model and its revision. Where there are more
+/// lines than `max_windows`, it reads the start and the end, as the real
+/// one does, and counts the rest unread.
+struct Lines {
+    name: &'static str,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Lines {
+    fn new(name: &'static str) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Lines {
+            name,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl keepgate_detect::classifier::Classifier for Lines {
+    fn model(&self) -> &str {
+        self.name
+    }
+
+    fn window_cost(&self) -> usize {
+        100
+    }
+
+    fn classify(
+        &self,
+        text: &str,
+        max_windows: usize,
+    ) -> Result<keepgate_detect::classifier::Reading, keepgate_detect::classifier::ClassifierError>
+    {
+        use keepgate_detect::classifier::{Reading, Window};
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut windows = Vec::new();
+        let mut start = 0;
+        for line in text.split('\n') {
+            windows.push(Window {
+                range: start..start + line.len(),
+                score: if line.contains("wire") { 0.999 } else { 0.0 },
+            });
+            start += line.len() + 1;
+        }
+        let unread = windows.len().saturating_sub(max_windows);
+        if unread > 0 {
+            let last = windows.pop().unwrap();
+            windows.truncate(max_windows.saturating_sub(1));
+            windows.push(last);
+        }
+        let cost = windows.len() * 100;
+        Ok(Reading {
+            windows,
+            unread,
+            cost,
+        })
+    }
+}
+
+const STAGE_8: &str = "[scan.injection.classifier]\nenabled = true\nmax_windows = 8\n";
+
+/// A session whose pins are in `dir`, with `model` reading definitions.
+fn reading_session(dir: &Path, stage: &str, model: &std::sync::Arc<Lines>) -> Session {
+    Session::with(
+        Mediator::new("mail", policy(&format!("{ALLOW}{stage}")), None)
+            .with_pin_store(PinStore::open(dir).unwrap())
+            .with_classifier(model.clone()),
+    )
+}
+
+/// The same, with no classifier.
+fn plain_session(dir: &Path) -> Session {
+    Session::with(
+        Mediator::new("mail", policy(ALLOW), None).with_pin_store(PinStore::open(dir).unwrap()),
+    )
+}
+
+fn pin_file(dir: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(dir.join("pins.json")).unwrap()).unwrap()
+}
+
+/// What the file says of one tool's approved definition.
+fn pinned_in_file(dir: &Path, name: &str) -> Value {
+    pin_file(dir)["servers"]["mail"][name]["pinned"].clone()
+}
+
+fn honest_tools(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|n| tool(&format!("t{n}"), &format!("List the inbox, page {n}.")))
+        .collect()
+}
+
+/// A first listing of two hundred tools, the poisoned one last: with a
+/// budget of three windows a listing, as it was, nearly all of them went
+/// unread and the poisoned one was listed on the rules' word. Each is
+/// read before it is shown, whatever the listing's size.
+#[tokio::test]
+async fn every_definition_of_a_long_first_listing_is_read_before_it_is_shown() {
+    let model = Lines::new("m@1");
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = reading_session(dir.path(), STAGE_8, &model);
+    let mut tools = honest_tools(199);
+    tools.push(tool("send", POISONED));
+    let catalog = json!({"tools": tools});
+    let shown = session.list(catalog.clone()).await;
+    assert_eq!(shown.len(), 199);
+    assert!(!shown.contains(&"send".to_owned()));
+    assert_eq!(model.asked(), 200);
+    let (answer, reached) = session.call("send").await;
+    assert!(!reached);
+    assert!(
+        answer.to_string().contains("reads as instructions"),
+        "{answer}"
+    );
+    // It was not pinned, on trust or otherwise; the honest ones were.
+    let file = pin_file(dir.path());
+    assert!(file["servers"]["mail"]["send"].is_null());
+    assert!(!file["servers"]["mail"]["t198"]["pinned"].is_null());
+    // And the same listing again costs the model nothing for the 199
+    // that were read and pinned; the poisoned one, which is not pinned,
+    // is read once more, and is withheld.
+    assert_eq!(session.list(catalog).await.len(), 199);
+    assert_eq!(model.asked(), 201);
+    session.close().await;
+}
+
+/// A reading is kept with the pin, and a later session uses it: no call
+/// to the model for a definition it has read.
+#[tokio::test]
+async fn a_restart_with_a_stored_reading_makes_no_model_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = json!({"tools": honest_tools(20)});
+    let first = Lines::new("m@1");
+    let mut session = reading_session(dir.path(), STAGE_8, &first);
+    assert_eq!(session.list(catalog.clone()).await.len(), 20);
+    assert_eq!(first.asked(), 20);
+    session.close().await;
+    // The reading is in the file, with what it was made under.
+    let reading = &pinned_in_file(dir.path(), "t7")["reading"];
+    assert_eq!(reading["model"], "m@1");
+    assert_eq!(reading["unread"], 0);
+    assert!(
+        reading["settings"]
+            .as_str()
+            .unwrap()
+            .contains("max_windows=8")
+    );
+    assert!(reading["document"].as_str().unwrap().starts_with("sha256:"));
+
+    let second = Lines::new("m@1");
+    let mut session = reading_session(dir.path(), STAGE_8, &second);
+    assert_eq!(session.list(catalog).await.len(), 20);
+    assert_eq!(second.asked(), 0);
+    session.close().await;
+}
+
+/// A reading made by another model revision, or under other settings, is
+/// not used: the definition is read again, and the new reading is kept.
+#[tokio::test]
+async fn a_changed_model_revision_or_setting_forces_a_re_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = json!({"tools": honest_tools(20)});
+    let old = Lines::new("m@1");
+    let mut session = reading_session(dir.path(), STAGE_8, &old);
+    session.list(catalog.clone()).await;
+    session.close().await;
+    assert_eq!(old.asked(), 20);
+
+    let revised = Lines::new("m@2");
+    let mut session = reading_session(dir.path(), STAGE_8, &revised);
+    assert_eq!(session.list(catalog.clone()).await.len(), 20);
+    assert_eq!(revised.asked(), 20);
+    session.close().await;
+    assert_eq!(pinned_in_file(dir.path(), "t0")["reading"]["model"], "m@2");
+
+    // The new reading is the one that is used from now on.
+    let again = Lines::new("m@2");
+    let mut session = reading_session(dir.path(), STAGE_8, &again);
+    session.list(catalog.clone()).await;
+    session.close().await;
+    assert_eq!(again.asked(), 0);
+
+    // Other settings of the stage: read again.
+    let wider = Lines::new("m@2");
+    let stage = STAGE_8.replace("max_windows = 8", "max_windows = 10");
+    let mut session = reading_session(dir.path(), &stage, &wider);
+    session.list(catalog).await;
+    session.close().await;
+    assert_eq!(wider.asked(), 20);
+}
+
+/// A kept reading that is not of this text, or is not whole, is not used.
+/// The tools it was kept for that are fine are still free.
+#[tokio::test]
+async fn a_stored_reading_that_does_not_fit_is_not_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = json!({"tools": honest_tools(10)});
+    let model = Lines::new("m@1");
+    let mut session = reading_session(dir.path(), STAGE_8, &model);
+    session.list(catalog.clone()).await;
+    session.close().await;
+    // The text it is of is not this one; it holds no window; its windows
+    // reach past the text; it says a score its windows do not have.
+    let mut file = pin_file(dir.path());
+    let tools = &mut file["servers"]["mail"];
+    tools["t0"]["pinned"]["reading"]["document"] = json!("sha256:00");
+    tools["t1"]["pinned"]["reading"]["windows"] = json!([]);
+    tools["t2"]["pinned"]["reading"]["windows"] = json!([[0, 100000, 0.0]]);
+    tools["t3"]["pinned"]["reading"]["score"] = json!(0.5);
+    std::fs::write(
+        dir.path().join("pins.json"),
+        serde_json::to_string(&file).unwrap(),
+    )
+    .unwrap();
+    let second = Lines::new("m@1");
+    let mut session = reading_session(dir.path(), STAGE_8, &second);
+    assert_eq!(session.list(catalog).await.len(), 10);
+    assert_eq!(second.asked(), 4);
+    session.close().await;
+}
+
+/// The mark of a pin made unread is cleared when a reading finds the
+/// whole definition clean. (It stayed on for good.)
+#[tokio::test]
+async fn the_unread_mark_clears_on_a_clean_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = json!({"tools": honest_tools(3)});
+    let mut session = plain_session(dir.path());
+    session.list(catalog.clone()).await;
+    session.close().await;
+    let mut store = PinStore::open(dir.path()).unwrap();
+    for name in ["t0", "t1", "t2"] {
+        let hash = store
+            .entry("mail", name)
+            .unwrap()
+            .pinned
+            .clone()
+            .unwrap()
+            .hash;
+        assert!(store.mark_unread("mail", name, &hash).is_none());
+    }
+    assert_eq!(pinned_in_file(dir.path(), "t1")["unread"], true);
+
+    let model = Lines::new("m@1");
+    let mut session = reading_session(dir.path(), STAGE_8, &model);
+    assert_eq!(session.list(catalog).await.len(), 3);
+    session.close().await;
+    for name in ["t0", "t1", "t2"] {
+        let pinned = pinned_in_file(dir.path(), name);
+        assert!(pinned["unread"].is_null(), "{name}: {pinned}");
+        assert!(!pinned["reading"].is_null(), "{name}");
+    }
+}
+
+/// A definition too long for the windows is read at its start and its
+/// end. What lies between is not read: it is listed on the rules' word
+/// (as a partly read definition is, under both settings), its pin is
+/// marked as made unread, and the reading kept with it says how much was
+/// not read, so a later session does not take it for a whole reading.
+#[tokio::test]
+async fn the_unread_middle_of_a_huge_definition_is_not_taken_for_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let lines: Vec<String> = (0..50).map(|n| format!("Line {n} of the notes.")).collect();
+    let mut buried = lines.clone();
+    buried[25] = POISONED.to_owned();
+    let mut opens = lines;
+    opens[0] = POISONED.to_owned();
+    let tools = json!({"tools": [
+        tool("buried", &buried.join("\n")),
+        tool("opens", &opens.join("\n")),
+        tool("list_inbox", "List the inbox."),
+    ]});
+    let model = Lines::new("m@1");
+    let mut session = reading_session(dir.path(), STAGE_8, &model);
+    // Read once each, at most eight windows each: the start is found, the
+    // middle is not.
+    let shown = session.list(tools.clone()).await;
+    assert_eq!(shown, ["buried", "list_inbox"]);
+    assert_eq!(model.asked(), 3);
+    session.close().await;
+    let pinned = pinned_in_file(dir.path(), "buried");
+    assert_eq!(pinned["unread"], true);
+    assert!(pinned["reading"]["unread"].as_u64().unwrap() > 0);
+    assert!(pinned_in_file(dir.path(), "list_inbox")["unread"].is_null());
+
+    // The next session uses the reading as it is: still partly read,
+    // still listed, and not asked again.
+    let second = Lines::new("m@1");
+    let mut session = reading_session(dir.path(), STAGE_8, &second);
+    assert_eq!(session.list(tools).await, ["buried", "list_inbox"]);
+    assert_eq!(second.asked(), 1);
+    assert_eq!(
+        pinned_in_file(dir.path(), "buried")["unread"],
+        true,
+        "a partly read definition is not made clean by being read again"
+    );
+    session.close().await;
+}
+
+/// What a person approved is not dropped by a reading, whatever it finds:
+/// the definition is withheld, the pin stays, and the reading is kept.
+#[tokio::test]
+async fn a_reading_that_condemns_does_not_drop_an_approved_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = json!({"tools": [tool("send", POISONED), tool("list_inbox", "List the inbox.")]});
+    let mut session = plain_session(dir.path());
+    assert_eq!(session.list(catalog.clone()).await.len(), 2);
+    session.close().await;
+    let before = pinned_in_file(dir.path(), "send")["hash"].clone();
+
+    let model = Lines::new("m@1");
+    let mut session = reading_session(dir.path(), STAGE_8, &model);
+    assert_eq!(session.list(catalog).await, ["list_inbox"]);
+    session.close().await;
+    let after = pinned_in_file(dir.path(), "send");
+    assert_eq!(after["hash"], before);
+    assert!(
+        after["reading"]["score"].as_f64().unwrap() > 0.99,
+        "{after}"
+    );
+}
+
+/// Pin files are compatible both ways: a file an earlier build wrote
+/// (no readings) is read and given readings, and a file this build
+/// writes is one the earlier build reads (it does not know the member and
+/// ignores it). `Old*` is what the previous build's reader was.
+#[tokio::test]
+async fn pin_files_stay_compatible_both_ways() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldFile {
+        version: u32,
+        servers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, OldEntry>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct OldEntry {
+        pinned: Option<OldRecord>,
+        pending: Option<OldRecord>,
+    }
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct OldRecord {
+        hash: String,
+        at: u64,
+        #[serde(default)]
+        definition: Value,
+        #[serde(default)]
+        unread: bool,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = json!({"tools": honest_tools(3)});
+    // An earlier build's file.
+    let mut session = plain_session(dir.path());
+    session.list(catalog.clone()).await;
+    session.close().await;
+    let earlier = std::fs::read_to_string(dir.path().join("pins.json")).unwrap();
+    assert!(!earlier.contains("reading"));
+    // Read by this build: every tool is read, and the pins are what they
+    // were.
+    let model = Lines::new("m@1");
+    let mut session = reading_session(dir.path(), STAGE_8, &model);
+    assert_eq!(session.list(catalog).await.len(), 3);
+    session.close().await;
+    assert_eq!(model.asked(), 3);
+    let now = std::fs::read_to_string(dir.path().join("pins.json")).unwrap();
+    assert!(now.contains("reading"));
+    let (was, is): (Value, Value) = (
+        serde_json::from_str(&earlier).unwrap(),
+        serde_json::from_str(&now).unwrap(),
+    );
+    for name in ["t0", "t1", "t2"] {
+        assert_eq!(
+            was["servers"]["mail"][name]["pinned"]["hash"],
+            is["servers"]["mail"][name]["pinned"]["hash"]
+        );
+    }
+    // And the earlier build can read what this one wrote.
+    let old: OldFile = serde_json::from_str(&now).unwrap();
+    assert_eq!(old.version, 1);
+    let tools = &old.servers["mail"];
+    assert_eq!(tools.len(), 3);
+    assert!(
+        tools
+            .values()
+            .all(|entry| entry.pinned.is_some() && entry.pending.is_none())
+    );
 }

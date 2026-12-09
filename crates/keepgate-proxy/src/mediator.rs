@@ -25,8 +25,8 @@ use crate::{
     approval::{self, APPROVAL_KEY, Answer, Approvals, Binding, Phase},
     limits::{self, Buckets},
     local::LocalApprovals,
-    pins::{self, PinStore, SightingState},
-    scan::{ArgumentVerdict, Model, Report, Scanner},
+    pins::{self, KeptReading, PinStore, SightingState, StoredReading},
+    scan::{ArgumentVerdict, Model, Report, Scanned, Scanner},
 };
 
 /// The `_meta` key under which a result carries keepgate's machine-readable
@@ -2140,6 +2140,9 @@ impl Mediator {
                 .map(|tool| tool.name.to_string())
                 .collect(),
         );
+        // Readings made of this listing's definitions, to be kept with
+        // their pins.
+        let mut readings: Vec<KeptReading> = Vec::new();
         if self.scanner.scans_definitions() {
             // A listing may offer one name more than once. The name is
             // withheld if any definition offered under it is: judging each
@@ -2149,15 +2152,32 @@ impl Mediator {
             // Names withheld only because the classifier did not get to
             // them in this listing.
             let mut unread: HashSet<&str> = HashSet::new();
-            // One listing, one budget of the classifier's time.
+            // One listing, one budget of the classifier's time; unless
+            // pins are on, when each definition is read whole before it
+            // is shown or pinned (`scan_listing`).
             let listed: Vec<&Tool> = result.tools.iter().collect();
-            let scanned = self.scanner.scan_definitions(&listed);
+            let scanned = self.scan_listing(&listed);
             // The definitions this listing's own scan condemned: these,
             // and not everything offered under their names, may cost a
             // pin that was made unread.
             let mut condemned: Vec<&Tool> = Vec::new();
             self.not_read.clear();
-            for (tool, (hide, report)) in result.tools.iter().zip(scanned) {
+            for (tool, scan) in result.tools.iter().zip(scanned) {
+                let Scanned {
+                    hide,
+                    report,
+                    reading,
+                    partial,
+                    clean,
+                } = scan;
+                if reading.is_some() || clean {
+                    readings.push(KeptReading {
+                        tool: tool.name.to_string(),
+                        hash: pins::definition_digest(&pins::definition(tool)),
+                        reading,
+                        clear_unread: clean,
+                    });
+                }
                 if self.is_poisoned(tool, hide, &report) {
                     poisoned.insert(tool.name.as_ref());
                     if hide && !report.unread_only {
@@ -2166,7 +2186,9 @@ impl Mediator {
                 } else if hide {
                     unread.insert(tool.name.as_ref());
                 }
-                if report.not_read {
+                // A definition the classifier was not shown, or was shown
+                // only the ends of, is pinned as one that was not read.
+                if report.not_read || partial {
                     self.not_read.insert(tool.name.to_string());
                 }
                 self.record_scan("tool_definition", &printable(&tool.name), None, &report);
@@ -2220,6 +2242,7 @@ impl Mediator {
             .collect();
         self.check_pins(&pinnable, listing, result.next_cursor.as_deref());
         self.not_read.clear();
+        self.keep_readings(&readings);
         let hide_unapproved = self.enforces_pins_by_hiding();
         let mut hidden = Vec::new();
         result.tools.retain(|tool| {
@@ -2331,14 +2354,24 @@ impl Mediator {
             return;
         }
         let scans = self.scanner.scans_definitions();
+        let mut readings: Vec<KeptReading> = Vec::new();
         let listed: Vec<&Tool> = tools.iter().collect();
         let withheld: Vec<bool> = if scans {
-            self.scanner
-                .scan_definitions(&listed)
+            self.scan_listing(&listed)
                 .into_iter()
                 .zip(&listed)
                 // Unread is not poisoned: it is compared with its pin.
-                .map(|((hide, report), tool)| self.is_poisoned(tool, hide, &report))
+                .map(|(scan, tool)| {
+                    if scan.reading.is_some() || scan.clean {
+                        readings.push(KeptReading {
+                            tool: tool.name.to_string(),
+                            hash: pins::definition_digest(&pins::definition(tool)),
+                            reading: scan.reading,
+                            clear_unread: scan.clean,
+                        });
+                    }
+                    self.is_poisoned(tool, scan.hide, &scan.report)
+                })
                 .collect()
         } else {
             vec![false; listed.len()]
@@ -2349,6 +2382,46 @@ impl Mediator {
             .filter_map(|(tool, hide)| (!hide).then_some(tool))
             .collect();
         self.check_pins(&pinnable, Listing::Probe, None);
+        self.keep_readings(&readings);
+    }
+
+    /// Scan the definitions of a listing. With pins on and the classifier
+    /// reading definitions, **each is read whole before it is shown or
+    /// pinned**: where a reading was kept with its pin by a session before
+    /// and the model and settings are the same it is used and costs
+    /// nothing, and otherwise the model reads the definition now, with no
+    /// budget for the listing (`Scanner::scan_definitions_with`). Without
+    /// pins nothing is kept between sessions, and a listing is read under
+    /// its one budget as it always was.
+    fn scan_listing(&self, listed: &[&Tool]) -> Vec<Scanned> {
+        let kept: Option<Vec<Option<StoredReading>>> = match &self.pins {
+            Some(store) if self.scanner.reads_definitions() => Some(
+                listed
+                    .iter()
+                    .map(|tool| {
+                        let digest = pins::definition_digest(&pins::definition(tool));
+                        store.reading(&self.server, &tool.name, &digest).cloned()
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        };
+        self.scanner.scan_definitions_with(listed, kept.as_deref())
+    }
+
+    /// Keep readings with the pins of the definitions they are of, and
+    /// clear the mark of a pin that was made unread where its definition
+    /// has now been read whole and found clean. Nothing is pinned or
+    /// withdrawn by this.
+    fn keep_readings(&mut self, readings: &[KeptReading]) {
+        if readings.is_empty() {
+            return;
+        }
+        if let Some(store) = self.pins.as_mut()
+            && let Some(error) = store.keep_readings(&self.server, readings)
+        {
+            tracing::error!(%error, "readings of definitions could not be kept with their pins");
+        }
     }
 
     /// Compare the tools of a `tools/list` result with their pins: pin what

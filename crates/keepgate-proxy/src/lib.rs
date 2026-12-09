@@ -50,8 +50,9 @@ pub use approval::printable;
 pub use local::{LocalAnswer, LocalApprovals, LocalError, PendingApproval};
 pub use mediator::{CatalogPins, DECISION_META_KEY, Mediator, pin_catalog};
 pub use pins::{
-    Approved, MAX_TOOLS_PER_SERVER, PINS_FILE, PinEntry, PinError, PinStore, Recorded, Sighting,
-    SightingState, definition, definition_digest, describe_change,
+    Approved, MAX_KEPT_WINDOWS, MAX_TOOLS_PER_SERVER, PINS_FILE, PinEntry, PinError, PinStore,
+    Recorded, Sighting, SightingState, StoredReading, definition, definition_digest,
+    describe_change,
 };
 pub use probe::{ProbeError, list_server_tools};
 pub use relay::{ClosedBy, Relay, RelayError};

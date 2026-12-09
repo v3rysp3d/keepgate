@@ -133,6 +133,41 @@ pub struct Recorded {
     /// definition a person approved.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+    /// What the classifier made of this definition, when it has read it.
+    /// Old files have none, and a build that does not know the member
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<StoredReading>,
+}
+
+/// Most windows of one reading that are kept in the file. A reading with
+/// more is made again in each session: what the file holds is bounded
+/// whatever `max_windows` a policy sets.
+pub const MAX_KEPT_WINDOWS: usize = 16;
+
+/// What the classifier made of one definition, kept with its pin so that a
+/// later session does not read it again.
+///
+/// It says what it was made of and under: a reading is used again only
+/// where the model, the stage's settings and the exact text the model was
+/// given are the same, and is otherwise made afresh. The definition's own
+/// digest is the key it is stored under (it lives in the [`Recorded`] of
+/// that digest).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredReading {
+    /// The model, with its revision, as the classifier names itself.
+    pub model: String,
+    /// The settings of the stage the reading depends on.
+    pub settings: String,
+    /// `sha256:<hex>` of the text the model was given.
+    pub document: String,
+    /// The score of the worst window.
+    pub score: f32,
+    /// Windows the reading left unread. A reading that left some is kept
+    /// as one that did: it is never a whole one.
+    pub unread: usize,
+    /// The windows read, as `[start, end, score]`.
+    pub windows: Vec<(usize, usize, f32)>,
 }
 
 /// What is known about one tool.
@@ -235,6 +270,21 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// A reading to keep with the record of one definition
+/// ([`PinStore::keep_readings`]).
+#[derive(Debug, Clone)]
+pub struct KeptReading {
+    /// The tool's name.
+    pub tool: String,
+    /// The digest of the definition that was read.
+    pub hash: String,
+    /// The reading, if there is one to keep.
+    pub reading: Option<StoredReading>,
+    /// Whether the definition was read whole and found clean, which clears
+    /// the mark of a pin that was made while it was unread.
+    pub clear_unread: bool,
 }
 
 /// What a listing showed about one tool, compared with its pin.
@@ -449,6 +499,7 @@ impl PinStore {
                     at: now,
                     definition: kept(definition, kept_bytes),
                     unread: false,
+                    reading: None,
                 };
                 let state = match entries.get_mut(name) {
                     None if full => SightingState::New { first_time: true },
@@ -611,6 +662,54 @@ impl PinStore {
                 .and_then(|entry| entry.pinned.as_mut())
                 .filter(|pinned| pinned.hash == hash && !pinned.unread);
             let altered = pinned.map(|pinned| pinned.unread = true).is_some();
+            ((), altered)
+        })
+        .1
+    }
+
+    /// The reading kept with the record of `tool` whose digest is `hash`,
+    /// whether that is the approved definition or one waiting.
+    pub fn reading(&self, server: &str, tool: &str, hash: &str) -> Option<&StoredReading> {
+        let entry = self.entry(server, tool)?;
+        [&entry.pinned, &entry.pending]
+            .into_iter()
+            .flatten()
+            .find(|record| record.hash == hash)
+            .and_then(|record| record.reading.as_ref())
+    }
+
+    /// Keep readings with the records of the definitions they are of, and
+    /// clear the mark of a pin made unread where a reading has since read
+    /// the whole definition and found it clean. Only a record of exactly
+    /// the digest named is touched; nothing is created, and no pin is
+    /// withdrawn or changed otherwise.
+    pub fn keep_readings(&mut self, server: &str, kept: &[KeptReading]) -> Option<PinError> {
+        self.update(|file| {
+            let mut altered = false;
+            let Some(entries) = file.servers.get_mut(server) else {
+                return ((), false);
+            };
+            for item in kept {
+                let Some(entry) = entries.get_mut(&item.tool) else {
+                    continue;
+                };
+                for record in [&mut entry.pinned, &mut entry.pending]
+                    .into_iter()
+                    .flatten()
+                    .filter(|record| record.hash == item.hash)
+                {
+                    if let Some(reading) = &item.reading
+                        && record.reading.as_ref() != Some(reading)
+                    {
+                        record.reading = Some(reading.clone());
+                        altered = true;
+                    }
+                    if item.clear_unread && record.unread {
+                        record.unread = false;
+                        altered = true;
+                    }
+                }
+            }
             ((), altered)
         })
         .1

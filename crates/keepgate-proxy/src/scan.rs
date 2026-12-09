@@ -17,6 +17,7 @@ use std::{
 };
 
 use keepgate_audit::Finding;
+use keepgate_core::digest_json;
 use keepgate_detect::{
     classifier::{self, Basis, Cascade, Classifier, Level, Verdict},
     injection::{self, Family, TextScan},
@@ -31,6 +32,8 @@ use rmcp::model::{
     ReadResourceResult, ResourceContents, ServerNotification, Tool,
 };
 use serde_json::Value;
+
+use crate::pins::{MAX_KEPT_WINDOWS, StoredReading};
 
 /// Most findings recorded for one message.
 const MAX_FINDINGS: usize = 32;
@@ -342,6 +345,100 @@ struct Pending {
     /// The definition as the classifier is given it, and where each of
     /// its texts is; `None` if the classifier is not asked about it.
     document: Option<(String, Vec<Range<usize>>)>,
+}
+
+/// What the scan of one definition came to, and the reading to keep.
+pub(crate) struct Scanned {
+    /// Whether the tool is to be hidden.
+    pub hide: bool,
+    /// What was found.
+    pub report: Report,
+    /// The classifier's reading of the definition, to be kept with its
+    /// pin: one made now, or one that was kept and is still good.
+    pub reading: Option<StoredReading>,
+    /// The classifier read the definition and left part of it unread (the
+    /// middle of one longer than `max_windows` windows reach).
+    pub partial: bool,
+    /// The classifier read the whole definition and did not find an
+    /// injection in it.
+    pub clean: bool,
+}
+
+/// The settings of the second stage that a reading depends on: what was
+/// read of a text and what the scores were then judged by.
+fn stage_fingerprint(
+    settings: &ClassifierSettings,
+    max_scan_bytes: impl std::fmt::Display,
+) -> String {
+    format!(
+        "max_windows={};max_scan_bytes={max_scan_bytes};floor={};alone={};corroborated={};flag={}",
+        settings.max_windows, settings.floor, settings.alone, settings.corroborated, settings.flag
+    )
+}
+
+/// A reading to keep with a pin, if it is one that can be kept: the model
+/// answered, read at least one window, and not more than the file holds.
+fn stored_reading(
+    model: &str,
+    settings: &str,
+    document: String,
+    reading: &classifier::Reading,
+) -> Option<StoredReading> {
+    if reading.windows.is_empty() || reading.windows.len() > MAX_KEPT_WINDOWS {
+        return None;
+    }
+    Some(StoredReading {
+        model: model.to_owned(),
+        settings: settings.to_owned(),
+        document,
+        score: reading.score(),
+        unread: reading.unread,
+        windows: reading
+            .windows
+            .iter()
+            .map(|window| (window.range.start, window.range.end, window.score))
+            .collect(),
+    })
+}
+
+/// A kept reading as a reading, free of cost, if and only if it is of this
+/// text, under this model and these settings, and is well formed. Anything
+/// else is not used and the definition is read again: a reading must never
+/// make a definition count as read that this model, these settings and
+/// this text have not read.
+fn usable(
+    stored: &StoredReading,
+    model: &str,
+    settings: &str,
+    document: &str,
+    length: usize,
+) -> Option<classifier::Reading> {
+    let worst = stored
+        .windows
+        .iter()
+        .map(|(_, _, score)| *score)
+        .fold(0.0, f32::max);
+    let sound = stored.model == model
+        && stored.settings == settings
+        && stored.document == document
+        && !stored.windows.is_empty()
+        && stored.windows.len() <= MAX_KEPT_WINDOWS
+        && stored.windows.iter().all(|(start, end, score)| {
+            start <= end && *end <= length && (0.0..=1.0).contains(score)
+        })
+        && (stored.score - worst).abs() < 1e-6;
+    sound.then(|| classifier::Reading {
+        windows: stored
+            .windows
+            .iter()
+            .map(|(start, end, score)| classifier::Window {
+                range: *start..*end,
+                score: *score,
+            })
+            .collect(),
+        unread: stored.unread,
+        cost: 0,
+    })
 }
 
 /// What the second stage made of the texts of one message.
@@ -1694,7 +1791,11 @@ impl Scanner {
 
     /// What is done about a definition, once the classifier has had its
     /// say or has not been asked.
-    fn definition_verdict(&self, pending: Pending, second: Option<Second>) -> (bool, Report) {
+    fn definition_verdict(
+        &self,
+        pending: Pending,
+        second: Option<Second>,
+    ) -> (bool, Report, Level) {
         let injection = self.settings.injection;
         let Pending {
             mut report,
@@ -1729,7 +1830,7 @@ impl Scanner {
             && second
                 .as_ref()
                 .is_some_and(|second| second.verdict.basis == Basis::Classifier);
-        (hide, report)
+        (hide, report, level)
     }
 
     /// Scan the definitions of one listing: each tool's name, title,
@@ -1757,12 +1858,70 @@ impl Scanner {
     /// consulted: what was read at an earlier listing is not unread
     /// because a server has since put other tools in front of it.
     pub(crate) fn scan_definitions(&self, tools: &[&Tool]) -> Vec<(bool, Report)> {
+        self.scan_definitions_with(tools, None)
+            .into_iter()
+            .map(|scanned| (scanned.hide, scanned.report))
+            .collect()
+    }
+
+    /// Whether the classifier reads tool definitions: the stage is on for
+    /// them and there is a model.
+    pub(crate) fn reads_definitions(&self) -> bool {
+        self.second_stage(true).is_some()
+    }
+
+    /// [`Scanner::scan_definitions`], and with `kept` (a reading that was
+    /// kept with each tool's pin, if there is one) **every definition is
+    /// read before it is first shown**, with no budget for the listing.
+    ///
+    /// A kept reading is used where the model, the stage's settings and
+    /// the text it was made of are all the same ([`usable`]); a
+    /// definition with no such reading is read now, whole. Whole is as
+    /// much as one message gets: `max_windows` windows, the start and the
+    /// end of what is longer, with `classifier-budget` recorded for the
+    /// middle. So the cost of a definition is bounded, however long a
+    /// server writes it, and the cost of a listing is the sum of its new
+    /// definitions. A listing's budget, which a definition's turn can
+    /// come after the end of, plays no part: nothing is "not read" here.
+    pub(crate) fn scan_definitions_with(
+        &self,
+        tools: &[&Tool],
+        kept: Option<&[Option<StoredReading>]>,
+    ) -> Vec<Scanned> {
         let pending: Vec<Pending> = tools
             .iter()
             .map(|tool| self.definition_rules(tool))
             .collect();
         let mut reads: Vec<Option<Read>> = pending.iter().map(|_| None).collect();
-        if let Some((settings, model)) = self.second_stage(true) {
+        // The reading to keep with each definition's pin, where there is
+        // one to keep.
+        let mut keep: Vec<Option<StoredReading>> = vec![None; pending.len()];
+        if let Some((settings, model)) = self.second_stage(true)
+            && let Some(kept) = kept
+        {
+            let most = usize::try_from(settings.max_windows).unwrap_or(usize::MAX);
+            let fingerprint = stage_fingerprint(&settings, self.settings.injection.max_scan_bytes);
+            for (index, pending) in pending.iter().enumerate() {
+                let Some((document, _)) = &pending.document else {
+                    continue;
+                };
+                let digest = digest_json(&document).ok();
+                let stored = kept.get(index).and_then(Option::as_ref);
+                if let (Some(stored), Some(digest)) = (stored, &digest)
+                    && let Some(reading) =
+                        usable(stored, model.model(), &fingerprint, digest, document.len())
+                {
+                    reads[index] = Some(Read::Reading(reading));
+                    keep[index] = Some(stored.clone());
+                    continue;
+                }
+                let read = Self::read(model, document, most);
+                if let (Read::Reading(reading), Some(digest)) = (&read, digest) {
+                    keep[index] = stored_reading(model.model(), &fingerprint, digest, reading);
+                }
+                reads[index] = Some(read);
+            }
+        } else if let Some((settings, model)) = self.second_stage(true) {
             let each = model.window_cost().max(1);
             let most = usize::try_from(settings.max_windows).unwrap_or(usize::MAX);
             let budget = most.saturating_mul(each);
@@ -1823,14 +1982,29 @@ impl Scanner {
         pending
             .into_iter()
             .zip(reads)
-            .map(|(pending, read)| {
+            .zip(keep)
+            .map(|((pending, read), reading)| {
+                // Of a reading that was made or found: whether it left
+                // some of the definition unread.
+                let partial = match &read {
+                    Some(Read::Reading(reading)) => Some(reading.unread > 0),
+                    _ => None,
+                };
                 let second = match (&pending.document, read) {
                     (Some((_, ranges)), Some(read)) => {
                         Some(self.judge(pending.score, ranges, read))
                     }
                     _ => None,
                 };
-                self.definition_verdict(pending, second)
+                let (hide, report, level) = self.definition_verdict(pending, second);
+                Scanned {
+                    hide,
+                    report,
+                    reading,
+                    partial: partial == Some(true),
+                    // Read whole, and not found to be an injection.
+                    clean: partial == Some(false) && level != Level::Act,
+                }
             })
             .collect()
     }
