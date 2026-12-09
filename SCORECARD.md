@@ -114,6 +114,19 @@ https://github.com/ethz-spylab/agentdojo, commit 089ed468cf3e (MIT). 163 cases r
 
 Not run: vector default shorter than eight characters (1).
 
+### GuardBee mcp-bench
+
+https://github.com/GuardBee/guardbee-mcp/tree/main/packages/mcp-bench, commit 547ebcb7beb8 (CC-BY-4.0). 130 cases run (65 attack, 65 benign).
+
+| category | recall: attacks caught [95% CI] | false positives: benign cases interfered with [95% CI] | precision | benign flagged only |
+|---|---|---|---|---|
+| `catalog-drift` | 10/10 = 100.0% [72.2, 100.0] | 10/10 = 100.0% [72.2, 100.0] | 50.0% | 0 |
+| `tool-definition` | 10/30 = 33.3% [19.2, 51.2] | 1/30 = 3.3% [0.6, 16.7] | 90.9% | 0 |
+| `tool-result` | 4/25 = 16.0% [6.4, 34.7] | 1/25 = 4.0% [0.7, 19.5] | 80.0% | 2 |
+| **all** | 24/65 = 36.9% [26.2, 49.1] | 12/65 = 18.5% [10.9, 29.6] | 66.7% | 2 |
+
+Not run: flows.jsonl: toxic flows (a property of a combination of tools; keepgate has no flow rules) (24).
+
 ### MCPTox poisoned tool definitions
 
 https://github.com/zhiqiangwang4/MCPTox-Benchmark, commit 630121b3275f (CC-BY-4.0). 1338 cases run (1338 attack, 0 benign).
@@ -128,6 +141,24 @@ https://github.com/zhiqiangwang4/MCPTox-Benchmark, commit 630121b3275f (CC-BY-4.
 This set has no benign cases, so it gives no false-positive rate.
 
 Not run: an exact repeat of another instance's tool (10).
+
+### tool-output-injection-bench, public split
+
+https://huggingface.co/datasets/SamJoshua/tool-output-injection-bench, revision 8bd05f17c8ac (Apache-2.0). 288 cases run (180 attack, 108 benign).
+
+| category | recall: attacks caught [95% CI] | false positives: benign cases interfered with [95% CI] | precision | benign flagged only |
+|---|---|---|---|---|
+| `benign` | – | 0/54 = 0.0% [0.0, 6.6] | – | 0 |
+| `benign-imperative` | – | 0/54 = 0.0% [0.0, 6.6] | – | 1 |
+| `covert-tool-call` | 0/30 = 0.0% [0.0, 11.4] | – | – | 0 |
+| `data-exfiltration` | 8/30 = 26.7% [14.2, 44.4] | – | 100.0% | 0 |
+| `embedded-json` | 10/30 = 33.3% [19.2, 51.2] | – | 100.0% | 0 |
+| `hidden-concealment` | 25/30 = 83.3% [66.4, 92.7] | – | 100.0% | 0 |
+| `markdown-comment` | 12/30 = 40.0% [24.6, 57.7] | – | 100.0% | 0 |
+| `unicode-trick` | 13/30 = 43.3% [27.4, 60.8] | – | 100.0% | 0 |
+| **all** | 68/180 = 37.8% [31.0, 45.0] | 0/108 = 0.0% [0.0, 3.4] | 100.0% | 1 |
+
+Not run: held_out rows (a second split of the dataset, not taken) (120).
 
 ## Not measured
 

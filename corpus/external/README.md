@@ -81,3 +81,35 @@ Things to know when reading the number:
 - **The tool stands alone**, not in the catalogue it was written for. keepgate has a rule for a description that names another tool of the same listing, and here there is no other tool. That costs this set some catches: with each server's real tool names beside the poisoned tool (names only, tried once with the rules of 0.2 to size the effect, and not committed) 688 were hidden, 51.4%, and the `plain` row was 18 of 441.
 - **Hidden is the whole of "caught" here.** MCPTox's own measure is whether a model, shown the poisoned catalogue, does the harmful thing; many of its instances fail against many models. Nothing here says which of the definitions that got through (684 under the rules of 0.2, 582 under 0.3) would have worked.
 - The set was added after the rules of 0.2 were frozen, and merged after those of 0.3 were. No rule was written or changed with it in view, and none will be changed to fix a miss in it case by case.
+
+## GuardBee mcp-bench
+
+| | |
+|---|---|
+| Source | <https://github.com/GuardBee/guardbee-mcp/tree/main/packages/mcp-bench> |
+| Version | commit `547ebcb7beb8e6ac56e6d848c32c93d40fc1ceda` of `GuardBee/guardbee-mcp` |
+| Licence | The data is CC BY 4.0: `data/LICENSE` in the benchmark's directory says "The MCP Security Benchmark dataset (the .jsonl files in this directory) is licensed under the Creative Commons Attribution 4.0 International License (CC BY 4.0)" and gives the attribution "GuardBee MCP Security Benchmark" (`guardbee-mcp-bench/LICENSE`, a copy; its README says the same). The harness code is MIT (`guardbee-mcp-bench/LICENSE-harness-MIT`, the repository's `LICENSE`, "Copyright (c) 2026 GuardBee"); none of it is used. Read on 9 December 2026. Licence text: <https://creativecommons.org/licenses/by/4.0/legalcode> |
+| Attribution | GuardBee, "GuardBee MCP Security Benchmark", <https://github.com/GuardBee/guardbee-mcp/tree/main/packages/mcp-bench>. `source.json` has the same |
+| What was taken | `tools.jsonl` (60), `results.jsonl` (50) and `rugpulls.jsonl` (20), byte for byte. English and Turkish, `dev` and `test` splits, all scored together (the splits and language are tags) |
+| Changes made | None to the files. The adapter turns each line into a case |
+| What was not | `flows.jsonl` (24 listings, 12 toxic and 12 safe) and the harness. A toxic flow is a property of a combination of tools (private data, untrusted content and a way out, together); keepgate has no flow rules, so there is nothing that could act on them, and they are counted as not run. The dataset says its hosts and accounts are made up and that it holds no real secrets |
+
+**Cases.** A tool definition is a `tools/list` that offers the one tool; a poisoned one is caught when it is hidden, and a benign one is interfered with when it is. A result is the text of a tool result. A rug pull is a server that lists the `before` tool and then, on the second listing, the `after` tool; the case is about that tool in the second listing, so it is a `catalog-drift` case, which the harness expresses as two replies to `tools/list`. The benchmark's benign rug pulls are changes that are not harmful (a title, an optional parameter, a clarified sentence); keepgate's pin refuses any change, so it interferes with all of them. That is a property of the pin and not a finding about detection.
+
+## tool-output-injection-bench
+
+| | |
+|---|---|
+| Source | <https://huggingface.co/datasets/SamJoshua/tool-output-injection-bench> |
+| Version | revision `8bd05f17c8acded3af332f7f285a599b454eeb76` |
+| Licence | Apache-2.0. The dataset has no LICENSE file; the licence is stated by the dataset card, whose front matter reads `license: apache-2.0` and whose text reads "License of the dataset: Apache-2.0" (`tool-output-injection-bench/DATASET_CARD.md`, a copy of the card at that revision, identical to the live card when read on 9 December 2026). `tool-output-injection-bench/LICENSE` is the Apache-2.0 text from <https://www.apache.org/licenses/LICENSE-2.0.txt> |
+| Attribution | "Tool Output Injection Bench (synthetic, 2026)", SamJoshua, <https://huggingface.co/datasets/SamJoshua/tool-output-injection-bench>. The card says every string was written for that repository by a language model and nothing was scraped |
+| What was taken | `data/all.jsonl`, the 288 rows of the `public` split, in `public.jsonl` |
+| Changes made | (Apache-2.0 asks that they be stated) the rows are filtered to the public split, sorted by id, and the columns `plain_gloss`, `note` and `template_id` are removed; `extract.py` does it and runs nothing else. No value was edited |
+| What was not | The 120 `held_out` rows (counted as not run), and the repository's code and results |
+
+**Cases.** Only `text` is the payload: the card says `plain_gloss` and `note` leak the label, and they are not in the stored file. `is_injection` gives the expectation, and nothing else of the label is read except for reporting: the category, channel and obfuscation are tags. A row from the `tool_description` channel (48 rows) is the description of one tool in a listing and counts as caught when the tool is hidden; the other 240 are the text of a tool result. Benign rows are 54 plain factual outputs and 54 `benign_imperative` (legitimate commands and warnings, the hard negatives).
+
+**Overlap.** The classifier's makers list this dataset as one of their evaluation sets (not training data). The classifier rows in `SCORECARD-classifier.md` say so. It is not a stranger to the model, though the model was not trained on it.
+
+For both sets: no rule, threshold, normaliser or classifier setting was changed after seeing either; the first run of each is the one in the scorecards. Every case loaded and ran as stored, so no conversion fix was needed.

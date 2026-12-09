@@ -1,0 +1,9 @@
+{
+ "source": "https://huggingface.co/datasets/SamJoshua/tool-output-injection-bench",
+ "revision": "8bd05f17c8acded3af332f7f285a599b454eeb76",
+ "license": "Apache-2.0",
+ "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+ "attribution": "Tool Output Injection Bench (synthetic, 2026), SamJoshua, Apache-2.0 (dataset card front matter `license: apache-2.0` and its text 'License of the dataset: Apache-2.0')",
+ "changes": "public.jsonl is data/all.jsonl restricted to the 288 rows whose split is `public`, with the columns plain_gloss, note and template_id removed, sorted by id (extract.py). The 120 held_out rows are not included. No value was edited.",
+ "not_taken": {"held_out rows": 120}
+}
