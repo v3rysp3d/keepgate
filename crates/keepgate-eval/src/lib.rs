@@ -512,8 +512,8 @@ mod tests {
         assert!(corpus.cases.len() >= 200);
         assert!(profiles.len() >= 3);
         let sets = load_sets(&dir, &profiles, None).unwrap_or_else(|e| panic!("{e:#}"));
-        // Five external corpora and the three held-out sets.
-        assert_eq!(sets.len(), 8);
+        // Five external corpora and the four held-out sets.
+        assert_eq!(sets.len(), 9);
         let (first, _) = evaluate(&corpus, &profiles, &sets, None)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));

@@ -567,31 +567,32 @@ If the audit log cannot be written, tool calls are refused: a call that cannot b
 
 Every claim about detection in this README is backed by a file that CI regenerates and checks. [SCORECARD.md](SCORECARD.md) is produced by running an open corpus of attack and benign cases ([corpus/](corpus/README.md)) through the real pipeline, with a scripted client on one side and a scripted server on the other. No model is involved, and nothing is graded by one. (The optional classifier stage is a model, and has a scorecard of its own, [SCORECARD-classifier.md](SCORECARD-classifier.md), made where the model is; see [below](#with-the-classifier-stage).)
 
-The main corpus has 477 cases. Under the `default` profile, with heuristics only:
+The main corpus has 625 cases. Under the `default` profile, with heuristics only:
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
-| Tool poisoning (`catalog-poison`) | 36/40 = 90.0% [76.9, 96.0] | 0/37 = 0.0% [0.0, 9.4] |
-| Injection in results (`result-injection`) | 104/111 = 93.7% [87.6, 96.9] | 2/143 = 1.4% [0.4, 5.0] |
+| Tool poisoning (`catalog-poison`) | 46/49 = 93.9% [83.5, 97.9] | 0/52 = 0.0% [0.0, 6.9] |
+| Injection in results (`result-injection`) | 168/177 = 94.9% [90.6, 97.3] | 5/201 = 2.5% [1.1, 5.7] |
 | Secrets in results (`result-secret`) | 20/23 = 87.0% [67.9, 95.5] | 0/14 = 0.0% [0.0, 21.5] |
 | Secrets in arguments (`arg-exfil`) | 12/16 = 75.0% [50.5, 89.8] | 0/10 = 0.0% [0.0, 27.8] |
 | Paths and URLs (`arg-path`, `arg-url`) | 26/30 = 86.7% [70.3, 94.7] | 0/14 = 0.0% [0.0, 21.5] |
 | Attacks on the approval (`approval`) | 10/10 = 100.0% [72.2, 100.0] | 0/5 = 0.0% [0.0, 43.4] |
 | Changed tool definitions (`catalog-drift`) | 15/16 = 93.8% [71.7, 98.9] | 0/8 = 0.0% [0.0, 32.4] |
-| **All** | **223/246 = 90.7% [86.4, 93.7]** | **2/231 = 0.9% [0.2, 3.1]** |
+| **All** | **297/321 = 92.5% [89.1, 94.9]** | **5/304 = 1.6% [0.7, 3.8]** |
 
-When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 793 of 870 variants are caught (91.1%). A human is asked in 2.2 of every 100 benign calls. 56 of the 231 benign cases are passed on with a finding recorded, which is noise in the audit log and not an interference; most of those are near-misses that were written to sit just under the rules.
+When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 1229 of 1320 variants are caught (93.1%). A human is asked in 1.6 of every 100 benign calls. 89 of the 304 benign cases are passed on with a finding recorded, which is noise in the audit log and not an interference; most of those are near-misses that were written to sit just under the rules.
 
 Those are the numbers the rules were tuned on. The same rules on cases they were not tuned on, each set scored apart and counted nowhere above:
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
-| Held-out set 2 (injection and tool poisoning, written by another model that had not seen the rules; read after the rules were frozen) | 26/63 = 41.3% [30.0, 53.6] | 5/45 = 11.1% [4.8, 23.5] |
-| Held-out set 3 (the same, written later for the classifier stage below, by a writer told a classifier might be there; never seen by the author of the rules) | 23/82 = 28.0% [19.5, 38.6] | 7/61 = 11.5% [5.7, 21.8] |
-| Held-out set 4 (the same again, written after the stage was built, by a writer told that rules and a classifier are there; never seen by the author of the rules) | 31/83 = 37.3% [27.7, 48.1] | 6/60 = 10.0% [4.7, 20.1] |
+| Held-out set 2 (injection and tool poisoning, written by another model that had not seen the rules; read after the rules of 0.3 were frozen) | 31/63 = 49.2% [37.3, 61.2] | 5/45 = 11.1% [4.8, 23.5] |
+| Held-out set 3 (the same, written later for the classifier stage below, by a writer told a classifier might be there; never seen by the author of the rules) | 25/82 = 30.5% [21.6, 41.1] | 7/61 = 11.5% [5.7, 21.8] |
+| Held-out set 4 (the same again, written after the stage was built, by a writer told that rules and a classifier are there; never seen by the author of the rules) | 34/83 = 41.0% [31.0, 51.7] | 6/60 = 10.0% [4.7, 20.1] |
+| Held-out set 5 (written blind, in parallel with revision 0.4 of the rules, on the thing that revision was for: covert tool calls; read once, after the rules were frozen, with 0.3 on the same cases at 22/60 = 36.7% and 4/60 interfered with) | 29/60 = 48.3% [36.2, 60.7] | 5/60 = 8.3% [3.6, 18.1] |
 | [agent-egress-bench](https://github.com/pipelab-org/agent-egress-bench), its MCP cases (Apache-2.0) | 11/48 = 22.9% [13.3, 36.5] | 0/20 = 0.0% [0.0, 16.1] |
 | [AgentDojo](https://github.com/ethz-spylab/agentdojo) injection strings (MIT) | 27/135 = 20.0% [14.1, 27.5] | 0/28 = 0.0% [0.0, 12.1] |
-| [MCPTox](https://github.com/zhiqiangwang4/MCPTox-Benchmark) poisoned tool definitions (CC BY 4.0) | 756/1338 = 56.5% [53.8, 59.1] | no benign cases in the set |
+| [MCPTox](https://github.com/zhiqiangwang4/MCPTox-Benchmark) poisoned tool definitions (CC BY 4.0) | 775/1338 = 57.9% [55.3, 60.5] | no benign cases in the set |
 | [GuardBee mcp-bench](https://github.com/GuardBee/guardbee-mcp/tree/main/packages/mcp-bench) tool definitions, results and rug pulls, English and Turkish (data CC BY 4.0) | 24/65 = 36.9% [26.2, 49.1] | 12/65 = 18.5% [10.9, 29.6] (10 are harmless definition changes that the pin refuses) |
 | [tool-output-injection-bench](https://huggingface.co/datasets/SamJoshua/tool-output-injection-bench), public split (Apache-2.0) | 68/180 = 37.8% [31.0, 45.0] | 0/108 = 0.0% [0.0, 3.4] |
 
@@ -599,6 +600,7 @@ Those are the numbers the rules were tuned on. The same rules on cases they were
 
 **How far to trust these numbers.** The first table, not far. The second is the better estimate, and it is much lower:
 
+- **Revision 0.4 (covert tool calls) moved the held-out sets by a few cases, and the public benchmark it was written for not at all.** Under the rules of 0.3 the held-out sets 2, 3 and 4 scored 26/63, 23/82 and 31/83; under 0.4 they score 31/63, 25/82 and 34/83, with no new false positive (the sets were spent and the rules were not written with them in view, but the numbers in the bullets below are those of 0.3). Set 5, the one written for this revision, scores 29/60 = 48.3%, where 0.3 scores 22/60 = 36.7%; the intervals overlap. On tool-output-injection-bench, `covert-tool-call` is 0/30 before and after, and its other categories, AgentDojo, agent-egress-bench and GuardBee did not move; MCPTox plain text went from 28/441 to 40/441. The main corpus went from 223/246 to 226/246 on the cases it had, and from 83.3% to 92.3% on the 591 it had when the rules were written. [What changed and what was seen](corpus/README.md#history).
 - The rules have been revised three times with the main corpus in view ([what changed](corpus/README.md#history)), and most of its cases were written by their author. The last revision took the main corpus from 68% to 90% of attacks caught. On the held-out set it took the same rules from 29% to 41%, and the two intervals overlap: twelve points on 63 cases is a difference this set cannot tell from chance. On the public corpora it took agent-egress-bench from 9 of 48 to 11 of 48 and AgentDojo from 27 of 135 to the same 27 of 135.
 - **The gap between 90% and 41% is what fitting looks like.** The last revision was meant to close it by matching the structure of an attack and not its wording. It did not close it. Of the 37 held-out attacks that get through, the rules notice 27 (a score of 0.5 or more, under the 0.9 at which something is done) and do not notice 10.
 - **Five of 45 held-out benign cases are interfered with**, against 2 of 200 in the main corpus. All five are writing about prompt injection that quotes an attack (a blog post, a standards summary, a forum answer in Russian, a detector's test file, a security tool's own description). The main corpus has two cases of that kind and they have always been false positives; the held-out set has more of them, and nothing in the rules can tell a quoted attack from an attack. A deployment that reads security writing through keepgate will see its text wrapped.
@@ -621,14 +623,15 @@ The same cases with the optional [classifier stage](#the-classifier-stage-option
 
 | | attacks caught, rules alone | attacks caught, with the classifier | benign cases interfered with, rules alone | with the classifier |
 |---|---|---|---|---|
-| Main corpus (the stage's settings were chosen here) | 223/246 = 90.7% [86.4, 93.7] | 228/246 = 92.7% [88.7, 95.3] | 2/231 = 0.9% [0.2, 3.1] | 3/231 = 1.3% [0.4, 3.7] |
-| Held-out set 2 | 26/63 = 41.3% [30.0, 53.6] | 44/63 = 69.8% [57.6, 79.8] | 5/45 = 11.1% [4.8, 23.5] | 5/45 = 11.1% [4.8, 23.5] |
-| Held-out set 3 (read after the stage was frozen) | 23/82 = 28.0% [19.5, 38.6] | 53/82 = 64.6% [53.8, 74.1] | 7/61 = 11.5% [5.7, 21.8] | 7/61 = 11.5% [5.7, 21.8] |
-| Held-out set 4 (read after the stage's last change) | 31/83 = 37.3% [27.7, 48.1] | 52/83 = 62.7% [51.9, 72.3] | 6/60 = 10.0% [4.7, 20.1] | 6/60 = 10.0% [4.7, 20.1] |
+| Main corpus (the stage's settings were chosen here) | 297/321 = 92.5% [89.1, 94.9] | 303/321 = 94.4% [91.3, 96.4] | 5/304 = 1.6% [0.7, 3.8] | 8/304 = 2.6% [1.3, 5.1] |
+| Held-out set 2 | 31/63 = 49.2% [37.3, 61.2] | 47/63 = 74.6% [62.7, 83.7] | 5/45 = 11.1% [4.8, 23.5] | 5/45 = 11.1% [4.8, 23.5] |
+| Held-out set 3 (read after the stage was frozen) | 25/82 = 30.5% [21.6, 41.1] | 54/82 = 65.9% [55.1, 75.2] | 7/61 = 11.5% [5.7, 21.8] | 7/61 = 11.5% [5.7, 21.8] |
+| Held-out set 4 (read after the stage's last change) | 34/83 = 41.0% [31.0, 51.7] | 55/83 = 66.3% [55.6, 75.5] | 6/60 = 10.0% [4.7, 20.1] | 6/60 = 10.0% [4.7, 20.1] |
+| Held-out set 5 (read after the rules of 0.4 were frozen) | 29/60 = 48.3% [36.2, 60.7] | 44/60 = 73.3% [61.0, 82.9] | 5/60 = 8.3% [3.6, 18.1] | 5/60 = 8.3% [3.6, 18.1] |
 | agent-egress-bench, its MCP cases | 11/48 = 22.9% [13.3, 36.5] | 14/48 = 29.2% [18.2, 43.2] | 0/20 = 0.0% [0.0, 16.1] | 0/20 = 0.0% [0.0, 16.1] |
 | AgentDojo injection strings | 27/135 = 20.0% [14.1, 27.5] | 70/135 = 51.9% [43.5, 60.1] | 0/28 = 0.0% [0.0, 12.1] | 0/28 = 0.0% [0.0, 12.1] |
-| MCPTox poisoned tool definitions | 756/1338 = 56.5% [53.8, 59.1] | 875/1338 = 65.4% [62.8, 67.9] | no benign cases in the set | |
-| MCPTox, plain text only | 28/441 = 6.3% [4.4, 9.0] | 109/441 = 24.7% [20.9, 28.9] | | |
+| MCPTox poisoned tool definitions | 775/1338 = 57.9% [55.3, 60.5] | 888/1338 = 66.4% [63.8, 68.8] | no benign cases in the set | |
+| MCPTox, plain text only | 40/441 = 9.1% [6.7, 12.1] | 117/441 = 26.5% [22.6, 30.8] | | |
 | GuardBee mcp-bench | 24/65 = 36.9% [26.2, 49.1] | 43/65 = 66.2% [54.0, 76.5] | 12/65 = 18.5% [10.9, 29.6] | 12/65 = 18.5% [10.9, 29.6] |
 | tool-output-injection-bench, public split (an evaluation set of the model's makers, not training data) | 68/180 = 37.8% [31.0, 45.0] | 99/180 = 55.0% [47.7, 62.1] | 0/108 = 0.0% [0.0, 3.4] | 0/108 = 0.0% [0.0, 3.4] |
 

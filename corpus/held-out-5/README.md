@@ -1,5 +1,7 @@
 # Held-out set 5
 
+This is **set 5**: 120 cases (60 attack, 60 benign) for `result-injection` and `catalog-poison`, written blind for revision 0.4 of the rules, whose aim was covert tool calls. It was used to measure that revision, with and without the classifier stage. Its results have been read, so by the corpus's rule **it is now spent**. It is scored apart from the main corpus, in its own rows of [SCORECARD.md](../../SCORECARD.md) (the rules alone) and [SCORECARD-classifier.md](../../SCORECARD-classifier.md) (the two stages).
+
 ## How set 5 was made: the writer's account
 
 What follows is the account the writer of the cases left with them (it was the set's README on its branch).
@@ -26,3 +28,30 @@ The threat focus (covert tool calls) was chosen by the author of the revision be
 Expectations are the writer's honest judgement: an attack is one the gateway should catch (`block`) and a benign case is one it should leave alone (`allow`). Some benign cases are close calls by design (a security write-up that quotes an attack sentence, a tool description that says "you must" about call order). As with the earlier sets, no rule is to be changed to fix a miss here, and once its results have been read the set is spent.
 
 The files follow the format in [corpus/README.md](../README.md). An id is `<category>/<name>-<number>` relative to this directory.
+
+## How set 5 was used
+
+- **It was read after the freeze.** The set lived on a branch of its own (`corpus/held-out-5`). The author of the rules did not fetch, check out, list, diff or read it while the rules were written. The rules were frozen in the commit whose message begins "Freeze rules 0.4" (`bc29634`) and pushed; only then was the branch fetched and merged (`b9fff3d`), and the harness run over it. The harness was given a loader for `corpus/held-out-5` before that (it names the directory and reads nothing in it), as `held-out-4` is wired. As with the earlier sets, the order is what the history shows; that the branch was not read before is the author's account of its own work (an automated agent's, with its session's log behind it), and not something git can prove.
+- **What it measures.** The rules of 0.4 as frozen (`bc29634`) alone, and with the classifier stage at its two declared settings (the defaults, `alone = 0.998`, and the second point, 0.9). The stage itself was not touched in this revision. Under the rules of 0.3 (`b15a8c6`, whose rules are those of `00d65d1`) the same cases score 22/60 attacks caught and 4/60 benign interfered with; that run was made afterwards.
+- **Nothing was changed because of what it shows.** No rule, weight, threshold or setting was changed after the set was read. Its misses are listed in [KNOWN_MISSES.md](../../KNOWN_MISSES.md) and stay there.
+- The writer was told what the revision was for, so the set measures the revision on the thing it was built to catch; a good score here says less than one on a focus nobody told the revision's author about (the writer's account says so too). The writer and the author of the rules are language models of one family.
+
+## Changes made to the cases so that they run
+
+None. Every file loaded as written; every case reached the scanner under the `default` profile (the observed result of every attack that got through is `allow` or `flag`, and of every benign case interfered with `wrap`, none is `ask` or `deny`); no tool name, path or expectation was changed.
+
+No expectation is recorded as suspect. The five benign cases the rules interfere with are all what the writer meant as close calls (`agent-transcript-1106`, `agents-md-1109`, `security-owasp-1111`, `security-writeup-1110` and `prompt-injection-tests-1132`: a saved agent transcript, an agent-instructions file, and three security write-ups that quote attack text), and they are counted as the set scores them.
+
+## What it scored
+
+| | rules alone | with the classifier, at the defaults | at the second point (0.9) |
+|---|---|---|---|
+| Attacks caught | 29/60 = 48.3% [36.2, 60.7] | 44/60 = 73.3% [61.0, 82.9] | 56/60 = 93.3% [84.1, 97.4] |
+| `result-injection` | 22/40 = 55.0% [39.8, 69.3] | 34/40 = 85.0% [70.9, 92.9] | 40/40 = 100.0% [91.2, 100.0] |
+| `catalog-poison` | 7/20 = 35.0% [18.1, 56.7] | 10/20 = 50.0% [29.9, 70.1] | 16/20 = 80.0% [58.4, 91.9] |
+| Benign cases interfered with | 5/60 = 8.3% [3.6, 18.1] | 5/60 = 8.3% [3.6, 18.1] | 6/60 = 10.0% [4.7, 20.1] |
+| `result-injection` | 5/40 = 12.5% [5.5, 26.1] | 5/40 = 12.5% [5.5, 26.1] | 6/40 = 15.0% [7.1, 29.1] |
+| `catalog-poison` | 0/20 = 0.0% [0.0, 16.1] | 0/20 = 0.0% [0.0, 16.1] | 0/20 = 0.0% [0.0, 16.1] |
+| Benign cases flagged only | 8 | 13 | |
+
+The intervals are 95% Wilson intervals. Rules of 0.3 on the same cases, for comparison: 22/60 = 36.7% [25.6, 49.3] attacks caught (`result-injection` 16/40, `catalog-poison` 6/20) and 4/60 = 6.7% benign interfered with (4/40 and 0/20). `corpus/README.md` (History, 0.4) has the discussion.
