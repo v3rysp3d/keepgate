@@ -666,7 +666,7 @@ fn policy_test_runs_flow_cases_with_earlier_calls() {
     let config = dir.join("keepgate.toml");
     let output = keepgate(&["policy", "test", "--config", config.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
-    assert!(stdout(&output).contains("ok    an issue right after a private read asks"));
+    assert!(stdout(&output).contains("ok    a comment right after a private read asks"));
     assert!(stdout(&output).contains("0 failed"), "{}", stdout(&output));
 
     // Without its `before`, the same case no longer asks.
@@ -674,7 +674,7 @@ fn policy_test_runs_flow_cases_with_earlier_calls() {
     let bad = temp.path().join("bad.test.toml");
     std::fs::write(
         &bad,
-        "[[case]]\nname = \"no read before\"\ncall = { server = \"github\", tool = \"create_issue\" }\nexpect = { decision = \"ask\" }\n",
+        "[[case]]\nname = \"no read before\"\ncall = { server = \"github\", tool = \"add_issue_comment\" }\nexpect = { decision = \"ask\" }\n",
     )
     .unwrap();
     let output = keepgate(&[
