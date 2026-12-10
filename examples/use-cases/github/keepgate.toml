@@ -41,11 +41,12 @@ decision = "allow"
 id = "gh-writes-ask"
 match = { server = "github", tool = [
   "add_issue_comment", "issue_write", "sub_issue_write", "update_issue_comment",
-  "update_issue_status", "label_write", "create_pull_request", "update_pull_request",
+  "label_write", "create_pull_request", "update_pull_request",
   "pull_request_review_write", "add_comment_to_pending_review",
   "add_reply_to_pull_request_comment", "discussion_comment_write",
   "create_gist", "update_gist", "create_branch", "create_or_update_file", "push_files",
   "update_pull_request_branch", "fork_repository",
+  "projects_write", "assign_copilot_to_issue", "assign_copilot_to_issue_with_intent",
 ] }
 decision = "ask"
 reason = "this writes to GitHub, where others can read it"
@@ -55,7 +56,7 @@ reason = "this writes to GitHub, where others can read it"
 id = "gh-writes-own-repos-only"
 match = { server = "github", tool = [
   "add_issue_comment", "issue_write", "sub_issue_write", "update_issue_comment",
-  "update_issue_status", "label_write", "create_pull_request", "update_pull_request",
+  "label_write", "create_pull_request", "update_pull_request",
   "pull_request_review_write", "add_comment_to_pending_review",
   "add_reply_to_pull_request_comment", "discussion_comment_write",
   "create_branch", "create_or_update_file", "push_files", "update_pull_request_branch",
@@ -84,25 +85,69 @@ decision = "deny"
 reason = "do this in GitHub's own interface"
 
 # ---- private then public ----
-# The flow rule is not in keepgate yet. When it lands, label the server's
-# reads as private and its writes as public, and a write that follows a read
-# within ten minutes asks. The shape below follows the specification
-# (SPEC.md, "flow rules") and may change before it is released: check the
-# README of the version you have, and delete this note when you use it.
+# Labels are given by hand; keepgate guesses nothing from names. Tool names
+# are those of github/github-mcp-server v2.3.0 (commit c6b6295), checked
+# against its README. `keepgate doctor --probe` lists which tools carry each
+# label for the version you run; compare it after an upgrade.
 #
-# [[label]]
-# id = "github-private-reads"
-# match = { server = "github", tool = ["get_file_contents", "search_code", "issue_read", "pull_request_read"] }
-# args = [{ pointer = "/owner", in = ["acme"] }]
-# label = "source=private"
-#
-# [[label]]
-# id = "github-public-writes"
-# match = { server = "github", tool = ["add_issue_comment", "issue_write", "create_pull_request", "create_gist", "update_gist"] }
-# label = "sink=public"
-#
-# [[flow]]
-# id = "private-then-public"
-# after = { label = "source=private", within = "10m" }
-# then = { label = "sink=public" }
-# decision = "ask"
+# A source is every tool that can return something from a private repository
+# or your private account. That includes the searches: they return private
+# results too, so a search followed by a write asks like any other read.
+# Left out because they return public data only: search_orgs, search_users,
+# list_starred_repositories and the two global security advisory tools.
+[[label]]
+match = { server = "github", tool = [
+  # repositories
+  "get_file_contents", "get_repository_tree", "get_commit", "list_commits",
+  "list_branches", "list_tags", "get_tag", "list_releases", "get_latest_release",
+  "get_release_by_tag", "list_repository_collaborators",
+  "search_code", "search_commits", "search_repositories",
+  # issues, pull requests, discussions, labels
+  "issue_read", "list_issues", "search_issues", "list_issue_fields", "list_issue_types",
+  "get_label", "list_label",
+  "pull_request_read", "list_pull_requests", "search_pull_requests",
+  "get_discussion", "get_discussion_comments", "list_discussions", "list_discussion_categories",
+  # gists, Actions, projects
+  "get_gist", "list_gists", "actions_get", "actions_list", "get_job_logs",
+  "projects_get", "projects_list",
+  # security
+  "get_code_scanning_alert", "list_code_scanning_alerts", "get_code_quality_finding",
+  "get_dependabot_alert", "list_dependabot_alerts",
+  "get_secret_scanning_alert", "list_secret_scanning_alerts",
+  "list_repository_security_advisories", "list_org_repository_security_advisories",
+  "repository_ruleset_read", "custom_properties_read",
+  # your account and organisation
+  "get_me", "get_teams", "get_team_members", "list_notifications",
+  "get_notification_details", "ui_get",
+] }
+labels = { source = "private" }
+
+# A sink is every tool that writes text, a name or a file where other people
+# can read it (anyone, for a public repository). Not labelled, because they
+# carry no text a person chose: star_repository, unstar_repository,
+# request_copilot_review, the notification tools and the alert status
+# updates. Some labelled sinks are denied outright by gh-never below; the
+# label still covers them if you take them out of that list.
+[[label]]
+match = { server = "github", tool = [
+  "add_issue_comment", "issue_write", "sub_issue_write", "update_issue_comment",
+  "label_write", "create_pull_request", "update_pull_request",
+  "pull_request_review_write", "add_comment_to_pending_review",
+  "add_reply_to_pull_request_comment", "merge_pull_request",
+  "discussion_comment_write", "create_gist", "update_gist",
+  "create_branch", "create_or_update_file", "push_files", "delete_file",
+  "update_pull_request_branch", "fork_repository", "create_repository",
+  "projects_write", "assign_copilot_to_issue", "assign_copilot_to_issue_with_intent",
+  "actions_run_trigger",
+] }
+labels = { sink = "public" }
+
+# Within ten minutes of a private read, a write asks, and the question names
+# this rule. The writes above ask anyway in this policy; the rule matters if
+# you later let writes to your own repositories through, and it is what the
+# audit log shows as `flow:private-then-public`.
+[[flow]]
+id = "private-then-public"
+after = { label = "source=private", within = "10m" }
+then = { label = "sink=public" }
+decision = "ask"

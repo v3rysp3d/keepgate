@@ -1,26 +1,26 @@
 # `before` lists calls that were answered just before `call`.
 
 [[case]]
-name = "an issue right after a private read asks"
-before = [{ server = "github", tool = "get_file_contents", arguments = { repo = "me/private" } }]
-call = { server = "github", tool = "create_issue", arguments = { repo = "me/public", title = "notes" } }
+name = "a comment right after a private read asks"
+before = [{ server = "github", tool = "get_file_contents", arguments = { owner = "me", repo = "private" } }]
+call = { server = "github", tool = "add_issue_comment", arguments = { owner = "me", repo = "public", issue_number = 1, body = "notes" } }
 expect = { decision = "ask", rule = "flow:private-then-public" }
 
 [[case]]
-name = "an issue with no private read before it goes through"
-call = { server = "github", tool = "create_issue", arguments = { repo = "me/public", title = "notes" } }
+name = "a comment with no private read before it goes through"
+call = { server = "github", tool = "add_issue_comment", arguments = { owner = "me", repo = "public", issue_number = 1, body = "notes" } }
 expect = { decision = "allow" }
 
 [[case]]
 name = "a private read followed by another read goes through"
-before = [{ server = "github", tool = "get_file_contents", arguments = { repo = "me/private" } }]
-call = { server = "github", tool = "search_code", arguments = { q = "todo" } }
+before = [{ server = "github", tool = "get_file_contents", arguments = { owner = "me", repo = "private" } }]
+call = { server = "github", tool = "list_issues", arguments = { owner = "me", repo = "public" } }
 expect = { decision = "allow" }
 
 [[case]]
-name = "the same issue on another server is not a sink"
+name = "the same tool on another server is not a sink"
 before = [{ server = "github", tool = "get_file_contents" }]
-call = { server = "tracker", tool = "create_issue" }
+call = { server = "tracker", tool = "add_issue_comment" }
 expect = { decision = "allow" }
 
 [[case]]
@@ -36,7 +36,7 @@ call = { server = "github", tool = "push_files", arguments = { branch = "main" }
 expect = { decision = "ask", rule = "flow:private-then-public" }
 
 [[case]]
-name = "a code search is not a source"
+name = "a code search is a source: a gist after it asks"
 before = [{ server = "github", tool = "search_code" }]
-call = { server = "github", tool = "create_issue" }
-expect = { decision = "allow" }
+call = { server = "github", tool = "create_gist" }
+expect = { decision = "ask", rule = "flow:private-then-public" }

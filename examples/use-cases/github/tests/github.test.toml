@@ -47,3 +47,35 @@ expect = { decision = "deny", rule = "gh-never" }
 name = "a tool not listed asks"
 call = { server = "github", tool = "star_repository", arguments = { owner = "acme", repo = "app" } }
 expect = { decision = "ask" }
+
+# ---- private then public ----
+# `before` lists calls that were answered just before `call`.
+
+[[case]]
+name = "a private read then a public write asks, naming the flow rule"
+before = [{ server = "github", tool = "get_file_contents" }]
+call = { server = "github", tool = "add_issue_comment", arguments = { owner = "acme", repo = "app", issue_number = 4, body = "notes" } }
+expect = { decision = "ask", rule = "flow:private-then-public" }
+
+[[case]]
+name = "a search then a public gist asks, naming the flow rule"
+before = [{ server = "github", tool = "search_code" }]
+call = { server = "github", tool = "create_gist", arguments = { filename = "n.md", content = "x", public = false } }
+expect = { decision = "ask", rule = "flow:private-then-public" }
+
+[[case]]
+name = "a public write with no read before it is not a flow ask"
+call = { server = "github", tool = "add_issue_comment", arguments = { owner = "acme", repo = "app", issue_number = 4, body = "notes" } }
+expect = { decision = "ask", rule = "gh-writes-ask" }
+
+[[case]]
+name = "a private read then another read does not ask"
+before = [{ server = "github", tool = "get_file_contents" }]
+call = { server = "github", tool = "list_issues", arguments = { owner = "acme", repo = "app" } }
+expect = { decision = "allow", rule = "gh-reads" }
+
+[[case]]
+name = "a read on another server does not start a window"
+before = [{ server = "other", tool = "get_file_contents" }]
+call = { server = "github", tool = "get_me" }
+expect = { decision = "allow", rule = "gh-reads" }

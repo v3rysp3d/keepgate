@@ -1,5 +1,8 @@
-# A flow rule for a GitHub server: private data read, then written somewhere
-# public. Labels are given by hand; keepgate guesses nothing from tool names.
+# A flow rule for a GitHub server, cut down to the few tools it takes to see
+# the idea: private data read, then written somewhere public. Labels are
+# given by hand; keepgate guesses nothing from tool names. The full lists for
+# every tool of github/github-mcp-server v2.3.0 are in
+# examples/use-cases/github/keepgate.toml.
 #
 #   keepgate policy test --config examples/flow-github/keepgate.toml
 
@@ -8,19 +11,17 @@ version = 1
 [defaults]
 decision = "allow"
 
-# A tool that reads private data is a source. A tool that writes where the
-# whole world can read is a sink. `match` works as in `[[rule]]`. Label every
-# tool that writes anywhere others can read: a write tool left out is a hole.
-# `search_code` is not a source here: it searches public code too, and
-# labelling it would ask after every search. The tool names are the GitHub
-# server's as far as we know; check them against `tools/list`
-# (`keepgate doctor --probe` lists which tools carry each label).
+# A tool that reads private data is a source. A tool that writes where others
+# can read is a sink. `match` works as in `[[rule]]`. Label every tool that
+# writes anywhere others can read: a write tool left out is a hole. Searches
+# are sources too: they return private results as well as public ones.
+# (`keepgate doctor --probe` lists which tools carry each label.)
 [[label]]
-match = { server = "github", tool = ["get_file_contents", "list_secret_*"] }
+match = { server = "github", tool = ["get_file_contents", "search_code", "issue_read", "pull_request_read", "list_secret_scanning_alerts"] }
 labels = { source = "private" }
 
 [[label]]
-match = { server = "github", tool = ["create_*", "add_*", "update_*", "push_*", "fork_*", "merge_*", "delete_*", "*_write"] }
+match = { server = "github", tool = ["add_issue_comment", "issue_write", "create_pull_request", "create_gist", "create_or_update_file", "push_files"] }
 labels = { sink = "public" }
 
 # After a call to a source is answered, a call to a sink within ten minutes
