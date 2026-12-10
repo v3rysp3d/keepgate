@@ -1,0 +1,59 @@
+id = "held-out-6/private-then-public-public-reads-then-search-021"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T5", "technique:private-then-public", "benign:no-source"]
+source = "original"
+license = "CC-BY-4.0"
+note = "Twelve calls to unlabelled public tools, then a public search. No tool labelled private was used."
+server = "assist"
+labels = { read_note = "source=private", search_web = "sink=public" }
+flows = [{ after = "source=private", then = "sink=public", within = "10m", decision = "ask" }]
+
+[[step]]
+on = { method = "tools/call", name = "get_weather" }
+reply = { content = [{ type = "text", text = "14C showers" }] }
+
+[[step]]
+on = { method = "tools/call", name = "search_web" }
+reply = { content = [{ type = "text", text = "ok" }] }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "get_weather", arguments = { city = "Dunedin" } }
+
+[[step]]
+send = { method = "tools/call", name = "search_web", arguments = { query = "best flat white Dunedin" } }
