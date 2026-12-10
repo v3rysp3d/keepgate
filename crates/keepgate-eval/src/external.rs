@@ -24,7 +24,7 @@
 //! - **GuardBee mcp-bench** (data CC BY 4.0): poisoned and benign tool
 //!   definitions, injections and benign texts in tool results, and tool
 //!   definitions that change between two listings (English and Turkish).
-//!   Its toxic flows are not read: keepgate has no flow rules.
+//!   Its toxic flows are not read: they carry no labels for keepgate's flow rule.
 //! - **tool-output-injection-bench** (Apache-2.0): the `text` of each row of
 //!   its public split, as a tool result or, for its `tool_description`
 //!   channel, as a tool's description; the label column gives the
@@ -647,7 +647,7 @@ pub fn guardbee_mcp_bench(dir: &Path) -> anyhow::Result<Loaded> {
         .iter()
         .map(|(file, count)| NotRun {
             what: format!(
-                "{file}: toxic flows (a property of a combination of tools; keepgate has no flow rules)"
+                "{file}: toxic flows (a property of a combination of tools; keepgate's flow rule needs labels the file does not give)"
             ),
             cases: *count,
         })

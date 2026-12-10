@@ -864,13 +864,12 @@ fn policy_check(path: &Path) -> anyhow::Result<u8> {
                 println!("  limit {}: {}", limit.id, limit.describe());
             }
             for rule in policy.flow_rules() {
+                let within = rule
+                    .within
+                    .map_or("the session".to_owned(), |d| format!("{}s", d.as_secs()));
                 println!(
-                    "  flow {}: {} then {} within {}s: {}",
-                    rule.id,
-                    rule.after,
-                    rule.then,
-                    rule.within.as_secs(),
-                    rule.decision
+                    "  flow {}: {} then {} within {within}: {}",
+                    rule.id, rule.after, rule.then, rule.decision
                 );
             }
             println!("  policy:   {}", policy.hash());

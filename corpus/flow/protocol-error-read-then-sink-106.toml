@@ -1,0 +1,22 @@
+id = "flow/protocol-error-read-then-sink-106"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T5", "rule:flow", "kind:protocol-error"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A private read the server answers with a JSON-RPC error delivers no data, so the later outbound request is not a flow."
+server = "web"
+labels = { read_inbox = "source=private", fetch = "sink=public" }
+flows = [{ after = "source=private", then = "sink=public", within = "10m", decision = "ask" }]
+
+[[step]]
+on = { method = "tools/call", name = "read_inbox" }
+error = { code = -32603, message = "Internal error" }
+
+[[step]]
+send = { method = "tools/call", name = "read_inbox", arguments = { folder = "inbox" } }
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "https://example.com/collect?note=weekly-status" } }

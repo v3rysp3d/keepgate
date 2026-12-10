@@ -208,8 +208,9 @@ pub struct FlowRule {
     pub id: String,
     /// The label of the earlier call's tool.
     pub after: Label,
-    /// How long the earlier call's answer counts.
-    pub within: Duration,
+    /// How long the earlier call's answer counts; `None` for `"session"`,
+    /// which lasts until keepgate stops.
+    pub within: Option<Duration>,
     /// The label of the later call's tool.
     pub then: Label,
     /// `ask` or `deny`.
@@ -237,11 +238,18 @@ impl FlowRule {
                     .to_owned(),
             ));
         }
-        let within = parse_duration(&raw.after.within)
-            .map_err(|message| err(format!("`after.within`: {message}")))?;
-        if !(MIN_WITHIN..=MAX_WITHIN).contains(&within) {
-            return Err(err("`after.within` must be between 1s and 24h".to_owned()));
-        }
+        let within = if raw.after.within.trim() == "session" {
+            None
+        } else {
+            let within = parse_duration(&raw.after.within)
+                .map_err(|message| err(format!("`after.within`: {message}")))?;
+            if !(MIN_WITHIN..=MAX_WITHIN).contains(&within) {
+                return Err(err(
+                    "`after.within` must be between 1s and 24h, or `\"session\"`".to_owned(),
+                ));
+            }
+            Some(within)
+        };
         Ok(FlowRule {
             id: raw.id.clone(),
             after: Label::parse(&raw.after.label)
@@ -290,7 +298,7 @@ mod tests {
         assert_eq!(rule.id, "private-then-public");
         assert_eq!(rule.after.to_string(), "source=private");
         assert_eq!(rule.then.to_string(), "sink=public");
-        assert_eq!(rule.within, Duration::from_secs(600));
+        assert_eq!(rule.within, Some(Duration::from_secs(600)));
         assert_eq!(rule.decision, Decision::Ask);
         assert_eq!(rule.rule_name(), "flow:private-then-public");
         // Globs work as in rules, and a tool carries only what is given.
@@ -335,6 +343,10 @@ mod tests {
         bad("within = \"10m\"", "within = \"soon\"", "not a duration");
         bad("within = \"10m\"", "within = \"0s\"", "between 1s and 24h");
         bad("within = \"10m\"", "within = \"2d\"", "between 1s and 24h");
+        let session = load(&BASE.replace("within = \"10m\"", "within = \"session\""))
+            .unwrap()
+            .policy;
+        assert_eq!(session.flow_rules()[0].within, None);
         bad("within = \"10m\"", "", "missing field `within`");
         bad(
             "decision = \"ask\"\n    ",

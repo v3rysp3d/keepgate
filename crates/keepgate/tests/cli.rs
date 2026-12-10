@@ -629,6 +629,36 @@ fn policy_test_runs_the_spec_example_and_reports_failures() {
     assert!(stdout(&output).contains("expected decision allow, got deny"));
 }
 
+/// The scripted server (`examples/scripted-server.rs`). `cargo test` builds
+/// examples only for a whole-package run, so when the test is run on its
+/// own (`--test cli`) the example is built here, offline, into the same
+/// target directory and profile as the test.
+fn scripted_server() -> PathBuf {
+    let profile_dir = Path::new(KEEPGATE).parent().unwrap();
+    let path = profile_dir
+        .join("examples")
+        .join(format!("scripted-server{}", std::env::consts::EXE_SUFFIX));
+    if !path.exists() {
+        let mut build = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        build
+            .args(["build", "--offline", "--example", "scripted-server"])
+            .arg("--manifest-path")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(profile_dir.parent().unwrap());
+        if profile_dir
+            .file_name()
+            .is_some_and(|name| name == "release")
+        {
+            build.arg("--release");
+        }
+        let status = build.status().unwrap();
+        assert!(status.success(), "could not build the scripted server");
+    }
+    assert!(path.exists(), "{} is missing", path.display());
+    path
+}
+
 /// The flow example: labels and a `[[flow]]` rule, tested with `before`.
 #[test]
 fn policy_test_runs_flow_cases_with_earlier_calls() {
@@ -692,12 +722,7 @@ decision = "ask"
 "#,
     )
     .unwrap();
-    let server = Path::new(KEEPGATE)
-        .parent()
-        .unwrap()
-        .join("examples")
-        .join(format!("scripted-server{}", std::env::consts::EXE_SUFFIX));
-    assert!(server.exists(), "{} is missing", server.display());
+    let server = scripted_server();
     let mut child = Command::new(KEEPGATE)
         .args(["run", "--config"])
         .arg(&policy)

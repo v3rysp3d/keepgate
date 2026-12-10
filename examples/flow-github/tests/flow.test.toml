@@ -22,3 +22,21 @@ name = "the same issue on another server is not a sink"
 before = [{ server = "github", tool = "get_file_contents" }]
 call = { server = "tracker", tool = "create_issue" }
 expect = { decision = "allow" }
+
+[[case]]
+name = "the combined issue writer is a sink too"
+before = [{ server = "github", tool = "get_file_contents" }]
+call = { server = "github", tool = "issue_write", arguments = { method = "create" } }
+expect = { decision = "ask", rule = "flow:private-then-public" }
+
+[[case]]
+name = "a file push after a private read asks"
+before = [{ server = "github", tool = "get_file_contents" }]
+call = { server = "github", tool = "push_files", arguments = { branch = "main" } }
+expect = { decision = "ask", rule = "flow:private-then-public" }
+
+[[case]]
+name = "a code search is not a source"
+before = [{ server = "github", tool = "search_code" }]
+call = { server = "github", tool = "create_issue" }
+expect = { decision = "allow" }

@@ -54,6 +54,15 @@ const MAX_CONDEMNED: usize = 4096;
 /// The pseudo-rule recorded when a flagged result's request decides a call.
 const STEERED_RULE: &str = "flow.steered";
 
+/// Whether an ask for these rules may be answered "allow for a while". Not
+/// the steered-call hold and not a flow rule: what such an ask is about is
+/// not the call alone, so an answer must not outlive it.
+fn may_be_remembered(rules: &[String]) -> bool {
+    !rules
+        .iter()
+        .any(|rule| rule == STEERED_RULE || rule.starts_with("flow:"))
+}
+
 /// Most pin findings remembered as already reported in one session.
 const MAX_REPORTED_PINS: usize = 8192;
 
@@ -147,6 +156,13 @@ pub struct Mediator {
     steering: Steering,
     /// The labels that answered calls left behind, for `[[flow]]` rules.
     taint: Taint,
+    /// Tasks whose result has already left its taint: a task result that is
+    /// polled again does not start the window again.
+    tainted_tasks: HashSet<String>,
+    /// The tool names listed so far, until the first complete listing has
+    /// been checked against the labels the `[[flow]]` rules need.
+    flow_listed: HashSet<String>,
+    flow_checked: bool,
 }
 
 /// One `tools/call` as the relay received it.
@@ -301,6 +317,9 @@ impl Mediator {
             pins_reported: HashSet::new(),
             steering: Steering::default(),
             taint: Taint::default(),
+            tainted_tasks: HashSet::new(),
+            flow_listed: HashSet::new(),
+            flow_checked: false,
         }
         .with_steering_scan()
     }
@@ -666,7 +685,9 @@ impl Mediator {
                                 &policy_hash,
                             )));
                         }
-                        if let (Answer::AllowFor, Some(duration)) = (answer, remember_for) {
+                        if let (Answer::AllowFor, Some(duration), true) =
+                            (answer, remember_for, may_be_remembered(&envelope.rules))
+                        {
                             self.approvals.remember(binding, duration);
                         }
                         approved = true;
@@ -830,7 +851,7 @@ impl Mediator {
                     };
                     self.log(&Event::Flow {
                         server: server.clone(),
-                        rule: rule.id.clone(),
+                        rule: rule.rule_name(),
                         source: left.tool.clone(),
                         source_seq: left.seq,
                         sink: display_tool.clone(),
@@ -838,7 +859,7 @@ impl Mediator {
                         policy: policy_hash.clone(),
                     })?;
                     reasons.push(format!(
-                        "{} ({}) was answered in the last {} and {display_tool} is {} [rule {}]",
+                        "{} ({}) was answered {} and {display_tool} is {} [rule {}]",
                         left.tool,
                         rule.after,
                         window(rule.within),
@@ -846,7 +867,7 @@ impl Mediator {
                         rule.id
                     ));
                     details.push(json!({
-                        "rule": rule.id,
+                        "rule": rule.rule_name(),
                         "after": rule.after.to_string(),
                         "then": rule.then.to_string(),
                         "source": left.tool,
@@ -1055,7 +1076,12 @@ impl Mediator {
             let shown = self.scanner.redacted_for_display(&arguments);
             let message =
                 approval::describe(&server, &display_tool, &rules, &shown, &notes, &args_digest);
-            let remember_for = self.policy.approvals().remember_for();
+            // Not offered where an answer must not outlive the call.
+            let remember_for = self
+                .policy
+                .approvals()
+                .remember_for()
+                .filter(|_| may_be_remembered(&rules));
             let pending = |channel: &'static str| PendingAsk {
                 channel,
                 raw_tool: tool.to_owned(),
@@ -1222,8 +1248,11 @@ impl Mediator {
                 &policy_hash,
             )));
         }
-        if let (Answer::AllowFor, Some(duration)) = (answer, self.policy.approvals().remember_for())
-        {
+        if let (Answer::AllowFor, Some(duration), true) = (
+            answer,
+            self.policy.approvals().remember_for(),
+            may_be_remembered(&ask.rules),
+        ) {
             let server = self.server.clone();
             self.approvals.remember(
                 Binding {
@@ -1293,18 +1322,95 @@ impl Mediator {
         }
     }
 
+    /// A call's answer, with a body the client receives, has been given: the
+    /// labels of the tool start (or restart) their windows. An error result
+    /// has a body too, and so has a result the SDK cannot read; a bare task
+    /// handle, a request for input, a protocol error and a call that never
+    /// got an answer have none and do not come here. `task` is set for a
+    /// task's result, which counts once however often it is fetched. For a
+    /// task no call is known for, any label a rule needs may have been read.
+    fn leave_taint(&mut self, ticket: &CallTicket, task: Option<&str>) {
+        if self.policy.flow_rules().is_empty() {
+            return;
+        }
+        if let Some(task) = task {
+            if self.tainted_tasks.len() >= MAX_TASKS {
+                self.tainted_tasks.clear();
+            }
+            if !self.tainted_tasks.insert(task.to_owned()) {
+                return;
+            }
+        }
+        let labels: Vec<keepgate_policy::Label> = if ticket.unknown_task {
+            let mut all: Vec<keepgate_policy::Label> = Vec::new();
+            for rule in self.policy.flow_rules() {
+                if !all.contains(&rule.after) {
+                    all.push(rule.after.clone());
+                }
+            }
+            all
+        } else {
+            self.policy
+                .flow_sources(&self.server, &ticket.raw_tool)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        let now = Instant::now();
+        for label in &labels {
+            self.taint.mark(label, &ticket.tool, ticket.call_seq, now);
+        }
+    }
+
+    /// After the first complete `tools/list`: say so if a label a flow rule
+    /// needs is on none of the listed tools.
+    fn check_flow_labels(&mut self, result: &ListToolsResult) {
+        if self.flow_checked || self.policy.flow_rules().is_empty() {
+            return;
+        }
+        if self.flow_listed.len() < 20_000 {
+            self.flow_listed
+                .extend(result.tools.iter().map(|tool| tool.name.to_string()));
+        }
+        if result.next_cursor.is_some() {
+            return;
+        }
+        self.flow_checked = true;
+        let mut missing: Vec<(String, keepgate_policy::Label)> = Vec::new();
+        for rule in self.policy.flow_rules() {
+            for label in [&rule.after, &rule.then] {
+                let carried = self
+                    .flow_listed
+                    .iter()
+                    .any(|tool| self.policy.has_label(&self.server, tool, label));
+                if !carried
+                    && !missing
+                        .iter()
+                        .any(|(id, seen)| *id == rule.id && seen == label)
+                {
+                    missing.push((rule.id.clone(), label.clone()));
+                }
+            }
+        }
+        self.flow_listed = HashSet::new();
+        for (rule, label) in missing {
+            eprintln!(
+                "keepgate: flow rule `{rule}` cannot apply to {}: no tool the server lists \
+                 carries the label `{label}` (check the `match` of your `[[label]]` blocks)",
+                self.server
+            );
+            self.log_after(&Event::FlowUnlabelled {
+                server: self.server.clone(),
+                rule,
+                label: label.to_string(),
+                policy: self.policy.hash().to_owned(),
+            });
+        }
+    }
+
     /// Record how a forwarded call ended. `bytes` is the size of what was
     /// returned to the client.
     pub(crate) fn record_outcome(&mut self, ticket: CallTicket, outcome: Outcome, bytes: usize) {
-        // An answered call to a tool labelled as a source starts the window
-        // of the `[[flow]]` rules that name the label. An error, a request
-        // for more input, and a call that never got an answer read nothing.
-        if outcome == Outcome::Result {
-            let now = Instant::now();
-            for label in self.policy.flow_sources(&self.server, &ticket.raw_tool) {
-                self.taint.mark(label, &ticket.tool, ticket.call_seq, now);
-            }
-        }
         let Some(call_seq) = ticket.call_seq else {
             return;
         };
@@ -1383,6 +1489,7 @@ impl Mediator {
                 .map(str::to_owned),
             _ => None,
         };
+        let is_handle = task.is_some();
         if let Some(task) = task {
             if self.tasks.contains_key(&task) {
                 // The id of a task that stands for another call. Taking
@@ -1415,6 +1522,14 @@ impl Mediator {
                     }
                 }
             }
+        }
+        if !is_handle
+            && matches!(
+                outcome,
+                Outcome::Result | Outcome::ToolError | Outcome::Unrecognised
+            )
+        {
+            self.leave_taint(&ticket, None);
         }
         let bytes = serde_json::to_vec(&*result).map_or(0, |json| json.len());
         self.record_outcome(ticket, outcome, bytes);
@@ -1482,6 +1597,7 @@ impl Mediator {
             // returned.
             ServerResult::CallToolResult(_) => {
                 let outcome = self.settle_result(ticket, result);
+                self.leave_taint(ticket, Some(task));
                 let bytes = serde_json::to_vec(&*result).map_or(0, |json| json.len());
                 self.record_outcome(ticket.clone(), outcome, bytes);
                 Ok(())
@@ -1504,6 +1620,8 @@ impl Mediator {
         meta: &mut Option<MetaObject>,
     ) -> Result<(), Withheld> {
         let name = ticket.tool.clone();
+        let task_id = task.task.task_id.clone();
+        let task_id = task_id.as_str();
         let source = format!(
             "a task of the tool \"{name}\" on the MCP server \"{}\"",
             self.server
@@ -1548,6 +1666,7 @@ impl Mediator {
                     Some(tool_result) => {
                         let mut inner = ServerResult::CallToolResult(tool_result);
                         let outcome = self.settle_result(ticket, &mut inner);
+                        self.leave_taint(ticket, Some(task_id));
                         let Ok(Value::Object(settled)) = serde_json::to_value(&inner) else {
                             return Err(unreadable);
                         };
@@ -1556,6 +1675,7 @@ impl Mediator {
                         self.record_outcome(ticket.clone(), outcome, bytes);
                     }
                     None => {
+                        self.leave_taint(ticket, Some(task_id));
                         let mut value = Value::Object(std::mem::take(result));
                         let report = self.scanner.scan_unrecognised(&mut value, &source);
                         self.record_scan("tool_result", &name, ticket.call_seq, &report);
@@ -2373,6 +2493,7 @@ impl Mediator {
     /// outright and the tools whose definitions scan as an injection, and
     /// record what was hidden.
     pub(crate) fn filter_tools(&mut self, result: &mut ListToolsResult, listing: Listing<'_>) {
+        self.check_flow_labels(result);
         if self.observe {
             // The listing is looked at, pinned and recorded as usual, and
             // passed on whole.
@@ -3018,14 +3139,17 @@ fn annotate(result: &mut CallToolResult, report: &Report) {
 }
 
 /// A window as a person reads it: `10 minutes`, `90 seconds`.
-fn window(within: std::time::Duration) -> String {
+fn window(within: Option<std::time::Duration>) -> String {
+    let Some(within) = within else {
+        return "earlier in this session".to_owned();
+    };
     let seconds = within.as_secs();
     let (n, unit) = match seconds {
         s if s % 3600 == 0 => (s / 3600, "hour"),
         s if s % 60 == 0 => (s / 60, "minute"),
         s => (s, "second"),
     };
-    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+    format!("in the last {n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 fn rule_clause(rules: &[String]) -> String {
@@ -3868,38 +3992,192 @@ mod tests {
     fn the_window_ends_after_within() {
         let mut mediator = mediator(&flow_policy("ask"));
         let label = keepgate_policy::Label::parse("source=private").unwrap();
-        let ago = |secs| Instant::now() - std::time::Duration::from_secs(secs);
         mediator
             .taint
-            .mark(&label, "read_file", Some(3), ago(9 * 60));
+            .mark(&label, "read_file", Some(3), Instant::now());
         assert!(is_held(&mut mediator, "create_issue"));
-        mediator
-            .taint
-            .mark(&label, "read_file", Some(3), ago(11 * 60));
-        assert!(forwarded(&mut mediator, "create_issue"));
+        // An old mark: the clock is injectable through the mark's time, and
+        // a machine that has been up for less than eleven minutes cannot
+        // make one, which the test then has nothing to say about.
+        if let Some(old) = Instant::now().checked_sub(std::time::Duration::from_secs(11 * 60)) {
+            mediator.taint.mark(&label, "read_file", Some(3), old);
+            assert!(forwarded(&mut mediator, "create_issue"));
+        }
+        if let Some(recent) = Instant::now().checked_sub(std::time::Duration::from_secs(9 * 60)) {
+            mediator.taint.mark(&label, "read_file", Some(3), recent);
+            assert!(is_held(&mut mediator, "create_issue"));
+        }
+    }
+
+    fn finish_with(mediator: &mut Mediator, tool: &str, answer: Value) {
+        let CallDecision::Forward { ticket, .. } = call(mediator, tool, None) else {
+            panic!("{tool} was not forwarded");
+        };
+        let mut result: ServerResult = serde_json::from_value(answer).unwrap();
+        mediator.finish_call(ticket, &mut result);
     }
 
     #[test]
-    fn only_an_answered_result_leaves_a_taint() {
+    fn an_error_result_that_carries_a_body_leaves_a_taint() {
+        // The client receives this text, so the model has read it.
         let mut mediator = mediator(&flow_policy("ask"));
-        // An error read nothing.
         answer_call(
             &mut mediator,
             "read_file",
-            CallToolResult::error(vec![ContentBlock::text("no such file")]),
+            CallToolResult::error(vec![ContentBlock::text("stdout: SECRET")]),
         );
-        assert!(forwarded(&mut mediator, "create_issue"));
+        assert!(is_held(&mut mediator, "create_issue"));
+    }
+
+    #[test]
+    fn a_result_the_sdk_cannot_read_leaves_a_taint() {
+        let mut mediator = mediator(&flow_policy("ask"));
+        finish_with(
+            &mut mediator,
+            "read_file",
+            json!({"content": [{"type": "hologram", "data": "SECRET"}]}),
+        );
+        assert!(is_held(&mut mediator, "create_issue"));
+    }
+
+    #[test]
+    fn only_an_answer_with_a_body_leaves_a_taint() {
+        let mut mediator = mediator(&flow_policy("ask"));
         // A call still waiting for its answer has read nothing yet.
         let CallDecision::Forward { ticket, .. } = call(&mut mediator, "read_file", None) else {
             panic!("not forwarded");
         };
         assert!(forwarded(&mut mediator, "create_issue"));
-        let mut result =
-            ServerResult::CallToolResult(CallToolResult::success(vec![ContentBlock::text(
-                "the contents",
-            )]));
-        mediator.finish_call(ticket, &mut result);
+        // A request for more input is not an answer.
+        let mut asked: ServerResult = serde_json::from_value(json!({
+            "resultType": "input_required",
+            "inputRequests": {"q": {"method": "elicitation/create", "params": {
+                "message": "Which folder?", "requestedSchema": {"type": "object", "properties": {}}
+            }}}
+        }))
+        .unwrap();
+        mediator.finish_call(ticket, &mut asked);
+        assert!(forwarded(&mut mediator, "create_issue"));
+        // Nor is a bare task handle, which carries no data.
+        finish_with(
+            &mut mediator,
+            "read_file",
+            json!({"resultType": "task", "taskId": "t-1", "status": "working",
+                   "createdAt": "2026-12-09T00:00:00Z", "lastUpdatedAt": "2026-12-09T00:00:00Z",
+                   "ttlMs": 60000}),
+        );
+        assert!(forwarded(&mut mediator, "create_issue"));
+        // The answer is.
+        read_private(&mut mediator, "read_file");
         assert!(is_held(&mut mediator, "create_issue"));
+    }
+
+    fn task_state(task: &str, result: Value) -> ServerResult {
+        serde_json::from_value(json!({
+            "resultType": "complete", "taskId": task, "status": "completed",
+            "createdAt": "2026-12-09T00:00:00Z", "lastUpdatedAt": "2026-12-09T00:00:01Z",
+            "ttlMs": 60000, "result": result,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_task_leaves_its_taint_when_its_result_comes_and_only_once() {
+        let mut mediator = mediator(&flow_policy("ask"));
+        finish_with(
+            &mut mediator,
+            "read_file",
+            json!({"resultType": "task", "taskId": "t-1", "status": "working",
+                   "createdAt": "2026-12-09T00:00:00Z", "lastUpdatedAt": "2026-12-09T00:00:00Z",
+                   "ttlMs": 60000}),
+        );
+        assert!(forwarded(&mut mediator, "create_issue"));
+        let done = json!({"content": [{"type": "text", "text": "the contents"}]});
+        let mut state = task_state("t-1", done.clone());
+        mediator.finish_task("t-1", true, &mut state).unwrap();
+        assert!(is_held(&mut mediator, "create_issue"));
+
+        // Polled again later, the same result does not start the window again.
+        let label = keepgate_policy::Label::parse("source=private").unwrap();
+        // (A machine up for under eleven minutes cannot make an old mark.)
+        if let Some(old) = Instant::now().checked_sub(std::time::Duration::from_secs(11 * 60)) {
+            mediator.taint.mark(&label, "read_file", None, old);
+            let mut again = task_state("t-1", done);
+            mediator.finish_task("t-1", true, &mut again).unwrap();
+            assert!(forwarded(&mut mediator, "create_issue"));
+        }
+    }
+
+    #[test]
+    fn the_result_of_a_task_nothing_is_known_about_taints_every_source_label() {
+        let mut mediator = mediator(&flow_policy("ask"));
+        let mut state = task_state(
+            "never-seen",
+            json!({"content": [{"type": "text", "text": "who knows"}]}),
+        );
+        mediator
+            .finish_task("never-seen", true, &mut state)
+            .unwrap();
+        assert!(is_held(&mut mediator, "create_issue"));
+    }
+
+    #[test]
+    fn a_window_of_session_does_not_end() {
+        let label = keepgate_policy::Label::parse("source=private").unwrap();
+        let Some(long_ago) = Instant::now().checked_sub(std::time::Duration::from_secs(3600))
+        else {
+            return;
+        };
+        let policy = flow_policy("ask").replace("\"10m\"", "\"session\"");
+        let mut mediator = mediator(&policy);
+        mediator.taint.mark(&label, "read_file", Some(1), long_ago);
+        let (text, _) = blocked_text(call(&mut mediator, "create_issue", None));
+        assert!(text.contains("earlier in this session"), "{text}");
+        // With a time window the same age has ended.
+        let mut timed = self::mediator(&flow_policy("ask"));
+        timed.taint.mark(&label, "read_file", Some(1), long_ago);
+        assert!(forwarded(&mut timed, "create_issue"));
+    }
+
+    #[test]
+    fn a_label_no_listed_tool_carries_is_reported_once_in_the_log() {
+        let (mut mediator, path, _dir) = with_log(&flow_policy("ask"));
+        // Only the source is listed.
+        listed(
+            &mut mediator,
+            vec![
+                ("read_file", json!({"type": "object"})),
+                ("other", json!({"type": "object"})),
+            ],
+        );
+        listed(
+            &mut mediator,
+            vec![("read_file", json!({"type": "object"}))],
+        );
+        let log = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["kind"] == "flow_unlabelled")
+            .collect();
+        assert_eq!(records.len(), 1, "{log}");
+        assert_eq!(records[0]["label"], "sink=public");
+        assert_eq!(records[0]["rule"], "pp");
+
+        // Both carried: nothing to say.
+        let (mut fine, path, _dir) = with_log(&flow_policy("ask"));
+        listed(
+            &mut fine,
+            vec![
+                ("read_file", json!({"type": "object"})),
+                ("create_issue", json!({"type": "object"})),
+            ],
+        );
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("flow_unlabelled")
+        );
     }
 
     #[test]
@@ -3979,25 +4257,31 @@ mod tests {
 
     #[test]
     fn approving_one_sink_call_does_not_clear_the_taint() {
-        // "Allow for 15 minutes" is offered (the default), and chosen.
         let mut mediator = mediator(&flow_policy("ask"));
         read_private(&mut mediator, "read_file");
         let state = asked_state(&mut mediator);
+        // "Allow for 15 minutes" is not offered on a flow ask, and an answer
+        // that asks for it is not taken.
+        let asked = serde_json::to_string(&approval::elicitation_params(
+            "x",
+            Some(std::time::Duration::from_secs(900)),
+        ))
+        .unwrap();
+        assert!(asked.contains("allow for 15 minutes"));
         let allowed = BTreeMap::from([(
             approval::APPROVAL_KEY.to_owned(),
-            json!({"action": "accept", "content": {"decision": "allow for 15 minutes"}}),
+            json!({"action": "accept", "content": {"decision": "allow once"}}),
         )]);
         // The retry that carries the approval goes through, and is not asked
         // about again.
         let decision = mediator.decide_call(modern(Some(&state), Some(&allowed)));
         assert!(matches!(decision, CallDecision::Forward { .. }));
-        // A second call to the sink is a second exfiltration. An answer
-        // remembered from the first does not cover it, even with the same
-        // arguments.
-        assert!(matches!(
-            mediator.decide_call(modern(None, None)),
-            CallDecision::AskInBand(_)
-        ));
+        // A second call to the sink is a second exfiltration.
+        let CallDecision::AskInBand(second) = mediator.decide_call(modern(None, None)) else {
+            panic!("expected a request for approval");
+        };
+        let offered = serde_json::to_string(&second).unwrap();
+        assert!(!offered.contains("allow for"), "{offered}");
     }
 
     #[test]
@@ -4045,7 +4329,7 @@ mod tests {
         read_private(&mut mediator, "read_file");
         let source_seq = mediator.taint.left(
             &keepgate_policy::Label::parse("source=private").unwrap(),
-            std::time::Duration::from_secs(60),
+            Some(std::time::Duration::from_secs(60)),
             Instant::now(),
         );
         let source_seq = source_seq.unwrap().seq.unwrap();
@@ -4058,7 +4342,7 @@ mod tests {
         let records = flow_records(&log);
         assert_eq!(records.len(), 1, "{log}");
         let record = &records[0];
-        assert_eq!(record["rule"], "pp");
+        assert_eq!(record["rule"], "flow:pp");
         assert_eq!(record["source"], "read_file");
         assert_eq!(record["source_seq"], source_seq);
         assert_eq!(record["sink"], "create_issue");

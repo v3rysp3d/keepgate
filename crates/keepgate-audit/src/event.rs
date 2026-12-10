@@ -198,6 +198,19 @@ pub enum Event {
         /// Digest of the policy in force.
         policy: String,
     },
+    /// After the server's first complete tool listing: no tool it lists
+    /// carries a label that a `[[flow]]` rule needs, so the rule cannot
+    /// apply (usually a typo in a `[[label]]` matcher).
+    FlowUnlabelled {
+        /// The upstream server.
+        server: String,
+        /// The id of the `[[flow]]` rule.
+        rule: String,
+        /// The label no listed tool carries.
+        label: String,
+        /// Digest of the policy in force.
+        policy: String,
+    },
     /// A checkpoint: a statement that the log held `records` records, ending
     /// in a record with hash `head`, when it was written. Optionally signed.
     Checkpoint {

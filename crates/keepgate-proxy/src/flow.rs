@@ -140,10 +140,15 @@ impl Taint {
     }
 
     /// The call that left `label` within the last `within`, if there is one.
-    pub(crate) fn left(&self, label: &Label, within: Duration, now: Instant) -> Option<&Left> {
-        self.entries
-            .get(label)
-            .filter(|left| now.saturating_duration_since(left.at) <= within)
+    pub(crate) fn left(
+        &self,
+        label: &Label,
+        within: Option<Duration>,
+        now: Instant,
+    ) -> Option<&Left> {
+        self.entries.get(label).filter(|left| {
+            within.is_none_or(|within| now.saturating_duration_since(left.at) <= within)
+        })
     }
 
     /// How many labels are remembered.
