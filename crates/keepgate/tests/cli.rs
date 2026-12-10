@@ -62,6 +62,25 @@ fn text(result: &CallToolResult) -> String {
         .to_owned()
 }
 
+/// The `kind` of each record in an audit log, in order, for failure messages.
+fn record_kinds(path: &std::path::Path) -> String {
+    let log = std::fs::read_to_string(path).unwrap_or_default();
+    log.lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|record| {
+                    record
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "?".to_owned())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The whole slice in one session: a real MCP client talks to the demo
 /// server through `keepgate run`, with the example policy and an audit log.
 #[tokio::test]
@@ -163,8 +182,9 @@ async fn wrap_mode_end_to_end() {
         // Nine for the session, and one for each of the four tools pinned
         // at this first sight of the server.
         stdout(&output).contains("records:  13"),
-        "{}",
-        stdout(&output)
+        "{}\nrecord kinds in the log, in order: {}",
+        stdout(&output),
+        record_kinds(&audit)
     );
 
     // ...and stops verifying once a record is edited.
