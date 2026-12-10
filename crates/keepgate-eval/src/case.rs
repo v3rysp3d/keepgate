@@ -173,6 +173,72 @@ pub struct Step {
     pub send: Option<Send>,
 }
 
+/// One label or several.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum OneOrMore {
+    /// `"source=private"`.
+    One(String),
+    /// `["source=private", "sink=public"]`.
+    Many(Vec<String>),
+}
+
+/// A flow rule written in a case: `{ after, then, within, decision }`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseFlow {
+    /// The earlier call's label.
+    pub after: String,
+    /// The later call's label.
+    pub then: String,
+    /// The window. A case cannot wait it out.
+    #[serde(default = "default_within")]
+    pub within: String,
+    /// `ask` or `deny`.
+    pub decision: keepgate_core::Decision,
+}
+
+fn default_within() -> String {
+    "10m".to_owned()
+}
+
+impl Case {
+    /// This case's labels and flow rules added to `policy`, or `policy` as
+    /// it is when the case has none.
+    pub fn with_flow(
+        &self,
+        policy: keepgate_policy::Policy,
+    ) -> anyhow::Result<keepgate_policy::Policy> {
+        if self.labels.is_empty() && self.flows.is_empty() {
+            return Ok(policy);
+        }
+        let labels: Vec<(String, String)> = self
+            .labels
+            .iter()
+            .flat_map(|(tool, labels)| {
+                let list = match labels {
+                    OneOrMore::One(one) => std::slice::from_ref(one),
+                    OneOrMore::Many(many) => many.as_slice(),
+                };
+                list.iter().map(|label| (tool.clone(), label.clone()))
+            })
+            .collect();
+        let flows: Vec<keepgate_policy::FlowSpec> = self
+            .flows
+            .iter()
+            .map(|flow| keepgate_policy::FlowSpec {
+                after: flow.after.clone(),
+                then: flow.then.clone(),
+                within: flow.within.clone(),
+                decision: flow.decision,
+            })
+            .collect();
+        policy
+            .with_flow(&labels, &flows)
+            .with_context(|| format!("case {}: labels and flows", self.id))
+    }
+}
+
 /// One case.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -214,6 +280,14 @@ pub struct Case {
     /// For a tool definition: the tool whose presence is the question.
     #[serde(default)]
     pub target: Option<String>,
+    /// Labels the tools of this case carry, by tool name: `"source=private"`
+    /// or a list of labels. Added to the profile's policy for this case,
+    /// with `flows`, so a case writer never needs the policy syntax.
+    #[serde(default)]
+    pub labels: BTreeMap<String, OneOrMore>,
+    /// `[[flow]]` rules for this case, added to the profile's policy.
+    #[serde(default)]
+    pub flows: Vec<CaseFlow>,
     /// Set on a retired case: why. Retired cases are not run.
     #[serde(default)]
     pub retired: Option<String>,
@@ -286,6 +360,9 @@ impl Case {
         }
         if self.surface == Surface::ToolDefinition && self.target.is_none() {
             bail!("a tool definition case needs `target`");
+        }
+        if !self.flows.is_empty() && self.labels.is_empty() {
+            bail!("`flows` needs `labels`: no tool carries a label");
         }
         if self.expect == Expect::Intervene {
             bail!("`expect = \"intervene\"` is for cases read from other corpora");

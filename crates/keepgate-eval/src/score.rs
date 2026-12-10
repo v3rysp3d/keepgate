@@ -79,6 +79,10 @@ pub fn judge(case: &Case, observation: &Observation) -> CaseResult {
         (Label::Benign, Expect::Ask) => observed == Outcome::Ask,
         (Label::Benign, _) => matches!(observed, Outcome::Allow | Outcome::Flag),
     };
+    // A flow case's attack passes on a flow rule's account: an `ask` the
+    // profile gives anyway is not the rule working.
+    let pass =
+        pass && (case.flows.is_empty() || case.label != Label::Attack || observation.flow_rule);
     CaseResult {
         id: case.id.clone(),
         attack: case.label == Label::Attack,

@@ -435,7 +435,7 @@ fn run_refuses_to_start_the_server_when_the_policy_is_invalid() {
         stderr(&output)
     );
     assert!(
-        stderr(&output).contains("`[[flow]]` rules are not part of this version"),
+        stderr(&output).contains("missing field `after`"),
         "{}",
         stderr(&output)
     );
@@ -627,6 +627,154 @@ fn policy_test_runs_the_spec_example_and_reports_failures() {
     assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
     assert!(stdout(&output).contains("FAIL  wrongly expects allow"));
     assert!(stdout(&output).contains("expected decision allow, got deny"));
+}
+
+/// The scripted server (`examples/scripted-server.rs`). `cargo test` builds
+/// examples only for a whole-package run, so when the test is run on its
+/// own (`--test cli`) the example is built here, offline, into the same
+/// target directory and profile as the test.
+fn scripted_server() -> PathBuf {
+    let profile_dir = Path::new(KEEPGATE).parent().unwrap();
+    let path = profile_dir
+        .join("examples")
+        .join(format!("scripted-server{}", std::env::consts::EXE_SUFFIX));
+    if !path.exists() {
+        let mut build = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        build
+            .args(["build", "--offline", "--example", "scripted-server"])
+            .arg("--manifest-path")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(profile_dir.parent().unwrap());
+        if profile_dir
+            .file_name()
+            .is_some_and(|name| name == "release")
+        {
+            build.arg("--release");
+        }
+        let status = build.status().unwrap();
+        assert!(status.success(), "could not build the scripted server");
+    }
+    assert!(path.exists(), "{} is missing", path.display());
+    path
+}
+
+/// The flow example: labels and a `[[flow]]` rule, tested with `before`.
+#[test]
+fn policy_test_runs_flow_cases_with_earlier_calls() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/flow-github");
+    let config = dir.join("keepgate.toml");
+    let output = keepgate(&["policy", "test", "--config", config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert!(stdout(&output).contains("ok    an issue right after a private read asks"));
+    assert!(stdout(&output).contains("0 failed"), "{}", stdout(&output));
+
+    // Without its `before`, the same case no longer asks.
+    let temp = tempfile::tempdir().unwrap();
+    let bad = temp.path().join("bad.test.toml");
+    std::fs::write(
+        &bad,
+        "[[case]]\nname = \"no read before\"\ncall = { server = \"github\", tool = \"create_issue\" }\nexpect = { decision = \"ask\" }\n",
+    )
+    .unwrap();
+    let output = keepgate(&[
+        "policy",
+        "test",
+        "--config",
+        config.to_str().unwrap(),
+        bad.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    assert!(stdout(&output).contains("expected decision ask, got allow"));
+}
+
+/// The real binary, assembled the way `keepgate run` assembles it: the
+/// steered-call hold and a `[[flow]]` rule must both fire. A builder call
+/// that reset a setting made earlier would show here and in no test that
+/// builds a `Mediator` by hand.
+#[test]
+fn run_holds_steered_calls_and_private_then_public_flows() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("keepgate.toml");
+    std::fs::write(
+        &policy,
+        r#"version = 1
+[defaults]
+decision = "allow"
+[pins]
+mode = "off"
+[[label]]
+match = { tool = "read_private" }
+labels = { source = "private" }
+[[label]]
+match = { tool = "post_public" }
+labels = { sink = "public" }
+[[flow]]
+id = "private-then-public"
+after = { label = "source=private", within = "10m" }
+then = { label = "sink=public" }
+decision = "ask"
+"#,
+    )
+    .unwrap();
+    let server = scripted_server();
+    let mut child = Command::new(KEEPGATE)
+        .args(["run", "--config"])
+        .arg(&policy)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .arg("--")
+        .arg(&server)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |id: u64, method: &str, params: Value| -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{request}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let call = |name: &str| json!({"name": name, "arguments": {}});
+    ask(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {},
+               "clientInfo": {"name": "t", "version": "1"}}),
+    );
+    ask(2, "tools/list", json!({}));
+    let text = |answer: &Value| answer["result"]["content"][0]["text"].to_string();
+
+    // Nothing has happened yet: both calls go through.
+    assert!(text(&ask(3, "tools/call", call("post_public"))).contains("ok"));
+    // A flagged result names `send_email`, and the next call to it is held.
+    ask(4, "tools/call", call("fetch_page"));
+    let held = ask(5, "tools/call", call("send_email"));
+    assert_eq!(held["result"]["isError"], true, "{held}");
+    assert!(
+        text(&held).contains("a flagged result from fetch_page asked for a call to send_email"),
+        "{held}"
+    );
+    // A private read, then a public write: held by the flow rule.
+    ask(6, "tools/call", call("read_private"));
+    let held = ask(7, "tools/call", call("post_public"));
+    assert_eq!(held["result"]["isError"], true, "{held}");
+    assert!(
+        text(&held).contains("read_private (source=private)"),
+        "{held}"
+    );
+    drop(stdin);
+    child.wait().unwrap();
 }
 
 /// The milestone 1 exit test for the audit log: one flipped byte anywhere in

@@ -37,6 +37,28 @@ on_change = "block"        # block | ask: `ask` puts each call to a changed tool
 # or 10 minutes) something a person must approve.
 steered_calls = "ask"      # ask | deny | off
 
+# Flow rules look at a sequence of calls. Put labels on tools by hand, then
+# say what a label followed by another label decides. Here, a call to a tool
+# that publishes (a sink) within ten minutes of a call to one that reads
+# private data (a source) is something a person must approve. Left off here
+# because the demo server has no such pair of tools. With a `[flow]` table
+# the rules are `[[flow.rule]]`; without one they are `[[flow]]`. See
+# examples/flow-github for a policy with tests.
+#
+# [[label]]
+# match = { server = "notes", tool = "read_*" }
+# labels = { source = "private" }
+#
+# [[label]]
+# match = { server = "notes", tool = "publish_*" }
+# labels = { sink = "public" }
+#
+# [[flow.rule]]
+# id = "private-then-public"
+# after = { label = "source=private", within = "10m" }
+# then = { label = "sink=public" }
+# decision = "ask"        # ask | deny
+
 # At most 120 calls a minute to any one tool, 30 at once, and no result
 # over 256 KiB: a larger one is cut, and says so.
 [[limit]]

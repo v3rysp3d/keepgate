@@ -7,15 +7,32 @@
 //! expect = { decision = "deny", rule = "fs-never-dotfiles" }
 //! ```
 //!
+//! A case can name calls made earlier, for `[[flow]]` rules:
+//!
+//! ```toml
+//! [[case]]
+//! name = "a public issue right after a private read asks"
+//! before = [{ server = "github", tool = "get_file_contents" }]
+//! call = { server = "github", tool = "create_issue" }
+//! expect = { decision = "ask", rule = "flow:private-then-public" }
+//! ```
+//!
+//! Each `before` call counts as made and answered just now, unless the
+//! policy denies it (a denied call is not forwarded and leaves nothing
+//! behind). A call that asks is taken as approved. The time a rule's
+//! `within` allows is not modelled: a case cannot wait.
+//!
 //! `expect.rule` names a rule that must be among those that decided (the
 //! rules that contributed the winning decision). `expect.hidden` states
 //! whether the tool is hidden from `tools/list`.
+
+use std::collections::HashSet;
 
 use keepgate_core::{Decision, ToolCall};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{Policy, PolicyError};
+use crate::{Label, Policy, PolicyError};
 
 /// A parsed test file.
 #[derive(Debug, Clone, Deserialize)]
@@ -29,6 +46,8 @@ pub struct TestFile {
 #[serde(deny_unknown_fields)]
 struct Case {
     name: String,
+    #[serde(default)]
+    before: Vec<CaseCall>,
     call: CaseCall,
     expect: Expect,
 }
@@ -94,21 +113,21 @@ impl TestFile {
                     tool: &case.call.tool,
                     arguments: &arguments,
                 });
+                let (decision, deciding) = with_flow(policy, case, &verdict);
                 let mut failures = Vec::new();
-                if verdict.decision != case.expect.decision {
+                if decision != case.expect.decision {
                     failures.push(format!(
-                        "expected decision {}, got {}",
-                        case.expect.decision, verdict.decision
+                        "expected decision {}, got {decision}",
+                        case.expect.decision
                     ));
                 }
-                if let Some(rule) = &case.expect.rule {
-                    let deciding = verdict.deciding_rule_ids();
-                    if !deciding.contains(rule) {
-                        failures.push(format!(
-                            "expected rule `{rule}` among the deciding rules, got [{}]",
-                            deciding.join(", ")
-                        ));
-                    }
+                if let Some(rule) = &case.expect.rule
+                    && !deciding.contains(rule)
+                {
+                    failures.push(format!(
+                        "expected rule `{rule}` among the deciding rules, got [{}]",
+                        deciding.join(", ")
+                    ));
                 }
                 if let Some(hidden) = case.expect.hidden {
                     let actual = policy.is_denied_outright(&case.call.server, &case.call.tool);
@@ -123,6 +142,52 @@ impl TestFile {
             })
             .collect()
     }
+}
+
+/// The decision and the deciding rules once the case's `before` calls and
+/// the policy's `[[flow]]` rules are counted.
+fn with_flow(policy: &Policy, case: &Case, verdict: &crate::Verdict) -> (Decision, Vec<String>) {
+    let mut decision = verdict.decision;
+    let mut deciding = verdict.deciding_rule_ids();
+    if decision == Decision::Deny {
+        return (decision, deciding);
+    }
+    let mut tainted: HashSet<Label> = HashSet::new();
+    for before in &case.before {
+        let arguments = Value::Object(before.arguments.clone());
+        let earlier = policy.evaluate(&ToolCall {
+            server: &before.server,
+            tool: &before.tool,
+            arguments: &arguments,
+        });
+        if earlier.decision != Decision::Deny {
+            tainted.extend(
+                policy
+                    .flow_sources(&before.server, &before.tool)
+                    .into_iter()
+                    .cloned(),
+            );
+        }
+    }
+    let hits: Vec<_> = policy
+        .flow_sinks(&case.call.server, &case.call.tool)
+        .filter(|rule| tainted.contains(&rule.after))
+        .collect();
+    let flow = hits.iter().map(|rule| rule.decision).max();
+    if let Some(flow) = flow
+        && flow > decision
+    {
+        decision = flow;
+        deciding.clear();
+    }
+    if flow == Some(decision) {
+        deciding.extend(
+            hits.iter()
+                .filter(|rule| rule.decision == decision)
+                .map(|rule| rule.rule_name()),
+        );
+    }
+    (decision, deciding)
 }
 
 #[cfg(test)]
@@ -184,6 +249,74 @@ mod tests {
         assert_eq!(passed, [true, false, false, true, false]);
         assert!(results[1].failures[0].contains("expected decision deny, got allow"));
         assert!(results[2].failures[0].contains("`other`"));
+    }
+
+    const FLOW_POLICY: &str = r#"
+        version = 1
+        [defaults]
+        decision = "allow"
+        [[label]]
+        match = { tool = "read_private" }
+        labels = { source = "private" }
+        [[label]]
+        match = { tool = ["post_public", "post_denied"] }
+        labels = { sink = "public" }
+        [[rule]]
+        id = "no-denied"
+        match = { tool = "post_denied" }
+        decision = "deny"
+        [[rule]]
+        id = "no-secret-read"
+        match = { tool = "read_private" }
+        args = [{ pointer = "/path", glob = "**/.env" }]
+        decision = "deny"
+        [[flow]]
+        id = "pp"
+        after = { label = "source=private", within = "10m" }
+        then = { label = "sink=public" }
+        decision = "ask"
+    "#;
+
+    #[test]
+    fn earlier_calls_make_flow_rules_testable() {
+        let policy = Config::from_toml(FLOW_POLICY).unwrap().policy;
+        let results = TestFile::from_toml(
+            r#"
+            [[case]]
+            name = "sink after source asks"
+            before = [{ server = "s", tool = "read_private" }]
+            call = { server = "s", tool = "post_public" }
+            expect = { decision = "ask", rule = "flow:pp" }
+
+            [[case]]
+            name = "sink alone passes"
+            call = { server = "s", tool = "post_public" }
+            expect = { decision = "allow" }
+
+            [[case]]
+            name = "a denied read leaves nothing behind"
+            before = [{ server = "s", tool = "read_private", arguments = { path = "/a/.env" } }]
+            call = { server = "s", tool = "post_public" }
+            expect = { decision = "allow" }
+
+            [[case]]
+            name = "a policy deny stays deny"
+            before = [{ server = "s", tool = "read_private" }]
+            call = { server = "s", tool = "post_denied" }
+            expect = { decision = "deny", rule = "no-denied" }
+
+            [[case]]
+            name = "wrong expectation fails"
+            before = [{ server = "s", tool = "read_private" }]
+            call = { server = "s", tool = "post_public" }
+            expect = { decision = "allow" }
+        "#,
+        )
+        .unwrap()
+        .run(&policy);
+        let passed: Vec<_> = results.iter().map(CaseResult::passed).collect();
+        assert_eq!(passed, [true, true, true, true, false]);
+        assert!(results[4].failures[0].contains("got ask"));
     }
 
     #[test]

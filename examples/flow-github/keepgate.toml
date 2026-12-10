@@ -1,0 +1,32 @@
+# A flow rule for a GitHub server: private data read, then written somewhere
+# public. Labels are given by hand; keepgate guesses nothing from tool names.
+#
+#   keepgate policy test --config examples/flow-github/keepgate.toml
+
+version = 1
+
+[defaults]
+decision = "allow"
+
+# A tool that reads private data is a source. A tool that writes where the
+# whole world can read is a sink. `match` works as in `[[rule]]`. Label every
+# tool that writes anywhere others can read: a write tool left out is a hole.
+# `search_code` is not a source here: it searches public code too, and
+# labelling it would ask after every search. The tool names are the GitHub
+# server's as far as we know; check them against `tools/list`
+# (`keepgate doctor --probe` lists which tools carry each label).
+[[label]]
+match = { server = "github", tool = ["get_file_contents", "list_secret_*"] }
+labels = { source = "private" }
+
+[[label]]
+match = { server = "github", tool = ["create_*", "add_*", "update_*", "push_*", "fork_*", "merge_*", "delete_*", "*_write"] }
+labels = { sink = "public" }
+
+# After a call to a source is answered, a call to a sink within ten minutes
+# is put to a person. Use `decision = "deny"` to refuse it instead.
+[[flow]]
+id = "private-then-public"
+after = { label = "source=private", within = "10m" }
+then = { label = "sink=public" }
+decision = "ask"

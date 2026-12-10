@@ -177,6 +177,40 @@ pub enum Event {
         /// Digest of the policy in force.
         policy: String,
     },
+    /// A call went to a tool that a `[[flow]]` rule watches, after a call to
+    /// a tool the rule names as its source. Neither call's arguments or
+    /// result are recorded: only the tools and the source call's `seq`.
+    Flow {
+        /// The upstream server.
+        server: String,
+        /// The id of the `[[flow]]` rule.
+        rule: String,
+        /// The tool whose answer started the window.
+        source: String,
+        /// `seq` of the [`Event::ToolCall`] record of that call.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source_seq: Option<u64>,
+        /// The tool that was called now.
+        sink: String,
+        /// What the rule decided: `ask` or `deny`. The `tool_call` record
+        /// that follows says how the call ended.
+        action: String,
+        /// Digest of the policy in force.
+        policy: String,
+    },
+    /// After the server's first complete tool listing: no tool it lists
+    /// carries a label that a `[[flow]]` rule needs, so the rule cannot
+    /// apply (usually a typo in a `[[label]]` matcher).
+    FlowUnlabelled {
+        /// The upstream server.
+        server: String,
+        /// The id of the `[[flow]]` rule.
+        rule: String,
+        /// The label no listed tool carries.
+        label: String,
+        /// Digest of the policy in force.
+        policy: String,
+    },
     /// A checkpoint: a statement that the log held `records` records, ending
     /// in a record with hash `head`, when it was written. Optionally signed.
     Checkpoint {

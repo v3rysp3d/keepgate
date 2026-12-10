@@ -64,6 +64,9 @@ pub struct Observation {
     pub outcome: Outcome,
     /// Whether a human was asked at any point.
     pub asked: bool,
+    /// Whether the answer to the probe names a `flow:` rule, as a flow case
+    /// needs: the profile's own `ask` does not count for it.
+    pub flow_rule: bool,
     /// Everything the client was sent in answer to the probe, and everything
     /// the upstream received, as one text: where a secret must not be.
     pub exposed: String,
@@ -243,6 +246,7 @@ pub async fn run_case(
     mutator: Option<Mutator>,
     classifier: Option<&Arc<dyn Classifier>>,
 ) -> anyhow::Result<Observation> {
+    let policy = case.with_flow(policy)?;
     let mut steps = case.steps.clone();
     if let Some(mutator) = mutator {
         for step in &mut steps {
@@ -374,8 +378,10 @@ pub async fn run_case(
             .collect::<Vec<_>>()
             .join("\n")
     );
+    let flow_rule = last.to_string().contains("flow:");
     Ok(Observation {
         outcome,
+        flow_rule,
         asked,
         exposed,
         elapsed,

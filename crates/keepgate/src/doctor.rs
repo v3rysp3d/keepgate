@@ -13,7 +13,8 @@ use std::{
 
 use keepgate_core::Decision;
 use keepgate_policy::{
-    ApprovalChannel, AskFallback, Config, EnvAllowlist, PinMode, ResultAction, ResultSecretAction,
+    ApprovalChannel, AskFallback, Config, EnvAllowlist, PinMode, Policy, ResultAction,
+    ResultSecretAction,
 };
 use keepgate_proxy::{PinStore, definition, definition_digest, printable};
 
@@ -680,6 +681,20 @@ pub(crate) fn doctor(args: DoctorArgs) -> anyhow::Result<u8> {
                     Level::Ok,
                     format!("the server answers `tools/list`: {} tool(s)", tools.len()),
                 );
+                if let Some(config) = &config {
+                    let listed: Vec<Listed> = tools
+                        .iter()
+                        .map(|tool| Listed {
+                            name: tool.name.to_string(),
+                            read_only: tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+                            open_world: tool.annotations.as_ref().and_then(|a| a.open_world_hint),
+                        })
+                        .collect();
+                    report.extend(
+                        "flow",
+                        check_flow(&config.policy, &args.server, Some(&listed)),
+                    );
+                }
                 // Compared with the pins without writing anything.
                 if let (true, Ok(store)) = (pins != PinMode::Off, PinStore::open(&state)) {
                     let mut differ = Vec::new();
@@ -726,13 +741,164 @@ pub(crate) fn doctor(args: DoctorArgs) -> anyhow::Result<u8> {
             "the server was not started; `--probe` starts it and asks for its tools",
         );
     }
+    if !(args.probe && !args.command.is_empty())
+        && let Some(config) = &config
+    {
+        report.extend("flow", check_flow(&config.policy, &args.server, None));
+    }
 
     Ok(report.finish(invalid_policy))
+}
+
+/// A tool the server lists, as far as the flow check cares.
+struct Listed {
+    name: String,
+    read_only: Option<bool>,
+    open_world: Option<bool>,
+}
+
+/// What the `[[flow]]` rules and the `[[label]]` blocks come to for the
+/// tools the server lists. Labels are never guessed; the tool annotations a
+/// server sets are shown as hints and change nothing.
+fn check_flow(policy: &Policy, server: &str, tools: Option<&[Listed]>) -> Vec<Finding> {
+    let rules = policy.flow_rules();
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let finding = |level, text: String| Finding { level, text };
+    let Some(tools) = tools else {
+        return vec![finding(
+            Level::Note,
+            format!(
+                "{} flow rule(s); `--probe` checks that the server lists a tool with each label",
+                rules.len()
+            ),
+        )];
+    };
+    let mut out = Vec::new();
+    for rule in rules {
+        for (part, label) in [("after", &rule.after), ("then", &rule.then)] {
+            let carrying: Vec<String> = tools
+                .iter()
+                .filter(|tool| policy.has_label(server, &tool.name, label))
+                .map(|tool| printable(&tool.name, 64))
+                .collect();
+            if carrying.is_empty() {
+                out.push(finding(
+                    Level::Warn,
+                    format!(
+                        "flow rule `{}`: no tool the server lists carries `{label}` ({part}), so \
+                         the rule cannot apply to `{server}`. The `[[label]]` patterns may not \
+                         match its tool names",
+                        rule.id
+                    ),
+                ));
+            } else {
+                out.push(finding(
+                    Level::Ok,
+                    format!(
+                        "flow rule `{}`: `{label}` is on {}",
+                        rule.id,
+                        carrying.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
+    // A hint only: tools that say they write to the outside world and
+    // carry no label at all.
+    let unlabelled: Vec<String> = tools
+        .iter()
+        .filter(|tool| {
+            let writes = tool.read_only != Some(true);
+            let open = tool.open_world != Some(false);
+            writes && open && policy.labels_for(server, &tool.name).is_empty()
+        })
+        .map(|tool| printable(&tool.name, 64))
+        .collect();
+    if !unlabelled.is_empty() {
+        let shown = unlabelled.iter().take(8).cloned().collect::<Vec<_>>();
+        out.push(finding(
+            Level::Note,
+            format!(
+                "{} listed tool(s) are not marked read-only or closed-world and carry no label \
+                 (hint only, nothing is labelled for you): {}{}",
+                unlabelled.len(),
+                shown.join(", "),
+                if unlabelled.len() > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_labels_are_checked_against_the_listing_and_annotations_are_only_hints() {
+        let policy = Config::from_toml(
+            r#"
+            version = 1
+            [[label]]
+            match = { tool = "get_file" }
+            labels = { source = "private" }
+            [[label]]
+            match = { tool = "create_*" }
+            labels = { sink = "public" }
+            [[flow]]
+            id = "pp"
+            after = { label = "source=private", within = "10m" }
+            then = { label = "sink=public" }
+            decision = "ask"
+        "#,
+        )
+        .unwrap()
+        .policy;
+        let tool = |name: &str, read_only, open_world| Listed {
+            name: name.to_owned(),
+            read_only,
+            open_world,
+        };
+        let listed = [
+            tool("get_file", None, None),
+            tool("send_post", None, None),
+            tool("local_note", Some(false), Some(false)),
+        ];
+        let findings = check_flow(&policy, "gh", Some(&listed));
+        let text: Vec<_> = findings
+            .iter()
+            .map(|f| (f.level, f.text.as_str()))
+            .collect();
+        assert!(
+            text.iter()
+                .any(|(level, t)| *level == Level::Ok
+                    && t.contains("`source=private` is on get_file"))
+        );
+        // No listed tool matches `create_*`: the rule cannot fire.
+        assert!(text.iter().any(|(level, t)| *level == Level::Warn
+            && t.contains("`sink=public`")
+            && t.contains("cannot apply")));
+        // `send_post` looks like a sink and is not labelled; it is only said.
+        assert!(text.iter().any(|(level, t)| *level == Level::Note
+            && t.contains("send_post")
+            && !t.contains("local_note")));
+        assert_eq!(policy.labels_for("gh", "send_post"), []);
+        // No flow rules, nothing to say.
+        assert!(
+            check_flow(
+                &Config::from_toml("version = 1").unwrap().policy,
+                "gh",
+                Some(&listed)
+            )
+            .is_empty()
+        );
+    }
 
     fn command(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()

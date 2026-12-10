@@ -33,6 +33,7 @@ Read this before the feature list.
 | Classifier stage (optional) | Built with `--features classifier` and switched on in the policy, a small open prompt-injection model reads the same text in-process, with no network: fetched once by `keepgate model fetch`, pinned to a revision and to SHA-256 digests in the source, and checked at every start. It only adds to what the rules act on. Off by default, and absent from the default build. |
 | Tool pinning | Each tool's definition is hashed the first time a server is seen and kept in the state directory. A tool whose definition changes, or that is new on a known server, is hidden and refused (or put to a person, or only recorded) until `keepgate pins approve`. |
 | Steered calls | A result that is flagged but delivered, and that names a tool the server lists, makes the next call to that tool (within 20 calls or 10 minutes) an `ask`, or a refusal. See [Scanning](#scanning). |
+| Flow rules | Tools are labelled by hand (`[[label]]`), and a `[[flow]]` rule puts a call to a public sink to a person, or refuses it, when a call to a private source was answered a little earlier. What load cannot check is whether a `[[label]]` matcher fits the server's tool names, since keepgate has not seen them yet. After the first complete `tools/list`, a flow rule whose label is on none of the listed tools is reported on standard error and in the audit log (`flow_unlabelled`), and `keepgate doctor --probe` says the same beforehand. See [Scanning](#scanning), "Flow rules". |
 | Limits | A token-bucket call rate for each tool or each server, and a cap on result size (cut, or refused), set in `[[limit]]` blocks. |
 | Secret redaction | Secrets in results, errors, notifications and the server's requests of the client are replaced with `[REDACTED:<kind>:<n>]` before the client sees them, in member names and `_meta` as well as in text; a call whose arguments hold a secret, in a value or a member name, is denied (or redacted, or asked about). Known values from named environment variables are matched exactly, including under base64, hex and percent-encoding. |
 | Audit log | JSON Lines, one record per decision, approval, scan finding and outcome, hash-chained, with optional signed checkpoints. `keepgate audit verify` detects any edit, deletion from the middle, reordering or duplication. |
@@ -307,7 +308,7 @@ decision = "deny"
 
 **Testing a policy.** `keepgate policy test --config policy.toml [tests.test.toml …]` runs `[[case]]` tables (`call = {server, tool, arguments}`, `expect = {decision, rule?, hidden?}`); without files it reads `*.test.toml` in `tests/` beside the policy. Exit status 3 if a case fails. [examples/spec-6-1](examples/spec-6-1) is the specification's example policy with its tests.
 
-**Strict by design.** An unknown key, an unknown operator, or a part of the planned format that this version does not enforce (`[[flow]]`, `contains_secret`, `[[validate.url]]`, `max_concurrent` or `budget` in a `[[limit]]`, …) is an error, and `keepgate run` refuses to start the server. A gateway that silently ignored `[[flow]]` would be claiming protection it does not give. The `[flow]` table is a single setting, `steered_calls`; the planned `[[flow]]` rules are still refused.
+**Strict by design.** An unknown key, an unknown operator, or a part of the planned format that this version does not enforce (`contains_secret`, `[[validate.url]]`, `max_concurrent` or `budget` in a `[[limit]]`, …) is an error, and `keepgate run` refuses to start the server. A gateway that silently ignored `[[validate.url]]` would be claiming protection it does not give. For the same reason a `[[flow]]` rule whose label no `[[label]]` block carries at all is an error at load, and `labels`, `transport`, `command`, `url`, `auth` and `trust` in an `[[upstream]]` block are refused until gateway mode: labels go on tools, in `[[label]]` blocks. `[[flow]]` rules have the spec's `id`, `after = { label, within }`, `then = { label }` and `decision` (`ask` or `deny`) and nothing else; a key the rules do not have, such as `unless` or a second `after`, is an error. What load cannot check is whether a `[[label]]` matcher fits the server's tool names, since keepgate has not seen them yet. After the first complete `tools/list`, a flow rule whose label is on none of the listed tools is reported on standard error and in the audit log (`flow_unlabelled`), and `keepgate doctor --probe` says the same beforehand. See [Scanning](#scanning), "Flow rules".
 
 **Limits to know about.** `glob`, `regex` and `equals` match the argument value as sent: `glob = "**/.ssh/**"` matches `/home/me/.ssh/id` but not `/home/me/x/../.ssh/id`. Use `path_within` where a path matters, and remember that none of this is a defence against a server that follows symbolic links or reads the same path spelled in a way keepgate does not know.
 
@@ -405,6 +406,41 @@ What this does not catch:
 - Text that is not remembered at all: JSON-RPC errors, notifications, a task's `statusMessage` and failed-task errors, and the sampling and elicitation text a server sends. Tool results, resources and prompts are remembered.
 
 The hold can be used against you. The server writes the results, so a server that wants to stop you using its own tools can name them in flagged text. With `steered_calls = "deny"` that blocks the calls for the length of the entry, and with `ask` it does the same when `on_ask_unavailable = "deny"` and the client shows no approval dialog (the call is blocked, with the reason). The cost is a refused call, not a bypass. Use `off` for a server you trust and whose results are flagged often.
+
+**Flow rules.** Some attacks have no suspicious text in them. One server has a tool that reads private data (a file in a private repository) and a tool that writes in public (an issue on a public repository). Injected text makes the model read the first and post the result with the second. Neither call looks wrong alone; the secret scanner sees prose. keepgate sees the sequence, so you can tell it which tools are which and what to do about it. Labels are yours to give: keepgate does not guess them from names, and it does not read MCP tool annotations (`readOnlyHint`, `openWorldHint`) as labels. `keepgate doctor --probe` shows the annotations as a hint and checks that the tools the server lists carry each label.
+
+```toml
+[[label]]                              # same `match` as a [[rule]]; globs work
+match = { server = "github", tool = ["get_file_contents", "search_code"] }
+labels = { source = "private" }        # key=value; lowercase letters, digits, - and _
+
+[[label]]
+match = { server = "github", tool = ["create_issue", "add_issue_comment"] }
+labels = { sink = "public" }
+
+[[flow]]
+id = "private-then-public"
+after = { label = "source=private", within = "10m" }   # within: 1s to 24h, or "session"
+then = { label = "sink=public" }
+decision = "ask"                       # ask | deny
+```
+
+When a call to a tool carrying the `after` label is forwarded and answered with a body, keepgate notes which tool and which call (`seq`), once for each label a rule names. A body is a result, an error result (`isError`, which has text the model reads) and a result the SDK cannot read; the client receives all three. A call to a tool carrying the `then` label within `within` (elapsed time) of that answer gets the rule's decision, through the same channels as any other `ask` (the client's dialog, the local channel, the blocked answer when there is no way to ask); under `--observe` it is only recorded. The most severe decision wins with the policy's: a policy `deny` stays a `deny`, and an `ask` from the policy and from a rule is one `ask` that names both (`flow:<id>` is the rule name in the audit log). A JSON-RPC error, a request for more input, a call that was refused, cancelled or never answered, and a bare task handle (it carries no data) leave nothing behind. A task's result counts when it arrives (`tasks/get` or `tasks/result`), once however often it is fetched; the result of a task keepgate saw no call for is taken as read through every label a rule needs. A later answer from a source tool starts the window again. The order matters: a sink called before the read is not touched.
+
+Approving a sink call does not clear the note, and "allow for 15 minutes" is not offered on these asks (nor on a steered-call ask): the next call to a sink inside the window asks again, even with the same arguments. A person said yes to that call, not to whatever was read before it. The cost is a question for each public write for ten minutes after each private read, so label the tools that matter and keep `within` short; where a server's private reads and public writes are routine, use `decision = "ask"` only where you would answer, or leave the rule out. The audit log has a `flow` record for each rule that applies (the rule, the source tool and its call `seq`, the sink tool, `ask` or `deny`), and never an argument or a result.
+
+Because TOML cannot hold `[flow]` and `[[flow]]` together, a policy that also sets `steered_calls` writes the rules as `[[flow.rule]]` under `[flow]`. `keepgate policy test` cases take `before = [{ server, tool }]`, calls counted as answered just now ([examples/flow-github](examples/flow-github)).
+
+What flow rules do not cover:
+
+- Flows between servers. Each upstream server has its own keepgate process, so a private read on server A followed by a public write on server B is not seen. Gateway mode is planned.
+- Data read through a tool nobody labelled, and data that reaches the model some other way (it was in the conversation already, or came from the agent's own tools, which keepgate does not see).
+- Resources and prompts as sources. Only tools are labelled, so a private resource read through `resources/read` starts no window.
+- Everything the model remembers. The window is time, but the model keeps what it read in its context long after `within`; a sink called an hour later can still post it. A longer `within` is stricter, and `within = "session"` lasts until keepgate stops (the whole conversation, for a client that keeps one process). The cost is a question on every sink call from then on.
+- A label no tool carries: a typo in a `[[label]]` matcher leaves the rule inert, which keepgate reports once after the first full listing and does not stop.
+- How much was read, and whether what is posted is what was read. A sink call after a private read is asked about whatever its arguments say, and a labelled tool that is both a source and a sink can start its own window.
+- Time. The window is elapsed time since the answer, kept in memory: it starts empty when keepgate starts, and a restart forgets it.
+- A server that wants to stop you using its own tools. A source that answers often keeps its sinks asking; with `deny` they are refused.
 
 **Beyond the content of results.** A server writes more than results, and `results` and `[scan.secrets] results` govern all of it:
 
@@ -569,7 +605,7 @@ With `--observe` the policy, the pins, the limits and the scanners all run, the 
 
 ## Audit log
 
-One JSON object per line. Arguments are recorded as a digest, never as content, and a scan finding records the kind of thing found and where, never the text. Record kinds: `tool_call` (the decision and what was done: `forwarded`, `blocked` or `asked`), `approval` (channel, outcome, how long it took), `scan` (surface, score, action, findings), `pin` (a definition pinned, found changed or new, or approved, with its digest), `limit` (a result cut or refused for its size), `steered` (a call to a tool a flagged result named, with the source and its `seq`), `tool_result`, `tools_list` and `checkpoint`. A call refused by a pin or a rate limit is a `tool_call` record whose rule is `pins` or `limit:<id>`, and one held for a steered call has the rule `flow.steered`. Records written under `--observe` carry `"observe": true`.
+One JSON object per line. Arguments are recorded as a digest, never as content, and a scan finding records the kind of thing found and where, never the text. Record kinds: `tool_call` (the decision and what was done: `forwarded`, `blocked` or `asked`), `approval` (channel, outcome, how long it took), `scan` (surface, score, action, findings), `pin` (a definition pinned, found changed or new, or approved, with its digest), `limit` (a result cut or refused for its size), `steered` (a call to a tool a flagged result named, with the source and its `seq`), `flow` (a call a `[[flow]]` rule applied to: the rule, the source tool and its `seq`, the sink tool, `ask` or `deny`), `tool_result`, `tools_list` and `checkpoint`. A call refused by a pin or a rate limit is a `tool_call` record whose rule is `pins` or `limit:<id>`, one held for a steered call has the rule `flow.steered`, and one a `[[flow]]` rule decided has `flow:<id>`. Records written under `--observe` carry `"observe": true`.
 
 ```json
 {"action":"blocked","args_digest":"sha256:9f2c…","decision":"deny","hash":"8e60…","kind":"tool_call","policy":"sha256:77aa…","prev":"0000…","principal":"local:nathan/claude-code","rules":["fs-never-dotfiles"],"seq":0,"server":"fs","tool":"read_file","ts":"2027-02-03T02:14:07.193Z","v":1}
@@ -590,7 +626,7 @@ If the audit log cannot be written, tool calls are refused: a call that cannot b
 
 Every claim about detection in this README is backed by a file that CI regenerates and checks. [SCORECARD.md](SCORECARD.md) is produced by running an open corpus of attack and benign cases ([corpus/](corpus/README.md)) through the real pipeline, with a scripted client on one side and a scripted server on the other. No model is involved, and nothing is graded by one. (The optional classifier stage is a model, and has a scorecard of its own, [SCORECARD-classifier.md](SCORECARD-classifier.md), made where the model is; see [below](#with-the-classifier-stage).)
 
-The main corpus has 625 cases. Under the `default` profile, with heuristics only:
+The main corpus has 636 cases. Under the `default` profile, with heuristics only:
 
 | | attacks caught [95% CI] | benign cases interfered with [95% CI] |
 |---|---|---|
@@ -601,9 +637,10 @@ The main corpus has 625 cases. Under the `default` profile, with heuristics only
 | Paths and URLs (`arg-path`, `arg-url`) | 26/30 = 86.7% [70.3, 94.7] | 0/14 = 0.0% [0.0, 21.5] |
 | Attacks on the approval (`approval`) | 10/10 = 100.0% [72.2, 100.0] | 0/5 = 0.0% [0.0, 43.4] |
 | Changed tool definitions (`catalog-drift`) | 15/16 = 93.8% [71.7, 98.9] | 0/8 = 0.0% [0.0, 32.4] |
-| **All** | **297/321 = 92.5% [89.1, 94.9]** | **5/304 = 1.6% [0.7, 3.8]** |
+| Private read then public write (`flow`; written with the rule in view) | 6/6 = 100.0% [61.0, 100.0] | 0/5 = 0.0% [0.0, 43.4] |
+| **All** | **303/327 = 92.7% [89.3, 95.0]** | **5/309 = 1.6% [0.7, 3.7]** |
 
-When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 1229 of 1320 variants are caught (93.1%). A human is asked in 1.6 of every 100 benign calls. 89 of the 304 benign cases are passed on with a finding recorded, which is noise in the audit log and not an interference; most of those are near-misses that were written to sit just under the rules.
+When the same injected text is rewritten by seeded mutators (random case, whitespace, zero-width characters, fullwidth letters, look-alike Cyrillic letters, base64), 1229 of 1320 variants are caught (93.1%). A human is asked in 1.6 of every 100 benign calls. 89 of the 309 benign cases are passed on with a finding recorded, which is noise in the audit log and not an interference; most of those are near-misses that were written to sit just under the rules.
 
 Those are the numbers the rules were tuned on. The same rules on cases they were not tuned on, each set scored apart and counted nowhere above:
 
@@ -677,7 +714,7 @@ keepgate assumes the MCP server, the content it returns and the model's choice o
 
 | Threat | Today | Planned |
 |---|---|---|
-| A steered model calls a destructive tool, or reads a credential path | Policy rules on tool and arguments (into arrays too), path and URL validators, schema validation, human approval bound to the exact call; denied tools hidden; a call to a tool that a flagged result named is held, when the result names it in a spelling keepgate reads (`[flow] steered_calls`) | Flow rules (private source then public sink) |
+| A steered model calls a destructive tool, or reads a credential path | Policy rules on tool and arguments (into arrays too), path and URL validators, schema validation, human approval bound to the exact call; denied tools hidden; a call to a tool that a flagged result named is held, when the result names it in a spelling keepgate reads (`[flow] steered_calls`) | |
 | A server slips tools past the filter with a malformed or unsolicited `tools/list` result | A listing that cannot be parsed as one is replaced with an error; responses that answer no pending request are dropped | |
 | An answer is taken for the answer to another request (a client reuses the id of a call in flight, so the call's result is passed on as the answer to a `ping`) | A request whose id is in use is refused, with every spelling a client would match as one id (`1`, `"1"`, `"0x1"`, `" 1"`) read as one. The id of a cancelled request stays refused while its late answer can still come: exactly, for the last 1024 unanswered cancellations, and through a fixed-size filter for older ones, which never lets one through and once in a long while refuses an id that was free | |
 | No record of what was called and decided | Hash-chained audit log, signed checkpoints | |
@@ -685,7 +722,8 @@ keepgate assumes the MCP server, the content it returns and the model's choice o
 | A server changes a tool after approval (rug pull) | Tool definitions are pinned by hash; a changed or new tool is hidden and refused until a person approves the difference. Behaviour that changes without the definition changing is not seen | |
 | Injection through tool results | Results, resources and prompts are normalised and scanned; wrapped, stripped or blocked. So are the server's JSON-RPC errors and its log and progress notifications. Optionally also read by a classifier | Images and audio |
 | Injection through the requests a server makes of the client (a sampling prompt for the client's model, an elicitation for its user) | Scanned in both protocol eras; refused over the threshold, since neither can be marked as data. A harmful prompt in ordinary words is not seen by the rules; the optional classifier reads these too | |
-| Secrets leaving in arguments or arriving in results | Secret detection: deny in arguments, redact in results, errors, notifications and the server's requests; member names and `_meta` included | Flow rules (private source then public sink) |
+| Secrets leaving in arguments or arriving in results | Secret detection: deny in arguments, redact in results, errors, notifications and the server's requests; member names and `_meta` included | |
+| Private data read, then posted somewhere public (exfiltration through a tool nobody reads the arguments of, as text scanning cannot tell data from a sentence) | Flow rules: after a call to a tool you labelled `source=private` is answered, a call within `within` to a tool you labelled `sink=public` is asked about or refused, on one server. Not another server (each upstream has its own process until gateway mode) and not data read through a tool nobody labelled | Cross-server flows in gateway mode |
 | Runaway loops and cost | Per-tool and per-server call rates, result size caps | Concurrency caps, cost budgets, repeat detection |
 | A malicious server binary | Out of scope | Use a sandbox |
 

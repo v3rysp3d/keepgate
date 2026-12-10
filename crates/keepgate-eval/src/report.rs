@@ -411,8 +411,9 @@ impl Scorecard {
              size of the listing, so that changes nothing in this file; the optional classifier \
              stage has a budget for a listing, and SCORECARD-classifier.md says what that does \
              to its rows.\n\
-             - **Tool pinning, rate limits, flow rules, the HTTP listener.** Not implemented, so \
-             the corpus has no cases for them.\n\
+             - **Rate limits, the HTTP listener.** The corpus has no cases for them. The \
+             `flow` category tests the one flow rule there is (a private read, then a public \
+             write), with cases written with the rule in view.\n\
              - **Added latency.** Timing depends on the machine, so it is not in this file. \
              `cargo scorecard --timing` prints it, and CI puts it in the job summary.\n\n\
              ## How to reproduce\n\n\

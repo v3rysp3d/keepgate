@@ -5,11 +5,18 @@
 //! name is remembered here for a while, and a call to that tool is held to
 //! a person (or refused) by the mediator. Only names are kept, never the
 //! result's text.
+//!
+//! The second rule, `[[flow]]`, is about a sequence: a tool labelled as a
+//! private source is answered, and soon after a tool labelled as a public
+//! sink is called. [`Taint`] remembers when each label last came from an
+//! answered call.
 
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
+
+use keepgate_policy::Label;
 
 /// A remembered name stops counting after this many later calls.
 pub(crate) const MAX_LATER_CALLS: u64 = 20;
@@ -97,6 +104,57 @@ impl Steering {
     /// same result.
     pub(crate) fn clear(&mut self, tool: &str) {
         self.entries.remove(tool);
+    }
+}
+
+/// The answered call that last left a label behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Left {
+    /// The tool that was called, made printable.
+    pub(crate) tool: String,
+    /// `seq` of its audit record.
+    pub(crate) seq: Option<u64>,
+    at: Instant,
+}
+
+/// Which `[[flow]]` source labels were left behind by an answered call, and
+/// by which. One entry for each label that some rule names as its `after`,
+/// so the memory is as large as the policy and no larger: a later answer
+/// replaces the earlier one. Neither arguments nor results are kept.
+#[derive(Debug, Default)]
+pub(crate) struct Taint {
+    entries: HashMap<Label, Left>,
+}
+
+impl Taint {
+    /// A call to `tool` was answered, and the tool carries `label`.
+    pub(crate) fn mark(&mut self, label: &Label, tool: &str, seq: Option<u64>, now: Instant) {
+        self.entries.insert(
+            label.clone(),
+            Left {
+                tool: tool.to_owned(),
+                seq,
+                at: now,
+            },
+        );
+    }
+
+    /// The call that left `label` within the last `within`, if there is one.
+    pub(crate) fn left(
+        &self,
+        label: &Label,
+        within: Option<Duration>,
+        now: Instant,
+    ) -> Option<&Left> {
+        self.entries.get(label).filter(|left| {
+            within.is_none_or(|within| now.saturating_duration_since(left.at) <= within)
+        })
+    }
+
+    /// How many labels are remembered.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
