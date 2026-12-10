@@ -414,6 +414,12 @@ where
                 drain(&mut state.to_downstream).await;
             }
         }
+        // Nothing more is recorded from here, so finish the audit log now
+        // (dropping the mediator writes its closing checkpoint). Closing the
+        // transports below can take seconds, as it waits for the server to
+        // exit, and a client that has stopped waiting for keepgate kills it
+        // then; the checkpoint must not be left until after that.
+        drop(state);
         // Closing the child-process transport waits for the server to exit,
         // and kills it if it does not.
         let upstream_closed = upstream.close().await;
