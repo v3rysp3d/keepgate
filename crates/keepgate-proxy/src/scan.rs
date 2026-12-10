@@ -21,6 +21,7 @@ use keepgate_core::digest_json;
 use keepgate_detect::{
     classifier::{self, Basis, Cascade, Classifier, Level, Verdict},
     injection::{self, Family, TextScan},
+    normalize,
     secrets::{Redactor, SecretScanner},
 };
 use keepgate_policy::{
@@ -1257,6 +1258,13 @@ impl Scanner {
             // may name.
             let tracking = self.steering && !self.tools.is_empty();
             let mut normalised: Vec<String> = Vec::new();
+            // What the model may read that is not in `normalised`: hidden
+            // and decoded pieces, text past the scan limit, and the JSON
+            // with its member names.
+            let mut also: Vec<String> = Vec::new();
+            if tracking && named {
+                also.push(document.clone());
+            }
             let mut oversize_block = false;
             for (place, text) in &mut leaves {
                 if text.len() > max {
@@ -1284,7 +1292,12 @@ impl Scanner {
                 }
                 if tracking {
                     normalised.push(scan.normalized.text.clone());
-                    normalised.extend(scan.normalized.pieces.iter().map(|p| p.text.clone()));
+                    also.extend(scan.normalized.pieces.iter().map(|p| p.text.clone()));
+                    // Past the limit, passed on unscanned under `flag`.
+                    let rest = &text[prefix(text, max).len()..];
+                    if !rest.is_empty() && injection.oversize == OversizeAction::Flag {
+                        normalised.push(normalize::normalize(rest).text);
+                    }
                 }
                 scans.push((!scan.findings.is_empty()).then_some(scan));
             }
@@ -1492,7 +1505,26 @@ impl Scanner {
                 return report;
             }
             if tracking && (level >= Level::Flag || score >= injection.flag_threshold) {
-                report.steers = flow::mentioned(normalised.iter().map(String::as_str), &self.tools);
+                // The text as it reads in every copy the scan reads: with
+                // look-alike letters folded, and with digits for letters.
+                // The blocks of a result are joined, so a name cut between
+                // two of them is read whole.
+                let mut docs = vec![normalised.join("\n")];
+                docs.extend(also);
+                for doc in docs.clone() {
+                    docs.extend(flow::decoded_runs(&doc));
+                }
+                for doc in docs.clone() {
+                    let folded = normalize::fold_confusables(&doc);
+                    let latin = folded.as_ref().map_or(doc.as_str(), |f| f.text.as_str());
+                    if let Some(leet) = normalize::fold_leet(latin) {
+                        docs.push(leet);
+                    }
+                    if let Some(folded) = folded {
+                        docs.push(folded.text);
+                    }
+                }
+                report.steers = flow::mentioned(docs.iter().map(String::as_str), &self.tools);
             }
         }
 

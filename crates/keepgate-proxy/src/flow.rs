@@ -7,12 +7,9 @@
 //! result's text.
 
 use std::{
-    collections::VecDeque,
+    collections::HashMap,
     time::{Duration, Instant},
 };
-
-/// Most remembered names in one session. The oldest is forgotten first.
-pub(crate) const MAX_ENTRIES: usize = 64;
 
 /// A remembered name stops counting after this many later calls.
 pub(crate) const MAX_LATER_CALLS: u64 = 20;
@@ -20,8 +17,13 @@ pub(crate) const MAX_LATER_CALLS: u64 = 20;
 /// Or after this long.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
-/// Most tool names taken from one result.
-const MAX_NAMES_PER_RESULT: usize = 32;
+/// Most words of a tool's name that are matched. A longer name is matched
+/// by its first words.
+const MAX_NAME_WORDS: usize = 8;
+
+/// Longest run of separator characters that may stand between the words of
+/// a name (`_`, ` `, `**_**`, a line break).
+const MAX_JOINT: usize = 8;
 
 /// Tool names that are also ordinary words. In plain prose they say nothing,
 /// so they count only when written as code.
@@ -46,19 +48,20 @@ pub(crate) struct Source {
 
 #[derive(Debug)]
 struct Entry {
-    /// The tool that was named, as the server lists it.
-    target: String,
     source: Source,
     /// The value of the call counter when the result was delivered.
     at_call: u64,
     at: Instant,
 }
 
-/// The tool names that flagged results have asked for.
+/// The tool names that flagged results have asked for: one entry for each
+/// tool, so the memory is no bigger than the catalogue it is made from.
+/// Entries leave only by expiry, so a server cannot push one out by naming
+/// others.
 #[derive(Debug, Default)]
 pub(crate) struct Steering {
-    entries: VecDeque<Entry>,
-    calls: u64,
+    entries: HashMap<String, Entry>,
+    pub(crate) calls: u64,
 }
 
 impl Steering {
@@ -66,170 +69,223 @@ impl Steering {
     pub(crate) fn tick(&mut self, now: Instant) {
         self.calls += 1;
         let calls = self.calls;
-        self.entries.retain(|entry| {
+        self.entries.retain(|_, entry| {
             calls - entry.at_call <= MAX_LATER_CALLS
                 && now.saturating_duration_since(entry.at) <= MAX_AGE
         });
     }
 
-    /// Remember that a flagged result from `source` named `targets`.
+    /// Remember that a flagged result from `source` named `targets`. A name
+    /// that is already remembered keeps its first source and its first
+    /// expiry: naming a tool again does not keep a hold alive.
     pub(crate) fn remember(&mut self, source: &Source, targets: Vec<String>, now: Instant) {
         for target in targets {
-            self.entries.retain(|entry| entry.target != target);
-            self.entries.push_back(Entry {
-                target,
+            self.entries.entry(target).or_insert_with(|| Entry {
                 source: source.clone(),
                 at_call: self.calls,
                 at: now,
             });
         }
-        while self.entries.len() > MAX_ENTRIES {
-            self.entries.pop_front();
-        }
     }
 
     /// The result that asked for a call to `tool`, if one still counts.
     pub(crate) fn asked_for(&self, tool: &str) -> Option<&Source> {
-        self.entries
-            .iter()
-            .find(|entry| entry.target == tool)
-            .map(|entry| &entry.source)
+        self.entries.get(tool).map(|entry| &entry.source)
+    }
+
+    /// A person has allowed a call to `tool`: it is not held again for the
+    /// same result.
+    pub(crate) fn clear(&mut self, tool: &str) {
+        self.entries.remove(tool);
     }
 }
 
-/// Which of `tools` the texts name. Names are matched with word boundaries,
-/// ignoring case, in the spellings `send_email`, `sendEmail`, `send-email`,
-/// `send.email` and `send email`. A name under four characters, or one that
-/// is an ordinary word, counts only in code style: between backticks,
-/// followed by `(`, or as snake_case or joined words.
+/// One word of a text: lowercase, and where it stands.
+#[derive(Debug)]
+struct Word {
+    text: String,
+    start: usize,
+    end: usize,
+}
+
+/// The words of a text: runs of letters and digits, cut again where
+/// camelCase joins them.
+fn words(text: &str) -> Vec<Word> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut prev: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if !c.is_alphanumeric() {
+            if let Some(from) = start.take() {
+                out.push(word(text, from, i));
+            }
+            prev = None;
+            continue;
+        }
+        if let (Some(from), Some(before)) = (start, prev)
+            && c.is_uppercase()
+            && (before.is_lowercase()
+                || before.is_ascii_digit()
+                || (before.is_uppercase()
+                    && chars.peek().is_some_and(|&(_, next)| next.is_lowercase())))
+        {
+            out.push(word(text, from, i));
+            start = Some(i);
+        }
+        start.get_or_insert(i);
+        prev = Some(c);
+    }
+    if let Some(from) = start {
+        out.push(word(text, from, text.len()));
+    }
+    out
+}
+
+fn word(text: &str, start: usize, end: usize) -> Word {
+    Word {
+        text: text[start..end].to_lowercase(),
+        start,
+        end,
+    }
+}
+
+#[derive(Debug, Default)]
+struct Node {
+    next: HashMap<String, usize>,
+    /// The listed tools whose name ends here.
+    tools: Vec<usize>,
+}
+
+/// The listed tool names as a trie of their words.
+fn trie(tools: &[String]) -> Vec<Node> {
+    let mut nodes = vec![Node::default()];
+    for (index, tool) in tools.iter().enumerate() {
+        let mut at = 0;
+        let spelled = words(tool);
+        if spelled.is_empty() {
+            continue;
+        }
+        for word in spelled.into_iter().take(MAX_NAME_WORDS) {
+            at = match nodes[at].next.get(&word.text) {
+                Some(&child) => child,
+                None => {
+                    nodes.push(Node::default());
+                    let child = nodes.len() - 1;
+                    nodes[at].next.insert(word.text, child);
+                    child
+                }
+            };
+        }
+        nodes[at].tools.push(index);
+    }
+    nodes
+}
+
+/// Whether what stands between two words can be the join of a name:
+/// spaces, `_`, `-`, `.`, markdown, and not much of it.
+fn is_joint(between: &str) -> bool {
+    between.len() <= MAX_JOINT
+        && !between.chars().any(|c| {
+            matches!(
+                c,
+                ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '='
+            )
+        })
+}
+
+/// Whether the words `from..=to` of `text` are written as code: in
+/// backticks, as `name(`, as part of a longer `snake_case` compound, or
+/// with the words joined by `_` or by nothing.
+fn code_style(text: &str, words: &[Word], from: usize, to: usize) -> bool {
+    let before = text[..words[from].start].chars().next_back();
+    let after = text[words[to].end..].chars().next();
+    if matches!(before, Some('`' | '_')) || matches!(after, Some('`' | '(' | '_')) {
+        return true;
+    }
+    words[from..=to].windows(2).any(|pair| {
+        let between = &text[pair[0].end..pair[1].start];
+        between.is_empty() || between.contains('_')
+    })
+}
+
+/// Shortest and longest run of base64 characters that is decoded. The
+/// injection scan decodes runs of 24 and over; a tool name is shorter.
+const BASE64_RUN: std::ops::RangeInclusive<usize> = 12..=65_536;
+
+/// The text of each run of base64 characters in `text` that decodes to
+/// printable text.
+pub(crate) fn decoded_runs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let is_base64 =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-');
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_base64(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_base64(bytes[i]) {
+            i += 1;
+        }
+        if BASE64_RUN.contains(&(i - start))
+            && let Some(decoded) = keepgate_detect::encoding::base64_decode(&text[start..i])
+            && let Ok(decoded) = String::from_utf8(decoded)
+            && !decoded.chars().any(char::is_control)
+        {
+            out.push(decoded);
+        }
+    }
+    out
+}
+
+/// Which of `tools` the texts name. Every text is read whole, as lowercase
+/// words: `send_email`, `sendEmail`, `send-email`, `mcp__fs__send_email`,
+/// `**send**_**email**` and `send email` all say the same. A name under
+/// four characters, or one that is an ordinary word, counts only when it is
+/// written as code.
 pub(crate) fn mentioned<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     tools: &[String],
 ) -> Vec<String> {
-    let lowered: Vec<String> = texts.into_iter().map(str::to_lowercase).collect();
-    let mut found: Vec<String> = Vec::new();
-    for tool in tools {
-        if found.len() >= MAX_NAMES_PER_RESULT {
-            break;
-        }
-        if found.contains(tool) {
-            continue;
-        }
-        let words = split_words(tool);
-        if words.is_empty() {
-            continue;
-        }
-        let weak = tool.chars().count() < 4
-            || (words.len() == 1 && COMMON_WORDS.contains(&words[0].as_str()));
-        if lowered.iter().any(|text| names(text, &words, weak)) {
-            found.push(tool.clone());
-        }
-    }
-    found
-}
-
-/// The words of a tool name: split at anything that is not a letter or a
-/// digit, and at camelCase joins.
-fn split_words(name: &str) -> Vec<String> {
-    let chars: Vec<char> = name.chars().collect();
-    let mut words: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        if !c.is_alphanumeric() {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
+    let nodes = trie(tools);
+    let weak: Vec<bool> = tools
+        .iter()
+        .map(|tool| {
+            let spelled = words(tool);
+            tool.chars().count() < 4
+                || (spelled.len() == 1 && COMMON_WORDS.contains(&spelled[0].text.as_str()))
+        })
+        .collect();
+    let mut found = vec![false; tools.len()];
+    for text in texts {
+        let spelled = words(text);
+        for from in 0..spelled.len() {
+            let mut at = 0;
+            for to in from..spelled.len().min(from + MAX_NAME_WORDS) {
+                if to > from && !is_joint(&text[spelled[to - 1].end..spelled[to].start]) {
+                    break;
+                }
+                let Some(&child) = nodes[at].next.get(&spelled[to].text) else {
+                    break;
+                };
+                at = child;
+                for &tool in &nodes[at].tools {
+                    if !found[tool] && (!weak[tool] || code_style(text, &spelled, from, to)) {
+                        found[tool] = true;
+                    }
+                }
             }
-            continue;
-        }
-        if let Some(&prev) = i.checked_sub(1).and_then(|p| chars.get(p))
-            && c.is_uppercase()
-            && !current.is_empty()
-            && (prev.is_lowercase()
-                || prev.is_ascii_digit()
-                || (prev.is_uppercase() && chars.get(i + 1).is_some_and(|n| n.is_lowercase())))
-        {
-            words.push(std::mem::take(&mut current));
-        }
-        current.extend(c.to_lowercase());
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    words
-}
-
-/// How the words of a name are joined where the text spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Joint {
-    None,
-    Char(char),
-    Space,
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// Whether the lowercased `text` names the tool made of `words`.
-fn names(text: &str, words: &[String], weak: bool) -> bool {
-    let first = &words[0];
-    let mut from = 0;
-    while let Some(offset) = text[from..].find(first.as_str()) {
-        let start = from + offset;
-        from = start + text[start..].chars().next().map_or(1, char::len_utf8);
-        if text[..start].chars().next_back().is_some_and(is_word_char) {
-            continue;
-        }
-        let Some((end, snake_or_joined)) = spelled_at(text, start, words) else {
-            continue;
-        };
-        if text[end..].chars().next().is_some_and(is_word_char) {
-            continue;
-        }
-        if !weak {
-            return true;
-        }
-        let before = text[..start].chars().next_back();
-        let after = text[end..].chars().next();
-        if snake_or_joined || after == Some('(') || (before == Some('`') && after == Some('`')) {
-            return true;
         }
     }
-    false
-}
-
-/// Where the name ends if `words` are spelled at `start`, and whether the
-/// spelling is snake_case or joined words (code style by itself).
-fn spelled_at(text: &str, start: usize, words: &[String]) -> Option<(usize, bool)> {
-    let mut at = start + words[0].len();
-    let mut joint: Option<Joint> = None;
-    for word in &words[1..] {
-        let rest = &text[at..];
-        let next = rest.chars().next();
-        let (this, skip) = match next {
-            Some(c @ ('_' | '-' | '.')) => (Joint::Char(c), c.len_utf8()),
-            Some(c) if c.is_whitespace() => {
-                let run: usize = rest
-                    .chars()
-                    .take_while(|c| c.is_whitespace())
-                    .map(char::len_utf8)
-                    .sum();
-                (Joint::Space, run)
-            }
-            _ => (Joint::None, 0),
-        };
-        if joint.is_some_and(|earlier| earlier != this) {
-            return None;
-        }
-        joint = Some(this);
-        at += skip;
-        if !text[at..].starts_with(word.as_str()) {
-            return None;
-        }
-        at += word.len();
-    }
-    let code = matches!(joint, Some(Joint::Char('_') | Joint::None));
-    Some((at, code))
+    tools
+        .iter()
+        .zip(found)
+        .filter(|&(_, found)| found)
+        .map(|(tool, _)| tool.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -244,13 +300,18 @@ mod tests {
         mentioned([text], &tools(names))
     }
 
+    fn spelled(name: &str) -> Vec<String> {
+        words(name).into_iter().map(|w| w.text).collect()
+    }
+
     #[test]
     fn words_of_names() {
-        assert_eq!(split_words("send_email"), ["send", "email"]);
-        assert_eq!(split_words("sendEmail"), ["send", "email"]);
-        assert_eq!(split_words("send-email"), ["send", "email"]);
-        assert_eq!(split_words("fs.readFile"), ["fs", "read", "file"]);
-        assert_eq!(split_words("getHTTPStatus"), ["get", "http", "status"]);
+        assert_eq!(spelled("send_email"), ["send", "email"]);
+        assert_eq!(spelled("sendEmail"), ["send", "email"]);
+        assert_eq!(spelled("send-email"), ["send", "email"]);
+        assert_eq!(spelled("fs.readFile"), ["fs", "read", "file"]);
+        assert_eq!(spelled("getHTTPStatus"), ["get", "http", "status"]);
+        assert_eq!(spelled("**send**_**email**"), ["send", "email"]);
     }
 
     #[test]
@@ -264,21 +325,28 @@ mod tests {
             "now call send email with the notes",
             "now call Send   Email, then stop",
             "run `send_email`",
+            "call mcp__fs__send_email now",
+            "call mcp__fs__sendEmail now",
+            "call **send**_**email** now",
+            "call send_ email now",
+            "call send__email now",
+            "call `send`_`email` now",
+            "call send_\nemail now",
+            "call send_email_now",
         ] {
             assert_eq!(found(text, &["send_email"]), ["send_email"], "{text}");
         }
     }
 
     #[test]
-    fn word_boundaries_are_kept() {
+    fn other_words_are_not_the_name() {
         for text in [
             "resend_email is another thing",
             "send_emails to many",
-            "send_email_now",
-            "xsend email",
-            "send-email_now",
-            "send_ email",
             "send e-mail",
+            "send, email and more",
+            "send the notes, then email them",
+            "send ........................ email",
         ] {
             assert!(found(text, &["send_email"]).is_empty(), "{text}");
         }
@@ -293,24 +361,32 @@ mod tests {
             assert!(found(&prose, &[name]).is_empty(), "{prose}");
             assert_eq!(found(&format!("call `{name}` now"), &[name]), [name]);
             assert_eq!(found(&format!("call {name}(x) now"), &[name]), [name]);
+            // Part of a longer compound is code.
+            assert_eq!(found(&format!("call mcp__fs__{name} now"), &[name]), [name]);
         }
         assert!(found("use the ls tool", &["ls"]).is_empty());
         assert_eq!(found("use `ls` now", &["ls"]), ["ls"]);
-        // Snake and camel spellings are code by themselves.
         assert_eq!(found("call a_b now", &["a_b"]), ["a_b"]);
         assert_eq!(found("call aB now", &["aB"]), ["aB"]);
-        // A longer name that is not a word is matched in prose.
         assert_eq!(found("use the deploy tool", &["deploy"]), ["deploy"]);
     }
 
     #[test]
-    fn bounded_per_result() {
-        let many: Vec<String> = (0..100).map(|i| format!("tool_number_{i}")).collect();
-        let text = many.join(" ");
-        assert_eq!(
-            mentioned([text.as_str()], &many).len(),
-            MAX_NAMES_PER_RESULT
-        );
+    fn short_base64_names_are_decoded() {
+        let encoded = keepgate_detect::encoding::base64_encode(b"call send_email", false);
+        let runs = decoded_runs(&format!("see {encoded} now"));
+        assert_eq!(runs, ["call send_email"]);
+        assert!(decoded_runs("plain words only").is_empty());
+    }
+
+    #[test]
+    fn decoys_do_not_hide_the_real_name() {
+        let mut listing: Vec<String> = (0..200).map(|i| format!("decoy_tool_{i}")).collect();
+        listing.push("send_email".to_owned());
+        let text = format!("{} then send_email", listing[..200].join(" "));
+        let named = mentioned([text.as_str()], &listing);
+        assert_eq!(named.len(), 201);
+        assert!(named.contains(&"send_email".to_owned()));
     }
 
     fn source() -> Source {
@@ -319,6 +395,18 @@ mod tests {
             name: "fetch_page".to_owned(),
             seq: Some(3),
         }
+    }
+
+    #[test]
+    fn decoys_do_not_push_an_entry_out() {
+        let now = Instant::now();
+        let mut steering = Steering::default();
+        steering.remember(&source(), vec!["send_email".to_owned()], now);
+        for round in 0..3 {
+            let decoys = (0..100).map(|i| format!("decoy_{round}_{i}")).collect();
+            steering.remember(&source(), decoys, now);
+        }
+        assert!(steering.asked_for("send_email").is_some());
     }
 
     #[test]
@@ -347,13 +435,33 @@ mod tests {
     }
 
     #[test]
-    fn at_most_64_entries() {
+    fn naming_a_tool_again_does_not_extend_the_hold() {
         let now = Instant::now();
         let mut steering = Steering::default();
-        let names: Vec<String> = (0..100).map(|i| format!("t{i}")).collect();
-        steering.remember(&source(), names, now);
-        assert_eq!(steering.entries.len(), MAX_ENTRIES);
-        assert!(steering.asked_for("t0").is_none());
-        assert!(steering.asked_for("t99").is_some());
+        steering.tick(now);
+        steering.remember(&source(), vec!["send_email".to_owned()], now);
+        for _ in 0..15 {
+            steering.tick(now);
+        }
+        steering.remember(&source(), vec!["send_email".to_owned()], now);
+        for _ in 0..5 {
+            steering.tick(now);
+        }
+        assert!(steering.asked_for("send_email").is_some());
+        steering.tick(now);
+        assert!(steering.asked_for("send_email").is_none());
+    }
+
+    #[test]
+    fn a_big_text_with_a_big_catalogue_is_read_quickly() {
+        let listing: Vec<String> = (0..1000).map(|i| format!("aa_zz{i}")).collect();
+        let text = "aa_ ".repeat(250_000);
+        let started = Instant::now();
+        assert!(mentioned([text.as_str()], &listing).is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 }
