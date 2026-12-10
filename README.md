@@ -10,6 +10,14 @@ client ──stdio──▶ keepgate run ──stdio──▶ server process
 
 > **Status: pre-alpha.** Wrap mode for one stdio server, with policy, human approval, content scanning, tool pinning, rate and size limits and an audit log. It has not been reviewed by anyone outside the project. On the corpus its rules were fitted to, they catch most injected text; on cases they were not fitted to they catch between a quarter and two in five, and on two public corpora about a fifth ([SCORECARD.md](SCORECARD.md)). An optional classifier stage, off by default, takes the held-out figure to about five in eight and still misses the rest ([SCORECARD-classifier.md](SCORECARD-classifier.md)). Do not rely on it to protect anything yet. The [roadmap](#roadmap) says what is missing.
 
+## Try it
+
+```bash
+demo/run.sh
+```
+
+This plays seven attacks against a scripted server, each twice: straight to the server, then through keepgate. It needs a Rust toolchain and nothing else (no network, no model, no key), and shows what the agent receives in each case. Ready-made policies for real servers, GitHub among them, are in [docs/use-cases.md](docs/use-cases.md).
+
 ## What it does not do
 
 Read this before the feature list.
