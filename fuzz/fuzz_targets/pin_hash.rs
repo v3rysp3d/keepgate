@@ -107,6 +107,8 @@ fuzz_target!(|data: &[u8]| {
         hash: definition_digest(definition),
         at: 0,
         definition: definition.clone(),
+        unread: false,
+        reading: None,
     };
     let _ = describe_change(&PinEntry {
         pinned: Some(record(&pinned)),
