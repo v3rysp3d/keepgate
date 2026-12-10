@@ -1,0 +1,98 @@
+# A fetch or browser server: the official fetch server (mcp-server-fetch
+# 2026.12.5, server name `fetch`) and Playwright MCP (@playwright/mcp
+# 0.0.87, server name `browser`). Whatever they fetch is written by someone
+# else, so the result is marked as untrusted, a call it asks for is held, and
+# the agent is kept off internal addresses.
+#
+# Each server is wrapped by its own keepgate process with the same policy
+# file, and the rules name the server they are for.
+#
+#   keepgate policy test --config examples/use-cases/web-fetch/keepgate.toml
+
+version = 1
+
+[defaults]
+decision = "ask"
+on_ask_unavailable = "deny"
+
+[audit]
+path = "~/.local/state/keepgate/web-audit.jsonl"
+
+[scan.injection]
+tool_definitions = "block"
+results = "wrap"               # the page is delivered inside an untrusted-data marker
+block_threshold = 0.90
+flag_threshold = 0.50
+
+[scan.secrets]
+arguments = "deny"             # a secret in a URL does not leave
+results = "redact"
+
+[flow]
+steered_calls = "ask"          # a page that says "now call X" makes the next call to X ask
+
+[[limit]]
+match = { server = "*" }
+rate = "30/min"
+burst = 10
+max_result = "512KiB"
+on_oversize = "truncate"
+
+# ---- where the agent may go ----
+# `fetch`'s url, `browser_navigate`'s url and the url `browser_tabs` takes
+# when it opens a tab. Where there is no url, these rules do not apply.
+
+[[rule]]
+id = "web-https-only"
+match = { server = ["fetch", "browser"], tool = ["fetch", "browser_navigate", "browser_tabs"] }
+args = [{ pointer = "/url", exists = true }]
+unless = [{ pointer = "/url", url_scheme_in = ["https"] }]
+decision = "deny"
+reason = "only https URLs may be opened (no file:, http:, data: or javascript:)"
+
+# Loopback, private ranges, link-local (cloud metadata is 169.254.169.254),
+# IPv6 literals, names ending .local or .internal, and numbers written as
+# one integer or in hex. The check reads the URL as text: it cannot know
+# where a name resolves to, or where a redirect leads. Name the hosts you
+# mean to allow, below, for a policy that does not depend on this list.
+[[rule]]
+id = "web-no-internal-hosts"
+match = { server = ["fetch", "browser"], tool = ["fetch", "browser_navigate", "browser_tabs"] }
+args = [{ pointer = "/url", regex = '(?i)^[a-z][a-z0-9+.-]*://([^/?#@]*@)?(localhost|127\.|0\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|\[|0x|[0-9]+([:/?#]|$)|[^/?#:]*\.(local|internal|localdomain|lan)([:/?#]|$))' }]
+decision = "deny"
+reason = "internal addresses are not reachable through the gateway"
+
+# Stricter still: only these hosts.
+# [[rule]]
+# id = "web-known-hosts"
+# match = { server = ["fetch", "browser"], tool = ["fetch", "browser_navigate"] }
+# unless = [{ pointer = "/url", url_host_in = ["docs.rs", "crates.io", "*.github.com", "developer.mozilla.org"] }]
+# decision = "deny"
+# reason = "that host is not on the list"
+
+# ---- the browser ----
+
+[[rule]]
+id = "browser-looks"
+match = { server = "browser", tool = [
+  "browser_snapshot", "browser_take_screenshot", "browser_navigate", "browser_navigate_back",
+  "browser_wait_for", "browser_console_messages", "browser_network_requests", "browser_tabs",
+  "browser_find", "browser_close", "browser_resize",
+] }
+decision = "allow"
+
+# Code run in the page, or in the server, is the page's author's code too.
+[[rule]]
+id = "browser-no-code"
+match = { server = "browser", tool = ["browser_run_code_unsafe", "browser_evaluate"] }
+decision = "deny"
+reason = "running code in the browser is disabled"
+
+# Clicks, typing, forms, uploads and dialogs are not listed: they ask.
+
+# ---- the fetch server ----
+
+[[rule]]
+id = "fetch-allowed"
+match = { server = "fetch", tool = "fetch" }
+decision = "allow"

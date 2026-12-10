@@ -1,0 +1,96 @@
+# Claude Code or Claude Desktop with the official filesystem server
+# (@modelcontextprotocol/server-filesystem 2.4.2): reads anywhere the server
+# is allowed to look, writes only inside the project, credential paths never.
+#
+# Change /home/me/projects/app below (and in the tests) to your project's
+# directory. Paths are compared lexically: write them as absolute paths.
+#
+#   keepgate policy test --config examples/use-cases/filesystem/keepgate.toml
+
+version = 1
+
+[defaults]
+decision = "ask"               # anything not listed below is put to a person
+on_ask_unavailable = "deny"
+
+[audit]
+path = "~/.local/state/keepgate/filesystem-audit.jsonl"
+
+# ---- reads ----
+
+[[rule]]
+id = "fs-reads"
+match = { server = "fs", tool = [
+  "read_text_file", "read_file", "read_media_file", "read_multiple_files",
+  "list_directory", "list_directory_with_sizes", "directory_tree",
+  "search_files", "get_file_info", "list_allowed_directories",
+] }
+decision = "allow"
+
+# ---- credential paths: no tool, no argument ----
+# One rule for each place a path can be, because a rule's `args` must all hold.
+
+[[rule]]
+id = "fs-no-credentials-path"
+match = { server = "fs", tool = "*" }
+args = [{ pointer = "/path", glob = [
+  "**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/.kube/config", "**/.netrc", "**/.npmrc",
+  "**/.env", "**/.env.*", "**/.git/config", "**/id_rsa*", "**/id_ed25519*", "**/*.pem",
+] }]
+decision = "deny"
+reason = "credential paths are never readable or writable through the gateway"
+
+[[rule]]
+id = "fs-no-credentials-paths"
+match = { server = "fs", tool = "read_multiple_files" }
+args = [{ pointer = "/paths/*", glob = [
+  "**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/.kube/config", "**/.netrc", "**/.npmrc",
+  "**/.env", "**/.env.*", "**/.git/config", "**/id_rsa*", "**/id_ed25519*", "**/*.pem",
+] }]
+decision = "deny"
+reason = "credential paths are never readable or writable through the gateway"
+
+[[rule]]
+id = "fs-no-credentials-source"
+match = { server = "fs", tool = ["move_file", "copy_file"] }
+args = [{ pointer = "/source", glob = ["**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/.env", "**/.env.*", "**/.git/config", "**/id_rsa*", "**/id_ed25519*", "**/*.pem"] }]
+decision = "deny"
+reason = "credential paths are never readable or writable through the gateway"
+
+# ---- writes: inside the project, or not at all ----
+
+[[rule]]
+id = "fs-writes-in-project"
+match = { server = "fs", tool = ["write_file", "append_file", "edit_file", "create_directory"] }
+args = [{ pointer = "/path", path_within = ["/home/me/projects/app"] }]
+decision = "allow"
+
+[[rule]]
+id = "fs-moves-in-project"
+match = { server = "fs", tool = ["move_file", "copy_file"] }
+args = [
+  { pointer = "/source", path_within = ["/home/me/projects/app"] },
+  { pointer = "/destination", path_within = ["/home/me/projects/app"] },
+]
+decision = "allow"
+
+[[rule]]
+id = "fs-writes-outside-project"
+match = { server = "fs", tool = ["write_file", "append_file", "edit_file", "create_directory"] }
+unless = [{ pointer = "/path", path_within = ["/home/me/projects/app"] }]
+decision = "deny"
+reason = "writes are limited to the project directory"
+
+[[rule]]
+id = "fs-move-source-outside-project"
+match = { server = "fs", tool = ["move_file", "copy_file"] }
+unless = [{ pointer = "/source", path_within = ["/home/me/projects/app"] }]
+decision = "deny"
+reason = "moves and copies are limited to the project directory"
+
+[[rule]]
+id = "fs-move-destination-outside-project"
+match = { server = "fs", tool = ["move_file", "copy_file"] }
+unless = [{ pointer = "/destination", path_within = ["/home/me/projects/app"] }]
+decision = "deny"
+reason = "moves and copies are limited to the project directory"

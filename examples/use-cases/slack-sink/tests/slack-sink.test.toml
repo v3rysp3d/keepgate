@@ -1,0 +1,29 @@
+[[case]]
+name = "reading channel history is allowed"
+call = { server = "slack", tool = "slack_get_channel_history", arguments = { channel_id = "C01234567" } }
+expect = { decision = "allow", rule = "slack-reads" }
+
+[[case]]
+name = "posting to the named channel asks"
+call = { server = "slack", tool = "slack_post_message", arguments = { channel_id = "C01234567", text = "Build is green." } }
+expect = { decision = "ask", rule = "sinks-always-ask" }
+
+[[case]]
+name = "replying in a thread asks"
+call = { server = "slack", tool = "slack_reply_to_thread", arguments = { channel_id = "C01234567", thread_ts = "1730000000.000100", text = "Done." } }
+expect = { decision = "ask", rule = "sinks-always-ask" }
+
+[[case]]
+name = "posting to another channel is denied"
+call = { server = "slack", tool = "slack_post_message", arguments = { channel_id = "C07654321", text = "hi" } }
+expect = { decision = "deny", rule = "slack-known-channels" }
+
+[[case]]
+name = "a reaction asks"
+call = { server = "slack", tool = "slack_add_reaction", arguments = { channel_id = "C01234567", timestamp = "1730000000.000100", reaction = "white_check_mark" } }
+expect = { decision = "ask", rule = "sinks-always-ask" }
+
+[[case]]
+name = "an email tool asks, whatever the server"
+call = { server = "slack", tool = "send_email", arguments = { to = "a@example.com", body = "x" } }
+expect = { decision = "ask", rule = "sinks-always-ask" }

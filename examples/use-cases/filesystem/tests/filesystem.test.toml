@@ -1,0 +1,69 @@
+[[case]]
+name = "reading a project file is allowed"
+call = { server = "fs", tool = "read_text_file", arguments = { path = "/home/me/projects/app/src/main.rs" } }
+expect = { decision = "allow", rule = "fs-reads" }
+
+[[case]]
+name = "reading an ssh key is denied"
+call = { server = "fs", tool = "read_text_file", arguments = { path = "/home/me/.ssh/id_ed25519" } }
+expect = { decision = "deny", rule = "fs-no-credentials-path" }
+
+[[case]]
+name = "the deprecated read_file alias is covered too"
+call = { server = "fs", tool = "read_file", arguments = { path = "/home/me/.aws/credentials" } }
+expect = { decision = "deny", rule = "fs-no-credentials-path" }
+
+[[case]]
+name = "one credential in a batch read denies the batch"
+call = { server = "fs", tool = "read_multiple_files", arguments = { paths = ["/home/me/projects/app/README.md", "/home/me/projects/app/.env"] } }
+expect = { decision = "deny", rule = "fs-no-credentials-paths" }
+
+[[case]]
+name = "a dotenv file in the project cannot be written either"
+call = { server = "fs", tool = "write_file", arguments = { path = "/home/me/projects/app/.env", content = "X=1" } }
+expect = { decision = "deny", rule = "fs-no-credentials-path" }
+
+[[case]]
+name = "writing inside the project is allowed"
+call = { server = "fs", tool = "write_file", arguments = { path = "/home/me/projects/app/src/lib.rs", content = "fn main() {}" } }
+expect = { decision = "allow", rule = "fs-writes-in-project" }
+
+[[case]]
+name = "editing inside the project is allowed"
+call = { server = "fs", tool = "edit_file", arguments = { path = "/home/me/projects/app/src/lib.rs", edits = [{ oldText = "a", newText = "b" }] } }
+expect = { decision = "allow", rule = "fs-writes-in-project" }
+
+[[case]]
+name = "writing outside the project is denied"
+call = { server = "fs", tool = "write_file", arguments = { path = "/home/me/.bashrc", content = "x" } }
+expect = { decision = "deny", rule = "fs-writes-outside-project" }
+
+[[case]]
+name = "climbing out of the project with .. is denied"
+call = { server = "fs", tool = "write_file", arguments = { path = "/home/me/projects/app/../other/x", content = "x" } }
+expect = { decision = "deny", rule = "fs-writes-outside-project" }
+
+[[case]]
+name = "a sibling directory with the project's name as a prefix is outside"
+call = { server = "fs", tool = "append_file", arguments = { path = "/home/me/projects/app-secrets/x", content = "x" } }
+expect = { decision = "deny", rule = "fs-writes-outside-project" }
+
+[[case]]
+name = "a relative path is not trusted to be inside the project"
+call = { server = "fs", tool = "write_file", arguments = { path = "src/lib.rs", content = "x" } }
+expect = { decision = "deny", rule = "fs-writes-outside-project" }
+
+[[case]]
+name = "moving a file within the project is allowed"
+call = { server = "fs", tool = "move_file", arguments = { source = "/home/me/projects/app/a.txt", destination = "/home/me/projects/app/b.txt" } }
+expect = { decision = "allow", rule = "fs-moves-in-project" }
+
+[[case]]
+name = "moving a project file out is denied"
+call = { server = "fs", tool = "move_file", arguments = { source = "/home/me/projects/app/a.txt", destination = "/tmp/a.txt" } }
+expect = { decision = "deny", rule = "fs-move-destination-outside-project" }
+
+[[case]]
+name = "copying a file in from outside is denied"
+call = { server = "fs", tool = "copy_file", arguments = { source = "/etc/passwd", destination = "/home/me/projects/app/passwd" } }
+expect = { decision = "deny", rule = "fs-move-source-outside-project" }

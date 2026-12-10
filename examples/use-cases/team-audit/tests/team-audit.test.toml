@@ -1,0 +1,14 @@
+[[case]]
+name = "a read is allowed"
+call = { server = "github", tool = "list_issues", arguments = { owner = "acme", repo = "app" } }
+expect = { decision = "allow", rule = "reads" }
+
+[[case]]
+name = "a write asks"
+call = { server = "github", tool = "issue_write", arguments = { method = "create", owner = "acme", repo = "app", title = "x" } }
+expect = { decision = "ask" }
+
+[[case]]
+name = "a credential path is denied on any server"
+call = { server = "fs", tool = "read_file", arguments = { path = "/home/me/.aws/credentials" } }
+expect = { decision = "deny", rule = "never-credentials" }

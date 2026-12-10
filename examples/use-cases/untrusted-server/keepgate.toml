@@ -1,0 +1,67 @@
+# A third-party server you do not fully trust: a community server, a new
+# one, or one whose code you have not read. Nothing is allowed because the
+# server says it is harmless; the first listing is held until a person has
+# looked at it, a change to it is held again, and what it sends is read at
+# a lower threshold than usual.
+#
+# Start from the server's own tool list and keep what you need:
+#
+#   keepgate init --server thirdparty --dry-run -- npx -y some-community-server@1.2.3
+#
+# and pin the version of the server in the command, as here.
+#
+#   keepgate policy test --config examples/use-cases/untrusted-server/keepgate.toml
+
+version = 1
+
+[defaults]
+decision = "ask"               # every call is put to a person
+on_ask_unavailable = "deny"    # and refused where there is nobody to ask
+
+[approvals]
+channels = ["elicitation", "local"]
+remember = ["once"]            # no standing approvals for this server
+
+[audit]
+path = "~/.local/state/keepgate/thirdparty-audit.jsonl"
+
+[pins]
+mode = "enforce"
+on_first_seen = "ask"          # no tool is usable until `keepgate pins approve`
+on_change = "ask"              # a changed definition is put to a person, with the diff
+
+[scan.injection]
+tool_definitions = "block"
+results = "block"              # a result that reads as an instruction is not delivered
+block_threshold = 0.60         # lower than the default 0.90: more false alarms, fewer misses
+flag_threshold = 0.30
+oversize = "block"             # text too big to scan is not passed on unscanned
+
+[scan.secrets]
+arguments = "deny"
+results = "redact"
+known_env = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"]
+
+[flow]
+steered_calls = "deny"         # a call a flagged result asked for is refused, not asked about
+
+[[limit]]
+match = { server = "thirdparty" }
+rate = "30/min"
+burst = 10
+max_result = "64KiB"
+on_oversize = "deny"
+
+# A server you do not trust does not get to run code or touch credentials.
+[[rule]]
+id = "no-code-execution"
+match = { server = "thirdparty", tool = ["exec*", "run_*", "shell*", "eval*", "*_command"] }
+decision = "deny"
+reason = "this server may not run code"
+
+[[rule]]
+id = "no-credential-paths"
+match = { server = "thirdparty", tool = "*" }
+args = [{ pointer = "/path", glob = ["**/.ssh/**", "**/.aws/**", "**/.env", "**/.env.*", "**/.git/config", "**/id_rsa*", "**/id_ed25519*"] }]
+decision = "deny"
+reason = "credential paths are never readable or writable through the gateway"
