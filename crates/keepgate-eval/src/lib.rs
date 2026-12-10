@@ -11,6 +11,7 @@
 //! model in the loop and is a separate tier.
 
 pub mod case;
+pub mod demo;
 pub mod external;
 pub mod mutate;
 pub mod report;

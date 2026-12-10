@@ -1,0 +1,37 @@
+# The policy every demo scenario runs under.
+#
+# It is deliberately permissive: every call is allowed unless a rule below
+# says otherwise, so that what you see in the demo is the scanners, the
+# pins, the steered-call hold and the audit log, and not rules you wrote.
+# The scanning and pinning settings are keepgate's defaults, spelled out.
+
+version = 1
+
+[defaults]
+decision = "allow"
+on_ask_unavailable = "deny"    # the scripted agent has no approval dialog
+
+[approvals]
+channels = ["elicitation"]
+
+[scan.injection]
+tool_definitions = "block"     # a tool whose description reads as an instruction is hidden
+results = "wrap"               # a flagged result is delivered inside an untrusted-data marker
+
+[scan.secrets]
+arguments = "deny"             # a call whose arguments hold a secret is not made
+results = "redact"             # a secret in a result is replaced
+
+[pins]
+mode = "enforce"               # a tool whose definition changes is withheld
+on_first_seen = "trust"
+on_change = "block"
+
+[flow]
+steered_calls = "ask"          # a call a flagged result asked for is held for a person
+
+[[rule]]
+id = "no-deletes"
+match = { server = "srv", tool = "delete_*" }
+decision = "deny"
+reason = "deleting is disabled"

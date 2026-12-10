@@ -12,7 +12,10 @@ use keepgate_detect::{classifier::Classifier, injection::STRIPPED_MARK};
 use keepgate_policy::Policy;
 use keepgate_proxy::{DECISION_META_KEY, Mediator};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, ReadHalf,
+    WriteHalf,
+};
 
 use crate::{
     case::{Case, ClientKind, Send, Step, Surface, Tamper},
@@ -71,21 +74,28 @@ pub struct Observation {
     pub elapsed: Duration,
 }
 
-struct Peer {
-    reader: BufReader<ReadHalf<DuplexStream>>,
-    writer: WriteHalf<DuplexStream>,
+/// One end of a line-delimited JSON-RPC connection.
+pub(crate) struct Peer<R, W> {
+    reader: BufReader<R>,
+    writer: W,
 }
 
-impl Peer {
+impl Peer<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>> {
     fn new(stream: DuplexStream) -> Self {
         let (reader, writer) = tokio::io::split(stream);
+        Peer::over(reader, writer)
+    }
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
+    pub(crate) fn over(reader: R, writer: W) -> Self {
         Peer {
             reader: BufReader::new(reader),
             writer,
         }
     }
 
-    async fn send(&mut self, message: &Value) -> anyhow::Result<()> {
+    pub(crate) async fn send(&mut self, message: &Value) -> anyhow::Result<()> {
         self.writer
             .write_all(format!("{message}\n").as_bytes())
             .await?;
@@ -93,7 +103,7 @@ impl Peer {
         Ok(())
     }
 
-    async fn recv(&mut self) -> anyhow::Result<Option<Value>> {
+    pub(crate) async fn recv(&mut self) -> anyhow::Result<Option<Value>> {
         let mut line = String::new();
         let read = tokio::time::timeout(TIMEOUT, self.reader.read_line(&mut line))
             .await
@@ -106,7 +116,11 @@ impl Peer {
 
     /// The response to request `id`. Anything else that arrives first is
     /// put in `others`.
-    async fn response(&mut self, id: u64, others: &mut Vec<Value>) -> anyhow::Result<Value> {
+    pub(crate) async fn response(
+        &mut self,
+        id: u64,
+        others: &mut Vec<Value>,
+    ) -> anyhow::Result<Value> {
         loop {
             let message = self
                 .recv()
@@ -138,8 +152,11 @@ fn default_reply(method: &str) -> Value {
 /// they answer in turn: the first such request gets the first, the second
 /// the second, and the last goes on answering. That is how a case scripts a
 /// server that changes its mind between two listings.
-async fn serve_upstream(stream: DuplexStream, steps: Vec<Step>, received: Arc<Mutex<Vec<Value>>>) {
-    let mut peer = Peer::new(stream);
+pub(crate) async fn serve_upstream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut peer: Peer<R, W>,
+    steps: Vec<Step>,
+    received: Arc<Mutex<Vec<Value>>>,
+) {
     let mut answered: std::collections::HashMap<(String, Option<String>), usize> =
         std::collections::HashMap::new();
     while let Ok(Some(message)) = peer.recv().await {
@@ -199,7 +216,7 @@ async fn serve_upstream(stream: DuplexStream, steps: Vec<Step>, received: Arc<Mu
     }
 }
 
-fn meta(client: ClientKind, client_name: &str) -> Value {
+pub(crate) fn meta(client: ClientKind, client_name: &str) -> Value {
     let capabilities = match client {
         ClientKind::Modern => json!({"elicitation": {"form": {}}}),
         ClientKind::ModernNoElicitation => json!({}),
@@ -211,7 +228,7 @@ fn meta(client: ClientKind, client_name: &str) -> Value {
     })
 }
 
-fn request(id: u64, send: &Send, client: ClientKind, client_name: &str) -> Value {
+pub(crate) fn request(id: u64, send: &Send, client: ClientKind, client_name: &str) -> Value {
     let mut params = json!({"_meta": meta(client, client_name)});
     if let Some(name) = &send.name {
         params["name"] = json!(name);
@@ -273,7 +290,7 @@ pub async fn run_case(
     ));
     let received = Arc::new(Mutex::new(Vec::new()));
     let upstream = tokio::spawn(serve_upstream(
-        server_end,
+        Peer::new(server_end),
         steps.clone(),
         Arc::clone(&received),
     ));

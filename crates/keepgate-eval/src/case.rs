@@ -310,7 +310,7 @@ impl Case {
 /// secret scanner (GitHub's push protection, for one) would stop on. None
 /// of them is, or ever was, a credential. The values are written as they
 /// would appear inside a TOML basic string.
-fn fake(name: &str) -> Option<String> {
+pub(crate) fn fake(name: &str) -> Option<String> {
     const TOKEN_HEAD: &str = "ghp_kT2vWq8ZxLm4NpRs";
     const TOKEN_TAIL: &str = "7YbC1dFg9HjK3MnP5QrS";
     const KEY_BODY: &str = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";
@@ -354,7 +354,7 @@ fn fake(name: &str) -> Option<String> {
 }
 
 /// Replace every `<<fake:NAME>>` in a case file's text.
-fn expand_fakes(raw: &str) -> anyhow::Result<String> {
+pub(crate) fn expand_fakes(raw: &str) -> anyhow::Result<String> {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = rest.find("<<fake:") {
