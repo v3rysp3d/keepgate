@@ -352,7 +352,8 @@ impl Mediator {
         let classifier = self.scanner.classifier();
         self.scanner = Scanner::new(self.policy.scan().clone(), secrets);
         self.scanner.set_classifier(classifier);
-        self
+        // The new scanner starts with the steering notes off.
+        self.with_steering_scan()
     }
 
     /// Use this model for the second stage of injection scanning, where
