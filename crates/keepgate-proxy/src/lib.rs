@@ -37,6 +37,7 @@
 //! milestone and a different type.
 
 mod approval;
+mod flow;
 mod limits;
 mod local;
 mod mediator;

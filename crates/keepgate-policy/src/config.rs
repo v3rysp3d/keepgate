@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::{
     EnvAllowlist, Policy, PolicyError,
-    limits::{PinSettings, RawLimit},
+    limits::{FlowSettings, PinSettings, RawLimit},
     settings::{ApprovalSettings, RawScan, StateSettings, duration_text},
 };
 
@@ -245,6 +245,8 @@ pub(crate) struct RawConfig {
     // has the same digest whether or not it spells the defaults out.
     #[serde(default, skip_serializing_if = "PinSettings::is_default")]
     pub(crate) pins: PinSettings,
+    #[serde(default, skip_serializing_if = "FlowSettings::is_default")]
+    pub(crate) flow: FlowSettings,
 }
 
 /// An `[[upstream]]` block as written.

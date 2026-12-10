@@ -154,6 +154,29 @@ pub enum Event {
         /// The limit it was over, in bytes.
         max: u64,
     },
+    /// A call went to a tool that a flagged result had asked for. The
+    /// result's text is never recorded: only whose it was and which tool
+    /// it named.
+    Steered {
+        /// The upstream server.
+        server: String,
+        /// The tool that was called, and was named by the result.
+        tool: String,
+        /// What the flagged text came from: `tool_result`, `resource` or
+        /// `prompt`.
+        surface: String,
+        /// The tool, resource or prompt whose result it was.
+        source: String,
+        /// `seq` of the [`Event::ToolCall`] record of the call that got the
+        /// result, for a tool result.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source_seq: Option<u64>,
+        /// What keepgate does about the call: `ask` or `deny`. The
+        /// `tool_call` record that follows says how it ended.
+        action: String,
+        /// Digest of the policy in force.
+        policy: String,
+    },
     /// A checkpoint: a statement that the log held `records` records, ending
     /// in a record with hash `head`, when it was written. Optionally signed.
     Checkpoint {
