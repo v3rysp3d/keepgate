@@ -33,7 +33,10 @@ use rmcp::model::{
 };
 use serde_json::Value;
 
-use crate::pins::{MAX_KEPT_WINDOWS, StoredReading};
+use crate::{
+    flow,
+    pins::{MAX_KEPT_WINDOWS, StoredReading},
+};
 
 /// Most findings recorded for one message.
 const MAX_FINDINGS: usize = 32;
@@ -165,6 +168,9 @@ pub(crate) struct Report {
     /// Set for a tool definition that is hidden on the classifier's word:
     /// the rules alone would have listed it.
     pub(crate) by_classifier: bool,
+    /// Set for a text that is flagged and is passed on: the tools of the
+    /// server's listing that it names (see `flow`).
+    pub(crate) steers: Vec<String>,
 }
 
 impl Report {
@@ -509,6 +515,8 @@ pub(crate) struct Scanner {
     secrets: SecretScanner,
     /// Tool names in the current catalogue, for the steering rules.
     tools: Vec<String>,
+    /// Whether to note which listed tools a flagged result names.
+    steering: bool,
     /// Makes wrap markers a server cannot guess.
     marker_seed: String,
     marker_count: u64,
@@ -757,6 +765,7 @@ impl Scanner {
             settings,
             secrets: SecretScanner::new(known_secrets),
             tools: Vec::new(),
+            steering: false,
             marker_seed: seed.iter().map(|b| format!("{b:02x}")).collect(),
             marker_count: 0,
             classifier: None,
@@ -913,6 +922,11 @@ impl Scanner {
     /// Replace the catalogue of tool names used by the steering rules.
     pub(crate) fn set_tools(&mut self, tools: Vec<String>) {
         self.tools = tools;
+    }
+
+    /// Note which listed tools a flagged, delivered result names.
+    pub(crate) fn set_steering(&mut self, on: bool) {
+        self.steering = on;
     }
 
     fn scans_results(&self) -> bool {
@@ -1239,6 +1253,10 @@ impl Scanner {
             // the second stage is on.
             let second_stage = self.second_stage(false).is_some();
             let mut read: Vec<Cow<'_, str>> = Vec::new();
+            // The texts as normalised, for the tool names a flagged result
+            // may name.
+            let tracking = self.steering && !self.tools.is_empty();
+            let mut normalised: Vec<String> = Vec::new();
             let mut oversize_block = false;
             for (place, text) in &mut leaves {
                 if text.len() > max {
@@ -1263,6 +1281,10 @@ impl Scanner {
                     read.push(Cow::Owned(
                         classifier::text_for(&scan.normalized).into_owned(),
                     ));
+                }
+                if tracking {
+                    normalised.push(scan.normalized.text.clone());
+                    normalised.extend(scan.normalized.pieces.iter().map(|p| p.text.clone()));
                 }
                 scans.push((!scan.findings.is_empty()).then_some(scan));
             }
@@ -1468,6 +1490,9 @@ impl Scanner {
             if report.blocked.is_some() {
                 report.actions = vec!["block"];
                 return report;
+            }
+            if tracking && (level >= Level::Flag || score >= injection.flag_threshold) {
+                report.steers = flow::mentioned(normalised.iter().map(String::as_str), &self.tools);
             }
         }
 

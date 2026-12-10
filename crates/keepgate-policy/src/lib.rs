@@ -42,7 +42,8 @@ pub use config::{AskFallback, AuditSettings, Config, Defaults, SchemaMode, Upstr
 pub use env::{DEFAULT_INHERITED, EnvAllowlist, SelectedEnv};
 pub use error::PolicyError;
 pub use limits::{
-    FirstSeen, Limit, LimitScope, OversizeResult, PinChange, PinMode, PinSettings, Rate,
+    FirstSeen, FlowSettings, Limit, LimitScope, OversizeResult, PinChange, PinMode, PinSettings,
+    Rate, SteeredCalls,
 };
 pub use settings::{
     ApprovalChannel, ApprovalSettings, ArgumentSecretAction, ClassifierSettings, DefinitionAction,

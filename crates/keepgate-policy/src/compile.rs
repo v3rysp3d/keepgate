@@ -7,7 +7,7 @@ use keepgate_core::{Decision, ToolCall, digest_json};
 use crate::{
     PolicyError,
     config::{Defaults, RawConfig, RawRule, SUPPORTED_VERSION, SchemaMode},
-    limits::{Limit, PinSettings},
+    limits::{FlowSettings, Limit, PinSettings},
     matcher::{ArgMatcher, NameSet},
     settings::{ApprovalSettings, ScanSettings},
 };
@@ -22,6 +22,7 @@ pub struct Policy {
     scan: ScanSettings,
     limits: Vec<Limit>,
     pins: PinSettings,
+    flow: FlowSettings,
     hash: String,
 }
 
@@ -210,6 +211,7 @@ impl Policy {
             scan,
             limits,
             pins: raw.pins,
+            flow: raw.flow,
             hash,
         })
     }
@@ -232,6 +234,7 @@ impl Policy {
             state: Default::default(),
             limits: Vec::new(),
             pins: PinSettings::off(),
+            flow: FlowSettings::off(),
         };
         // An empty rule list cannot fail to compile.
         Self::compile(raw).unwrap_or_else(|e| unreachable!("allow-all policy is valid: {e}"))
@@ -260,6 +263,11 @@ impl Policy {
     /// The `[pins]` section.
     pub fn pins(&self) -> &PinSettings {
         &self.pins
+    }
+
+    /// The `[flow]` section.
+    pub fn flow(&self) -> &FlowSettings {
+        &self.flow
     }
 
     /// Every `[[limit]]` block, in the order the file lists them.
@@ -809,7 +817,18 @@ mod tests {
                 "unknown field `frobnicate`",
             ),
             // Sections the format defines but this version does not enforce.
-            ("version = 1\n[[flow]]\nid = \"x\"", "unknown field `flow`"),
+            (
+                "version = 1\n[[flow]]\nid = \"x\"",
+                "`[[flow]]` rules are not part of this version",
+            ),
+            (
+                "version = 1\n[flow]\nsteered_calls = \"maybe\"",
+                "unknown variant `maybe`",
+            ),
+            (
+                "version = 1\n[flow]\nprivate_sink = true",
+                "unknown field `private_sink`",
+            ),
             (
                 "version = 1\n[scan.injection.classifier]\nkind = \"http\"",
                 "unknown field `kind`",

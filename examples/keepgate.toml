@@ -31,6 +31,12 @@ mode = "enforce"           # enforce | warn | off
 on_first_seen = "trust"    # trust | ask: `ask` withholds every tool until it is approved
 on_change = "block"        # block | ask: `ask` puts each call to a changed tool to a person
 
+[flow]
+# A tool result that reads as an injection but is delivered, and that names
+# a tool this server lists, makes the next call to that tool (for 20 calls
+# or 10 minutes) something a person must approve.
+steered_calls = "ask"      # ask | deny | off
+
 # At most 120 calls a minute to any one tool, 30 at once, and no result
 # over 256 KiB: a larger one is cut, and says so.
 [[limit]]

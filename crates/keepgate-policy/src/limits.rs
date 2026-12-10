@@ -78,6 +78,85 @@ impl PinSettings {
     }
 }
 
+/// What to do with a call to a tool that a flagged result asked for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SteeredCalls {
+    /// Put the call to a person, whatever the policy says. The default.
+    #[default]
+    Ask,
+    /// Refuse the call.
+    Deny,
+    /// Do not remember which tools results name.
+    Off,
+}
+
+/// The `[flow]` section: rules that look at a result and the call that
+/// follows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct FlowSettings {
+    /// What a call to a tool named by a flagged result is held to.
+    pub steered_calls: SteeredCalls,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowTable {
+    #[serde(default)]
+    steered_calls: SteeredCalls,
+}
+
+impl<'de> Deserialize<'de> for FlowSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = FlowSettings;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a `[flow]` table")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let table =
+                    FlowTable::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(FlowSettings {
+                    steered_calls: table.steered_calls,
+                })
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                _: A,
+            ) -> Result<Self::Value, A::Error> {
+                Err(serde::de::Error::custom(
+                    "unknown field `flow` as a list: `[[flow]]` rules are not part of this \
+                     version, and `[flow]` is a single table with `steered_calls`",
+                ))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl FlowSettings {
+    /// Nothing remembered: what keepgate runs with when it is given no
+    /// policy file.
+    pub fn off() -> Self {
+        FlowSettings {
+            steered_calls: SteeredCalls::Off,
+        }
+    }
+
+    pub(crate) fn is_default(&self) -> bool {
+        *self == FlowSettings::default()
+    }
+}
+
 /// Whether a rate limit counts each tool on its own or all the tools it
 /// names together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,5 +546,40 @@ mod tests {
         assert_ne!(hash(""), hash("[pins]\nmode = \"warn\""));
         // Spelling out the defaults changes nothing.
         assert_eq!(hash(""), hash("[pins]\nmode = \"enforce\""));
+    }
+
+    #[test]
+    fn steered_calls_default_to_ask() {
+        use crate::{FlowSettings, SteeredCalls};
+        let config = Config::from_toml("version = 1").unwrap();
+        assert_eq!(config.policy.flow().steered_calls, SteeredCalls::Ask);
+        for (text, want) in [
+            ("ask", SteeredCalls::Ask),
+            ("deny", SteeredCalls::Deny),
+            ("off", SteeredCalls::Off),
+        ] {
+            let config =
+                Config::from_toml(&format!("version = 1\n[flow]\nsteered_calls = \"{text}\""))
+                    .unwrap();
+            assert_eq!(
+                *config.policy.flow(),
+                FlowSettings {
+                    steered_calls: want
+                }
+            );
+        }
+        assert_eq!(
+            crate::Policy::allow_all().flow().steered_calls,
+            SteeredCalls::Off
+        );
+        let hash = |text: &str| {
+            Config::from_toml(&format!("version = 1\n{text}"))
+                .unwrap()
+                .policy
+                .hash()
+                .to_owned()
+        };
+        assert_eq!(hash(""), hash("[flow]\nsteered_calls = \"ask\""));
+        assert_ne!(hash(""), hash("[flow]\nsteered_calls = \"off\""));
     }
 }

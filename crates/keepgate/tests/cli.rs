@@ -415,7 +415,7 @@ fn run_refuses_to_start_the_server_when_the_policy_is_invalid() {
         stderr(&output)
     );
     assert!(
-        stderr(&output).contains("unknown field `flow`"),
+        stderr(&output).contains("`[[flow]]` rules are not part of this version"),
         "{}",
         stderr(&output)
     );
