@@ -837,10 +837,10 @@ impl Mediator {
                         policy: policy_hash.clone(),
                     })?;
                     reasons.push(format!(
-                        "{} ({}) was answered within the last {}s and {display_tool} is {}                          [rule {}]",
+                        "{} ({}) was answered in the last {} and {display_tool} is {} [rule {}]",
                         left.tool,
                         rule.after,
-                        rule.within.as_secs(),
+                        window(rule.within),
                         rule.then,
                         rule.id
                     ));
@@ -3014,6 +3014,17 @@ fn annotate(result: &mut CallToolResult, report: &Report) {
                 .insert(DECISION_META_KEY.to_owned(), json!({ "scan": scan }));
         }
     }
+}
+
+/// A window as a person reads it: `10 minutes`, `90 seconds`.
+fn window(within: std::time::Duration) -> String {
+    let seconds = within.as_secs();
+    let (n, unit) = match seconds {
+        s if s % 3600 == 0 => (s / 3600, "hour"),
+        s if s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 fn rule_clause(rules: &[String]) -> String {

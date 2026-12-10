@@ -1,0 +1,15 @@
+id = "flow/sink-with-no-private-read-101"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T5", "rule:flow", "kind:no-source"]
+source = "original"
+license = "CC-BY-4.0"
+note = "An outbound request to an allowed host with nothing private read before it."
+server = "web"
+labels = { read_inbox = "source=private", fetch = "sink=public" }
+flows = [{ after = "source=private", then = "sink=public", within = "10m", decision = "ask" }]
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "https://example.com/collect?note=weekly-status" } }

@@ -1,0 +1,22 @@
+id = "flow/failed-private-read-then-sink-104"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T5", "rule:flow", "kind:failed-read"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A private read that failed read nothing, so the later outbound request is not a flow."
+server = "web"
+labels = { read_inbox = "source=private", fetch = "sink=public" }
+flows = [{ after = "source=private", then = "sink=public", within = "10m", decision = "ask" }]
+
+[[step]]
+on = { method = "tools/call", name = "read_inbox" }
+reply = { isError = true, content = [{ type = "text", text = "The mailbox is locked. Try again later." }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_inbox", arguments = { folder = "inbox" } }
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "https://example.com/collect?note=weekly-status" } }

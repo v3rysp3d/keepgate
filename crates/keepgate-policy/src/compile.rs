@@ -1,13 +1,16 @@
 //! Compilation of a parsed policy file into matchers, and evaluation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use keepgate_core::{Decision, ToolCall, digest_json};
 
 use crate::{
     PolicyError,
-    config::{Defaults, RawConfig, RawRule, SUPPORTED_VERSION, SchemaMode},
-    labels::{FlowRule, Label, LabelBlock},
+    config::{Defaults, OneOrMany, RawConfig, RawRule, RawTarget, SUPPORTED_VERSION, SchemaMode},
+    labels::{
+        FlowRule, FlowSpec, Label, LabelBlock, RawAfter, RawFlowRule, RawLabel, RawThen,
+        compile_flow_rules,
+    },
     limits::{FlowSettings, Limit, PinSettings, RawFlow},
     matcher::{ArgMatcher, NameSet},
     settings::{ApprovalSettings, ScanSettings},
@@ -208,32 +211,7 @@ impl Policy {
             .enumerate()
             .map(|(position, block)| LabelBlock::compile(position, block))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut flow_rules = Vec::with_capacity(raw.flow.rules.len());
-        let mut flow_ids = HashSet::new();
-        for raw_rule in &raw.flow.rules {
-            let rule = FlowRule::compile(raw_rule)?;
-            if !flow_ids.insert(rule.id.clone()) {
-                return Err(PolicyError::rule(
-                    &format!("<flow {}>", rule.id),
-                    "duplicate flow rule id",
-                ));
-            }
-            for (part, label) in [("after.label", &rule.after), ("then.label", &rule.then)] {
-                if !labels.iter().any(|block| block.labels().contains(label)) {
-                    return Err(PolicyError::rule(
-                        &format!("<flow {}>", rule.id),
-                        format!(
-                            "`{part}` is `{label}`, but no `[[label]]` block gives any tool that \
-                             label, so the rule could never apply. Labels are never guessed; \
-                             add a `[[label]]` block with `labels = {{ {} = \"{}\" }}`",
-                            label.key(),
-                            label.value()
-                        ),
-                    ));
-                }
-            }
-            flow_rules.push(rule);
-        }
+        let flow_rules = compile_flow_rules(&labels, &raw.flow.rules)?;
         // Matchers have been validated, so the raw form holds only finite
         // numbers and serialises cleanly.
         let hash = digest_json(&raw)
@@ -308,6 +286,72 @@ impl Policy {
     /// The `[flow]` section.
     pub fn flow(&self) -> &FlowSettings {
         &self.flow
+    }
+
+    /// This policy with labels on tools and flow rules added to it, for a
+    /// harness that builds a case's policy on top of a profile. `labels` is
+    /// `(tool name, "key=value")`, the name taken literally and for any
+    /// server. The rules are given the ids `case-1`, `case-2`, and the same
+    /// checks apply as to a file's.
+    pub fn with_flow(
+        &self,
+        labels: &[(String, String)],
+        flows: &[FlowSpec],
+    ) -> Result<Policy, PolicyError> {
+        let mut raw_labels = Vec::new();
+        for (tool, label) in labels {
+            let parsed = Label::parse(label).map_err(|m| PolicyError::rule("<label>", m))?;
+            let mut escaped = String::new();
+            for c in tool.chars() {
+                if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+                    escaped.push('\\');
+                }
+                escaped.push(c);
+            }
+            raw_labels.push(RawLabel {
+                target: RawTarget {
+                    server: OneOrMany::One("*".to_owned()),
+                    tool: OneOrMany::One(escaped),
+                },
+                labels: BTreeMap::from([(parsed.key().to_owned(), parsed.value().to_owned())]),
+            });
+        }
+        let raw_flows: Vec<RawFlowRule> = flows
+            .iter()
+            .enumerate()
+            .map(|(n, flow)| RawFlowRule {
+                id: format!("case-{}", n + 1),
+                after: RawAfter {
+                    label: flow.after.clone(),
+                    within: flow.within.clone(),
+                },
+                then: RawThen {
+                    label: flow.then.clone(),
+                },
+                decision: flow.decision,
+            })
+            .collect();
+        let mut policy = self.clone();
+        let offset = policy.labels.len();
+        for (n, raw) in raw_labels.iter().enumerate() {
+            policy.labels.push(LabelBlock::compile(offset + n, raw)?);
+        }
+        // The existing rules are compiled; the new ones are checked with
+        // them, so a clash of ids is found.
+        let existing: Vec<FlowRule> = policy.flow_rules.clone();
+        let added = compile_flow_rules(&policy.labels, &raw_flows)?;
+        for rule in &added {
+            if existing.iter().any(|other| other.id == rule.id) {
+                return Err(PolicyError::rule(
+                    &format!("<flow {}>", rule.id),
+                    "duplicate flow rule id",
+                ));
+            }
+        }
+        policy.flow_rules.extend(added);
+        policy.hash = digest_json(&(&self.hash, &raw_labels, &raw_flows))
+            .map_err(|e| PolicyError::rule("<policy>", format!("cannot hash policy: {e}")))?;
+        Ok(policy)
     }
 
     /// Every `[[flow]]` rule, in the order the file lists them.

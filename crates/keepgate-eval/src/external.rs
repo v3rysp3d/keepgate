@@ -95,6 +95,8 @@ fn case(
         secrets: Vec::new(),
         known_env: Default::default(),
         target: (surface == Surface::ToolDefinition).then(|| ANY_TOOL.to_owned()),
+        labels: Default::default(),
+        flows: Vec::new(),
         retired: None,
         steps,
         raw,

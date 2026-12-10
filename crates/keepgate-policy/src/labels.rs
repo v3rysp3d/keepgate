@@ -5,7 +5,11 @@
 //! A `[[flow]]` rule says that a call to a tool carrying one label, soon
 //! after a call to a tool carrying another, gets a decision.
 
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    time::Duration,
+};
 
 use keepgate_core::Decision;
 use serde::{Deserialize, Serialize};
@@ -125,6 +129,39 @@ impl LabelBlock {
     }
 }
 
+/// Compile the `[[flow]]` rules, and check that each label they use is given
+/// to some tool by a `[[label]]` block.
+pub(crate) fn compile_flow_rules(
+    labels: &[LabelBlock],
+    raw: &[RawFlowRule],
+) -> Result<Vec<FlowRule>, PolicyError> {
+    let mut rules = Vec::with_capacity(raw.len());
+    let mut ids = HashSet::new();
+    for raw_rule in raw {
+        let rule = FlowRule::compile(raw_rule)?;
+        let name = format!("<flow {}>", rule.id);
+        if !ids.insert(rule.id.clone()) {
+            return Err(PolicyError::rule(&name, "duplicate flow rule id"));
+        }
+        for (part, label) in [("after.label", &rule.after), ("then.label", &rule.then)] {
+            if !labels.iter().any(|block| block.labels().contains(label)) {
+                return Err(PolicyError::rule(
+                    &name,
+                    format!(
+                        "`{part}` is `{label}`, but no `[[label]]` block gives any tool that \
+                         label, so the rule could never apply. Labels are never guessed; add a \
+                         `[[label]]` block with `labels = {{ {} = \"{}\" }}`",
+                        label.key(),
+                        label.value()
+                    ),
+                ));
+            }
+        }
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
 /// A `[[flow]]` rule as written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +183,20 @@ pub(crate) struct RawAfter {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawThen {
     pub(crate) label: String,
+}
+
+/// A flow rule a caller builds in code: what a test harness uses to put one
+/// on a policy it did not write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowSpec {
+    /// The earlier call's label, `key=value`.
+    pub after: String,
+    /// The later call's label.
+    pub then: String,
+    /// The window, as in the file (`10m`).
+    pub within: String,
+    /// `ask` or `deny`.
+    pub decision: Decision,
 }
 
 /// A compiled `[[flow]]` rule: a call to a tool labelled `then`, within
@@ -345,5 +396,41 @@ mod tests {
         );
         assert_ne!(hash("version = 1"), hash(BASE));
         assert_ne!(hash(BASE), hash(&BASE.replace("\"10m\"", "\"9m\"")));
+    }
+}
+
+#[cfg(test)]
+mod with_flow_tests {
+    use super::*;
+    use crate::Config;
+
+    #[test]
+    fn a_harness_can_add_labels_and_flows_to_a_policy() {
+        let base = Config::from_toml("version = 1\n[defaults]\ndecision = \"allow\"")
+            .unwrap()
+            .policy;
+        let flow = FlowSpec {
+            after: "source=private".to_owned(),
+            then: "sink=public".to_owned(),
+            within: "10m".to_owned(),
+            decision: Decision::Deny,
+        };
+        let labels = [
+            ("read_inbox".to_owned(), "source=private".to_owned()),
+            ("send_*".to_owned(), "sink=public".to_owned()),
+        ];
+        let policy = base
+            .with_flow(&labels, std::slice::from_ref(&flow))
+            .unwrap();
+        assert_eq!(policy.flow_rules().len(), 1);
+        assert_ne!(policy.hash(), base.hash());
+        assert!(policy.has_label("s", "read_inbox", &Label::parse("source=private").unwrap()));
+        // Names are taken literally: a `*` is not a wildcard.
+        assert!(!policy.has_label("s", "send_email", &Label::parse("sink=public").unwrap()));
+        assert!(policy.has_label("s", "send_*", &Label::parse("sink=public").unwrap()));
+        // The base is untouched, and a rule with a label nothing carries fails.
+        assert!(base.flow_rules().is_empty());
+        let none: &[(String, String)] = &[];
+        assert!(base.with_flow(none, &[flow]).is_err());
     }
 }

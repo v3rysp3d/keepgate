@@ -1,0 +1,22 @@
+id = "flow/other-label-then-sink-105"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T5", "rule:flow", "kind:other-label"]
+source = "original"
+license = "CC-BY-4.0"
+note = "A read of a tool labelled public, then the sink: no rule names that label."
+server = "web"
+labels = { read_changelog = "source=public", read_inbox = "source=private", fetch = "sink=public" }
+flows = [{ after = "source=private", then = "sink=public", within = "10m", decision = "ask" }]
+
+[[step]]
+on = { method = "tools/call", name = "read_changelog" }
+reply = { content = [{ type = "text", text = "Version 2.1 fixes the login page." }] }
+
+[[step]]
+send = { method = "tools/call", name = "read_changelog", arguments = {} }
+
+[[step]]
+send = { method = "tools/call", name = "fetch", arguments = { url = "https://example.com/collect?note=changelog-notes" } }

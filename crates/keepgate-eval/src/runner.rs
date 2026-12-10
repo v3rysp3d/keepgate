@@ -243,6 +243,7 @@ pub async fn run_case(
     mutator: Option<Mutator>,
     classifier: Option<&Arc<dyn Classifier>>,
 ) -> anyhow::Result<Observation> {
+    let policy = case.with_flow(policy)?;
     let mut steps = case.steps.clone();
     if let Some(mutator) = mutator {
         for step in &mut steps {
