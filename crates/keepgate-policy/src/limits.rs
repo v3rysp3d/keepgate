@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::{
     PolicyError,
     config::RawTarget,
+    labels::RawFlowRule,
     matcher::NameSet,
     settings::{parse_duration, parse_size},
 };
@@ -99,50 +100,6 @@ pub struct FlowSettings {
     pub steered_calls: SteeredCalls,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FlowTable {
-    #[serde(default)]
-    steered_calls: SteeredCalls,
-}
-
-impl<'de> Deserialize<'de> for FlowSettings {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = FlowSettings;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a `[flow]` table")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let table =
-                    FlowTable::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-                Ok(FlowSettings {
-                    steered_calls: table.steered_calls,
-                })
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                _: A,
-            ) -> Result<Self::Value, A::Error> {
-                Err(serde::de::Error::custom(
-                    "unknown field `flow` as a list: `[[flow]]` rules are not part of this \
-                     version, and `[flow]` is a single table with `steered_calls`",
-                ))
-            }
-        }
-
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
 impl FlowSettings {
     /// Nothing remembered: what keepgate runs with when it is given no
     /// policy file.
@@ -151,9 +108,80 @@ impl FlowSettings {
             steered_calls: SteeredCalls::Off,
         }
     }
+}
+
+/// The flow part of the file as written. TOML cannot have `[flow]` and
+/// `[[flow]]` together, so there are two spellings: a list of rules
+/// (`[[flow]]`), or a table that holds the setting and the rules
+/// (`[flow]` with `steered_calls` and `[[flow.rule]]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct RawFlow {
+    pub(crate) steered_calls: SteeredCalls,
+    #[serde(rename = "rule", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) rules: Vec<RawFlowRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowTable {
+    #[serde(default)]
+    steered_calls: SteeredCalls,
+    #[serde(default, rename = "rule")]
+    rules: Vec<RawFlowRule>,
+}
+
+impl<'de> Deserialize<'de> for RawFlow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RawFlow;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a `[flow]` table or a list of `[[flow]]` rules")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let table =
+                    FlowTable::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(RawFlow {
+                    steered_calls: table.steered_calls,
+                    rules: table.rules,
+                })
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let rules = Vec::<RawFlowRule>::deserialize(
+                    serde::de::value::SeqAccessDeserializer::new(seq),
+                )?;
+                Ok(RawFlow {
+                    steered_calls: SteeredCalls::default(),
+                    rules,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl RawFlow {
+    /// What keepgate runs with when it is given no policy file.
+    pub(crate) fn off() -> Self {
+        RawFlow {
+            steered_calls: SteeredCalls::Off,
+            rules: Vec::new(),
+        }
+    }
 
     pub(crate) fn is_default(&self) -> bool {
-        *self == FlowSettings::default()
+        *self == RawFlow::default()
     }
 }
 

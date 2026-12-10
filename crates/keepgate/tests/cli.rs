@@ -435,7 +435,7 @@ fn run_refuses_to_start_the_server_when_the_policy_is_invalid() {
         stderr(&output)
     );
     assert!(
-        stderr(&output).contains("`[[flow]]` rules are not part of this version"),
+        stderr(&output).contains("missing field `after`"),
         "{}",
         stderr(&output)
     );
@@ -627,6 +627,35 @@ fn policy_test_runs_the_spec_example_and_reports_failures() {
     assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
     assert!(stdout(&output).contains("FAIL  wrongly expects allow"));
     assert!(stdout(&output).contains("expected decision allow, got deny"));
+}
+
+/// The flow example: labels and a `[[flow]]` rule, tested with `before`.
+#[test]
+fn policy_test_runs_flow_cases_with_earlier_calls() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/flow-github");
+    let config = dir.join("keepgate.toml");
+    let output = keepgate(&["policy", "test", "--config", config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert!(stdout(&output).contains("ok    an issue right after a private read asks"));
+    assert!(stdout(&output).contains("0 failed"), "{}", stdout(&output));
+
+    // Without its `before`, the same case no longer asks.
+    let temp = tempfile::tempdir().unwrap();
+    let bad = temp.path().join("bad.test.toml");
+    std::fs::write(
+        &bad,
+        "[[case]]\nname = \"no read before\"\ncall = { server = \"github\", tool = \"create_issue\" }\nexpect = { decision = \"ask\" }\n",
+    )
+    .unwrap();
+    let output = keepgate(&[
+        "policy",
+        "test",
+        "--config",
+        config.to_str().unwrap(),
+        bad.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    assert!(stdout(&output).contains("expected decision ask, got allow"));
 }
 
 /// The milestone 1 exit test for the audit log: one flipped byte anywhere in

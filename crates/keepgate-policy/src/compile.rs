@@ -7,7 +7,8 @@ use keepgate_core::{Decision, ToolCall, digest_json};
 use crate::{
     PolicyError,
     config::{Defaults, RawConfig, RawRule, SUPPORTED_VERSION, SchemaMode},
-    limits::{FlowSettings, Limit, PinSettings},
+    labels::{FlowRule, Label, LabelBlock},
+    limits::{FlowSettings, Limit, PinSettings, RawFlow},
     matcher::{ArgMatcher, NameSet},
     settings::{ApprovalSettings, ScanSettings},
 };
@@ -23,6 +24,8 @@ pub struct Policy {
     limits: Vec<Limit>,
     pins: PinSettings,
     flow: FlowSettings,
+    labels: Vec<LabelBlock>,
+    flow_rules: Vec<FlowRule>,
     hash: String,
 }
 
@@ -199,6 +202,38 @@ impl Policy {
             }
             limits.push(limit);
         }
+        let labels = raw
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(position, block)| LabelBlock::compile(position, block))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut flow_rules = Vec::with_capacity(raw.flow.rules.len());
+        let mut flow_ids = HashSet::new();
+        for raw_rule in &raw.flow.rules {
+            let rule = FlowRule::compile(raw_rule)?;
+            if !flow_ids.insert(rule.id.clone()) {
+                return Err(PolicyError::rule(
+                    &format!("<flow {}>", rule.id),
+                    "duplicate flow rule id",
+                ));
+            }
+            for (part, label) in [("after.label", &rule.after), ("then.label", &rule.then)] {
+                if !labels.iter().any(|block| block.labels().contains(label)) {
+                    return Err(PolicyError::rule(
+                        &format!("<flow {}>", rule.id),
+                        format!(
+                            "`{part}` is `{label}`, but no `[[label]]` block gives any tool that \
+                             label, so the rule could never apply. Labels are never guessed; \
+                             add a `[[label]]` block with `labels = {{ {} = \"{}\" }}`",
+                            label.key(),
+                            label.value()
+                        ),
+                    ));
+                }
+            }
+            flow_rules.push(rule);
+        }
         // Matchers have been validated, so the raw form holds only finite
         // numbers and serialises cleanly.
         let hash = digest_json(&raw)
@@ -211,7 +246,11 @@ impl Policy {
             scan,
             limits,
             pins: raw.pins,
-            flow: raw.flow,
+            flow: FlowSettings {
+                steered_calls: raw.flow.steered_calls,
+            },
+            labels,
+            flow_rules,
             hash,
         })
     }
@@ -234,7 +273,8 @@ impl Policy {
             state: Default::default(),
             limits: Vec::new(),
             pins: PinSettings::off(),
-            flow: FlowSettings::off(),
+            flow: RawFlow::off(),
+            labels: Vec::new(),
         };
         // An empty rule list cannot fail to compile.
         Self::compile(raw).unwrap_or_else(|e| unreachable!("allow-all policy is valid: {e}"))
@@ -268,6 +308,55 @@ impl Policy {
     /// The `[flow]` section.
     pub fn flow(&self) -> &FlowSettings {
         &self.flow
+    }
+
+    /// Every `[[flow]]` rule, in the order the file lists them.
+    pub fn flow_rules(&self) -> &[FlowRule] {
+        &self.flow_rules
+    }
+
+    /// The labels the `[[label]]` blocks give a tool, without repeats.
+    pub fn labels_for(&self, server: &str, tool: &str) -> Vec<Label> {
+        let mut labels: Vec<Label> = self
+            .labels
+            .iter()
+            .filter(|block| block.names(server, tool))
+            .flat_map(|block| block.labels().iter().cloned())
+            .collect();
+        labels.sort();
+        labels.dedup();
+        labels
+    }
+
+    /// Whether the `[[label]]` blocks give this tool `label`.
+    pub fn has_label(&self, server: &str, tool: &str, label: &Label) -> bool {
+        self.labels
+            .iter()
+            .any(|block| block.names(server, tool) && block.labels().contains(label))
+    }
+
+    /// The labels a call to this tool leaves behind: those it carries that
+    /// some `[[flow]]` rule has as `after`, without repeats.
+    pub fn flow_sources(&self, server: &str, tool: &str) -> Vec<&Label> {
+        let mut out: Vec<&Label> = Vec::new();
+        for rule in &self.flow_rules {
+            if !out.contains(&&rule.after) && self.has_label(server, tool, &rule.after) {
+                out.push(&rule.after);
+            }
+        }
+        out
+    }
+
+    /// The `[[flow]]` rules a call to this tool is the later call of,
+    /// whatever has been called before.
+    pub fn flow_sinks<'a>(
+        &'a self,
+        server: &'a str,
+        tool: &'a str,
+    ) -> impl Iterator<Item = &'a FlowRule> {
+        self.flow_rules
+            .iter()
+            .filter(move |rule| self.has_label(server, tool, &rule.then))
     }
 
     /// Every `[[limit]]` block, in the order the file lists them.
@@ -817,10 +906,6 @@ mod tests {
                 "unknown field `frobnicate`",
             ),
             // Sections the format defines but this version does not enforce.
-            (
-                "version = 1\n[[flow]]\nid = \"x\"",
-                "`[[flow]]` rules are not part of this version",
-            ),
             (
                 "version = 1\n[flow]\nsteered_calls = \"maybe\"",
                 "unknown variant `maybe`",

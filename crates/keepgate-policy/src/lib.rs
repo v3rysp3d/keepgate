@@ -32,6 +32,7 @@ mod compile;
 mod config;
 mod env;
 mod error;
+mod labels;
 mod limits;
 mod matcher;
 mod settings;
@@ -41,6 +42,7 @@ pub use compile::{MatchedRule, Policy, Verdict};
 pub use config::{AskFallback, AuditSettings, Config, Defaults, SchemaMode, Upstream};
 pub use env::{DEFAULT_INHERITED, EnvAllowlist, SelectedEnv};
 pub use error::PolicyError;
+pub use labels::{FlowRule, Label};
 pub use limits::{
     FirstSeen, FlowSettings, Limit, LimitScope, OversizeResult, PinChange, PinMode, PinSettings,
     Rate, SteeredCalls,

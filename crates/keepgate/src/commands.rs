@@ -863,6 +863,16 @@ fn policy_check(path: &Path) -> anyhow::Result<u8> {
             for limit in policy.limits() {
                 println!("  limit {}: {}", limit.id, limit.describe());
             }
+            for rule in policy.flow_rules() {
+                println!(
+                    "  flow {}: {} then {} within {}s: {}",
+                    rule.id,
+                    rule.after,
+                    rule.then,
+                    rule.within.as_secs(),
+                    rule.decision
+                );
+            }
             println!("  policy:   {}", policy.hash());
             for upstream in &config.upstreams {
                 let env = match &upstream.inherit_env {

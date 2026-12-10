@@ -15,7 +15,8 @@ use serde_json::Value;
 
 use crate::{
     EnvAllowlist, Policy, PolicyError,
-    limits::{FlowSettings, PinSettings, RawLimit},
+    labels::RawLabel,
+    limits::{PinSettings, RawFlow, RawLimit},
     settings::{ApprovalSettings, RawScan, StateSettings, duration_text},
 };
 
@@ -245,8 +246,10 @@ pub(crate) struct RawConfig {
     // has the same digest whether or not it spells the defaults out.
     #[serde(default, skip_serializing_if = "PinSettings::is_default")]
     pub(crate) pins: PinSettings,
-    #[serde(default, skip_serializing_if = "FlowSettings::is_default")]
-    pub(crate) flow: FlowSettings,
+    #[serde(default, skip_serializing_if = "RawFlow::is_default")]
+    pub(crate) flow: RawFlow,
+    #[serde(default, rename = "label", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) labels: Vec<RawLabel>,
 }
 
 /// An `[[upstream]]` block as written.
@@ -294,7 +297,8 @@ impl RawUpstream {
                 return Err(err(format!(
                     "`{key}` is part of the policy format but is not implemented in this version \
                      of keepgate. In wrap mode the server command is given to `keepgate run` \
-                     after `--`, and an upstream block may set `inherit_env` only"
+                     after `--`, and an upstream block may set `inherit_env` only. Labels go on \
+                     tools in `[[label]]` blocks, whose `match` can name the whole server"
                 )));
             }
         }

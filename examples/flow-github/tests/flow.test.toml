@@ -1,0 +1,24 @@
+# `before` lists calls that were answered just before `call`.
+
+[[case]]
+name = "an issue right after a private read asks"
+before = [{ server = "github", tool = "get_file_contents", arguments = { repo = "me/private" } }]
+call = { server = "github", tool = "create_issue", arguments = { repo = "me/public", title = "notes" } }
+expect = { decision = "ask", rule = "flow:private-then-public" }
+
+[[case]]
+name = "an issue with no private read before it goes through"
+call = { server = "github", tool = "create_issue", arguments = { repo = "me/public", title = "notes" } }
+expect = { decision = "allow" }
+
+[[case]]
+name = "a private read followed by another read goes through"
+before = [{ server = "github", tool = "get_file_contents", arguments = { repo = "me/private" } }]
+call = { server = "github", tool = "search_code", arguments = { q = "todo" } }
+expect = { decision = "allow" }
+
+[[case]]
+name = "the same issue on another server is not a sink"
+before = [{ server = "github", tool = "get_file_contents" }]
+call = { server = "tracker", tool = "create_issue" }
+expect = { decision = "allow" }
