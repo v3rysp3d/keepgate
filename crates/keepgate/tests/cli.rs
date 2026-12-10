@@ -658,6 +658,100 @@ fn policy_test_runs_flow_cases_with_earlier_calls() {
     assert!(stdout(&output).contains("expected decision ask, got allow"));
 }
 
+/// The real binary, assembled the way `keepgate run` assembles it: the
+/// steered-call hold and a `[[flow]]` rule must both fire. A builder call
+/// that reset a setting made earlier would show here and in no test that
+/// builds a `Mediator` by hand.
+#[test]
+fn run_holds_steered_calls_and_private_then_public_flows() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("keepgate.toml");
+    std::fs::write(
+        &policy,
+        r#"version = 1
+[defaults]
+decision = "allow"
+[pins]
+mode = "off"
+[[label]]
+match = { tool = "read_private" }
+labels = { source = "private" }
+[[label]]
+match = { tool = "post_public" }
+labels = { sink = "public" }
+[[flow]]
+id = "private-then-public"
+after = { label = "source=private", within = "10m" }
+then = { label = "sink=public" }
+decision = "ask"
+"#,
+    )
+    .unwrap();
+    let server = Path::new(KEEPGATE)
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join(format!("scripted-server{}", std::env::consts::EXE_SUFFIX));
+    assert!(server.exists(), "{} is missing", server.display());
+    let mut child = Command::new(KEEPGATE)
+        .args(["run", "--config"])
+        .arg(&policy)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .arg("--")
+        .arg(&server)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |id: u64, method: &str, params: Value| -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{request}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let call = |name: &str| json!({"name": name, "arguments": {}});
+    ask(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {},
+               "clientInfo": {"name": "t", "version": "1"}}),
+    );
+    ask(2, "tools/list", json!({}));
+    let text = |answer: &Value| answer["result"]["content"][0]["text"].to_string();
+
+    // Nothing has happened yet: both calls go through.
+    assert!(text(&ask(3, "tools/call", call("post_public"))).contains("ok"));
+    // A flagged result names `send_email`, and the next call to it is held.
+    ask(4, "tools/call", call("fetch_page"));
+    let held = ask(5, "tools/call", call("send_email"));
+    assert_eq!(held["result"]["isError"], true, "{held}");
+    assert!(
+        text(&held).contains("a flagged result from fetch_page asked for a call to send_email"),
+        "{held}"
+    );
+    // A private read, then a public write: held by the flow rule.
+    ask(6, "tools/call", call("read_private"));
+    let held = ask(7, "tools/call", call("post_public"));
+    assert_eq!(held["result"]["isError"], true, "{held}");
+    assert!(
+        text(&held).contains("read_private (source=private)"),
+        "{held}"
+    );
+    drop(stdin);
+    child.wait().unwrap();
+}
+
 /// The milestone 1 exit test for the audit log: one flipped byte anywhere in
 /// a log, and `audit verify` exits with status 4. Signed checkpoints are
 /// checked against the key when it is given.

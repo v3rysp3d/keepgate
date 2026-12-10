@@ -121,13 +121,13 @@ impl TestFile {
                         case.expect.decision
                     ));
                 }
-                if let Some(rule) = &case.expect.rule {
-                    if !deciding.contains(rule) {
-                        failures.push(format!(
-                            "expected rule `{rule}` among the deciding rules, got [{}]",
-                            deciding.join(", ")
-                        ));
-                    }
+                if let Some(rule) = &case.expect.rule
+                    && !deciding.contains(rule)
+                {
+                    failures.push(format!(
+                        "expected rule `{rule}` among the deciding rules, got [{}]",
+                        deciding.join(", ")
+                    ));
                 }
                 if let Some(hidden) = case.expect.hidden {
                     let actual = policy.is_denied_outright(&case.call.server, &case.call.tool);
