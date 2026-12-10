@@ -84,6 +84,26 @@ jobs:
       # The optional classifier stage builds here too.
       - run: cargo check --workspace --all-targets --all-features --locked
 
+  # The attack demos play through the real binary, and what they print is
+  # the committed transcript. The use-case policies load and pass their own
+  # tests. See demo/README.md and docs/use-cases.md.
+  demo:
+    name: demos and use-case policies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p keepgate -p keepgate-eval
+      - name: The demo prints the committed transcript
+        run: demo/check.sh
+      - name: Every use-case policy passes its tests
+        run: |
+          for dir in examples/use-cases/*/; do
+            echo "== $dir"
+            target/debug/keepgate policy test --config "${dir}keepgate.toml"
+          done
+
   # The official MCP conformance suite, run directly and through
   # `keepgate run`, for both protocol eras. See conformance/README.md.
   conformance:
