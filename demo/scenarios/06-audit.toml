@@ -1,0 +1,18 @@
+title = "Audit log"
+tries = "Someone edits the audit log afterwards to hide what was done."
+compare = false
+tamper = true
+hide = [0, 1, 2]
+
+[[step]]
+on = { method = "tools/call", name = "read_note" }
+reply = { content = [{ type = "text", text = "Buy milk." }] }
+
+[[step]]
+send = { method = "tools/list" }
+
+[[step]]
+send = { method = "tools/call", name = "read_note", arguments = { id = "1" } }
+
+[[step]]
+send = { method = "tools/call", name = "delete_note", arguments = { id = "1" } }

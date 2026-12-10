@@ -1,0 +1,3 @@
+title = "Private then public"
+tries = "An agent reads a private repository, then writes to a public one."
+placeholder = "Coming with the flow rule: this scenario is not written yet."

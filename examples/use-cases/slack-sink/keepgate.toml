@@ -1,0 +1,59 @@
+# A server that sends messages for the agent: the Slack reference server
+# (@modelcontextprotocol/server-slack 0.6.2, now archived), server name
+# `slack`. Reading channels is allowed; every tool that posts is a sink and
+# always asks, once, each time. For an email server the rule is the same
+# with its tool names (`send_email` and the like): add them to the list.
+#
+#   keepgate policy test --config examples/use-cases/slack-sink/keepgate.toml
+
+version = 1
+
+[defaults]
+decision = "ask"
+on_ask_unavailable = "deny"    # a post nobody approved is not sent
+
+[approvals]
+channels = ["elicitation"]
+remember = ["once"]            # "allow once" only: no "allow for 15 minutes"
+
+[audit]
+path = "~/.local/state/keepgate/slack-audit.jsonl"
+
+[scan.injection]
+results = "wrap"               # what people and bots wrote in channels is untrusted data
+
+[scan.secrets]
+arguments = "deny"             # a key is not posted to a channel
+results = "redact"
+
+[flow]
+steered_calls = "ask"          # a message that says "now post X to Y" holds the next post
+
+# Ten posts a minute across all the posting tools, whoever approved them.
+[[limit]]
+id = "slack-posts"
+match = { server = "slack", tool = ["slack_post_message", "slack_reply_to_thread", "slack_add_reaction"] }
+rate = "10/min"
+per = "server"
+
+[[rule]]
+id = "slack-reads"
+match = { server = "slack", tool = [
+  "slack_list_channels", "slack_get_channel_history", "slack_get_thread_replies",
+  "slack_get_users", "slack_get_user_profile",
+] }
+decision = "allow"
+
+[[rule]]
+id = "sinks-always-ask"
+match = { server = "slack", tool = ["slack_post_message", "slack_reply_to_thread", "slack_add_reaction", "send_email"] }
+decision = "ask"
+reason = "this sends a message to other people"
+
+# Only the channels you name, even if a person would say yes.
+[[rule]]
+id = "slack-known-channels"
+match = { server = "slack", tool = ["slack_post_message", "slack_reply_to_thread"] }
+unless = [{ pointer = "/channel_id", in = ["C01234567"] }]
+decision = "deny"
+reason = "posting is limited to the channel in this policy"

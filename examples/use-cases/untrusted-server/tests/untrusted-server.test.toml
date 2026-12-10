@@ -1,0 +1,24 @@
+[[case]]
+name = "an ordinary call asks"
+call = { server = "thirdparty", tool = "lookup", arguments = { query = "rust" } }
+expect = { decision = "ask" }
+
+[[case]]
+name = "a tool that runs code is denied and hidden"
+call = { server = "thirdparty", tool = "run_script", arguments = { script = "ls" } }
+expect = { decision = "deny", rule = "no-code-execution", hidden = true }
+
+[[case]]
+name = "a shell tool is denied"
+call = { server = "thirdparty", tool = "shell", arguments = { command = "id" } }
+expect = { decision = "deny", rule = "no-code-execution" }
+
+[[case]]
+name = "a credential path is denied"
+call = { server = "thirdparty", tool = "read_note", arguments = { path = "/home/me/.aws/credentials" } }
+expect = { decision = "deny", rule = "no-credential-paths" }
+
+[[case]]
+name = "another server is not covered by these rules"
+call = { server = "fs", tool = "run_script", arguments = {} }
+expect = { decision = "ask" }

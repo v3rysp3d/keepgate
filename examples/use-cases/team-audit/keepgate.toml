@@ -1,0 +1,42 @@
+# A team setting: every decision is written to an audit log whose
+# checkpoints are signed, so that someone can check it later. The rules are
+# deliberately plain (reads are allowed, everything else asks); what this
+# example is for is the [audit] section and the way the log is checked,
+# described in docs/use-cases.md.
+#
+#   keepgate policy test --config examples/use-cases/team-audit/keepgate.toml
+
+version = 1
+
+[defaults]
+decision = "ask"
+on_ask_unavailable = "deny"
+
+[approvals]
+channels = ["elicitation", "local"]
+remember = ["once"]
+
+[audit]
+path = "/var/log/keepgate/audit.jsonl"
+sign = true                              # Ed25519 signature on every checkpoint
+key = "/etc/keepgate/audit.key"          # created on first use, mode 0600
+checkpoint_every = "200 records or 30s"  # a shorter log tail is vouched for less often
+
+[scan.injection]
+results = "wrap"
+
+[scan.secrets]
+arguments = "deny"
+results = "redact"
+
+[[rule]]
+id = "reads"
+match = { server = "*", tool = ["get_*", "list_*", "read_*", "search_*"] }
+decision = "allow"
+
+[[rule]]
+id = "never-credentials"
+match = { server = "*", tool = "*" }
+args = [{ pointer = "/path", glob = ["**/.ssh/**", "**/.aws/**", "**/.env", "**/.env.*", "**/.git/config"] }]
+decision = "deny"
+reason = "credential paths are never readable or writable through the gateway"

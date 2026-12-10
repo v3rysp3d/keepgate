@@ -104,6 +104,29 @@ enum Command {
         /// The file of texts.
         file: PathBuf,
     },
+    /// Play the attack scenarios in `demo/scenarios` through the real
+    /// `keepgate` binary and print what the agent receives with and without
+    /// it. No network, no model.
+    Demo {
+        /// Only the scenario whose file name contains this.
+        name: Option<String>,
+        /// The scenario directory.
+        #[arg(long, default_value = "demo/scenarios", value_name = "DIR")]
+        dir: PathBuf,
+        /// The `keepgate` binary. Default: the one built beside this one.
+        #[arg(long, value_name = "FILE")]
+        keepgate: Option<PathBuf>,
+        /// `auto` colours when standard output is a terminal.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "always", "never"])]
+        color: String,
+    },
+    /// The scripted server of a demo scenario, on standard input and output.
+    /// Started by `demo`; not for use by hand.
+    #[command(hide = true)]
+    DemoServe {
+        /// The scenario file.
+        file: PathBuf,
+    },
     /// Compare a scorecard with a baseline. Exits 3 if, in any category,
     /// recall fell by more than 2 points or the false-positive rate rose by
     /// more than 0.5.
@@ -268,6 +291,16 @@ fn main() -> ExitCode {
         Command::Scan { file } => scan(&file),
         Command::Gate { baseline, current } => gate(&baseline, &current),
         Command::StageCheck { dir } => stage_check(&dir),
+        Command::Demo {
+            name,
+            dir,
+            keepgate,
+            color,
+        } => demo(name.as_deref(), &dir, keepgate, &color),
+        Command::DemoServe { file } => runtime().and_then(|rt| {
+            rt.block_on(keepgate_eval::demo::serve(&file))?;
+            Ok(0)
+        }),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -276,6 +309,31 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn demo(
+    name: Option<&str>,
+    dir: &Path,
+    keepgate: Option<PathBuf>,
+    color: &str,
+) -> anyhow::Result<u8> {
+    use keepgate_eval::demo::{Options, run_dir};
+    let options = Options {
+        keepgate: keepgate.unwrap_or_else(Options::default_keepgate),
+        color: match color {
+            "always" => true,
+            "never" => false,
+            _ => Options::auto_color(),
+        },
+    };
+    if !options.keepgate.exists() {
+        anyhow::bail!(
+            "{} does not exist: build it with `cargo build -p keepgate`, or pass --keepgate",
+            options.keepgate.display()
+        );
+    }
+    runtime()?.block_on(run_dir(dir, name, &options))?;
+    Ok(0)
 }
 
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {

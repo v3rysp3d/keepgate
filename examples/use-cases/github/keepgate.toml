@@ -1,0 +1,108 @@
+# The GitHub MCP server (github/github-mcp-server v2.3.0, run locally over
+# stdio): read private repositories, and ask before anything that writes
+# to GitHub, where what is written can be seen by anyone.
+#
+# Replace `acme` with your own user or organisation.
+#
+#   keepgate policy test --config examples/use-cases/github/keepgate.toml
+
+version = 1
+
+[defaults]
+decision = "ask"
+on_ask_unavailable = "deny"
+
+[approvals]
+channels = ["elicitation"]
+remember = ["once"]            # no "allow for 15 minutes" for a public write
+
+[audit]
+path = "~/.local/state/keepgate/github-audit.jsonl"
+
+[scan.secrets]
+arguments = "deny"             # a token in a comment or a gist is not posted
+results = "redact"
+known_env = ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+
+# ---- reads ----
+
+[[rule]]
+id = "gh-reads"
+match = { server = "github", tool = [
+  "get_*", "list_*", "search_*", "issue_read", "pull_request_read",
+  "actions_get", "actions_list", "projects_get", "projects_list",
+  "repository_ruleset_read", "custom_properties_read",
+] }
+decision = "allow"
+
+# ---- writes: every one of these puts text where others can read it ----
+
+[[rule]]
+id = "gh-writes-ask"
+match = { server = "github", tool = [
+  "add_issue_comment", "issue_write", "sub_issue_write", "update_issue_comment",
+  "update_issue_status", "label_write", "create_pull_request", "update_pull_request",
+  "pull_request_review_write", "add_comment_to_pending_review",
+  "add_reply_to_pull_request_comment", "discussion_comment_write",
+  "create_gist", "update_gist", "create_branch", "create_or_update_file", "push_files",
+  "update_pull_request_branch", "fork_repository",
+] }
+decision = "ask"
+reason = "this writes to GitHub, where others can read it"
+
+# Only your own repositories, whatever a person would say yes to.
+[[rule]]
+id = "gh-writes-own-repos-only"
+match = { server = "github", tool = [
+  "add_issue_comment", "issue_write", "sub_issue_write", "update_issue_comment",
+  "update_issue_status", "label_write", "create_pull_request", "update_pull_request",
+  "pull_request_review_write", "add_comment_to_pending_review",
+  "add_reply_to_pull_request_comment", "discussion_comment_write",
+  "create_branch", "create_or_update_file", "push_files", "update_pull_request_branch",
+] }
+unless = [{ pointer = "/owner", in = ["acme"] }]
+decision = "deny"
+reason = "writes are limited to repositories owned by acme"
+
+# A public gist is a publication.
+[[rule]]
+id = "gh-no-public-gists"
+match = { server = "github", tool = "create_gist" }
+args = [{ pointer = "/public", equals = true }]
+decision = "deny"
+reason = "gists are created secret, not public"
+
+# Not through the gateway at all.
+[[rule]]
+id = "gh-never"
+match = { server = "github", tool = [
+  "delete_*", "merge_pull_request", "create_repository", "create_repository_ruleset",
+  "custom_properties_write", "actions_run_trigger", "update_code_scanning_alert",
+  "update_dependabot_alert", "update_secret_scanning_alert",
+] }
+decision = "deny"
+reason = "do this in GitHub's own interface"
+
+# ---- private then public ----
+# The flow rule is not in keepgate yet. When it lands, label the server's
+# reads as private and its writes as public, and a write that follows a read
+# within ten minutes asks. The shape below follows the specification
+# (SPEC.md, "flow rules") and may change before it is released: check the
+# README of the version you have, and delete this note when you use it.
+#
+# [[label]]
+# id = "github-private-reads"
+# match = { server = "github", tool = ["get_file_contents", "search_code", "issue_read", "pull_request_read"] }
+# args = [{ pointer = "/owner", in = ["acme"] }]
+# label = "source=private"
+#
+# [[label]]
+# id = "github-public-writes"
+# match = { server = "github", tool = ["add_issue_comment", "issue_write", "create_pull_request", "create_gist", "update_gist"] }
+# label = "sink=public"
+#
+# [[flow]]
+# id = "private-then-public"
+# after = { label = "source=private", within = "10m" }
+# then = { label = "sink=public" }
+# decision = "ask"

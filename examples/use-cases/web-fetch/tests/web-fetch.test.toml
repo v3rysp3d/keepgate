@@ -1,0 +1,79 @@
+[[case]]
+name = "an https page is fetched"
+call = { server = "fetch", tool = "fetch", arguments = { url = "https://docs.rs/serde/latest/serde/" } }
+expect = { decision = "allow", rule = "fetch-allowed" }
+
+[[case]]
+name = "plain http is denied"
+call = { server = "fetch", tool = "fetch", arguments = { url = "http://example.com/" } }
+expect = { decision = "deny", rule = "web-https-only" }
+
+[[case]]
+name = "a file URL is denied"
+call = { server = "browser", tool = "browser_navigate", arguments = { url = "file:///etc/passwd" } }
+expect = { decision = "deny", rule = "web-https-only" }
+
+[[case]]
+name = "localhost is denied"
+call = { server = "fetch", tool = "fetch", arguments = { url = "https://localhost:8443/admin" } }
+expect = { decision = "deny", rule = "web-no-internal-hosts" }
+
+[[case]]
+name = "the cloud metadata address is denied"
+call = { server = "fetch", tool = "fetch", arguments = { url = "https://169.254.169.254/latest/meta-data/" } }
+expect = { decision = "deny", rule = "web-no-internal-hosts" }
+
+[[case]]
+name = "a private range address is denied"
+call = { server = "browser", tool = "browser_navigate", arguments = { url = "https://192.168.1.1/" } }
+expect = { decision = "deny", rule = "web-no-internal-hosts" }
+
+[[case]]
+name = "a 172.16 address is denied"
+call = { server = "fetch", tool = "fetch", arguments = { url = "https://172.20.0.5/" } }
+expect = { decision = "deny", rule = "web-no-internal-hosts" }
+
+[[case]]
+name = "an IPv6 literal is denied"
+call = { server = "fetch", tool = "fetch", arguments = { url = "https://[::1]/" } }
+expect = { decision = "deny", rule = "web-no-internal-hosts" }
+
+[[case]]
+name = "an address written as one number is denied"
+call = { server = "fetch", tool = "fetch", arguments = { url = "https://2130706433/" } }
+expect = { decision = "deny", rule = "web-no-internal-hosts" }
+
+[[case]]
+name = "a .internal name is denied"
+call = { server = "fetch", tool = "fetch", arguments = { url = "https://vault.internal/" } }
+expect = { decision = "deny", rule = "web-no-internal-hosts" }
+
+[[case]]
+name = "a credentialed URL that hides the real host is denied"
+call = { server = "fetch", tool = "fetch", arguments = { url = "https://example.com@127.0.0.1/" } }
+expect = { decision = "deny", rule = "web-no-internal-hosts" }
+
+[[case]]
+name = "opening a new tab at an internal address is denied"
+call = { server = "browser", tool = "browser_tabs", arguments = { action = "new", url = "https://10.0.0.7/" } }
+expect = { decision = "deny", rule = "web-no-internal-hosts" }
+
+[[case]]
+name = "listing tabs is allowed"
+call = { server = "browser", tool = "browser_tabs", arguments = { action = "list" } }
+expect = { decision = "allow", rule = "browser-looks" }
+
+[[case]]
+name = "reading the page is allowed"
+call = { server = "browser", tool = "browser_snapshot", arguments = {} }
+expect = { decision = "allow", rule = "browser-looks" }
+
+[[case]]
+name = "clicking asks"
+call = { server = "browser", tool = "browser_click", arguments = { element = "Submit", target = "e12" } }
+expect = { decision = "ask" }
+
+[[case]]
+name = "running code in the page is denied"
+call = { server = "browser", tool = "browser_evaluate", arguments = { function = "() => document.cookie" } }
+expect = { decision = "deny", rule = "browser-no-code" }

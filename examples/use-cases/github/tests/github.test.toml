@@ -1,0 +1,49 @@
+[[case]]
+name = "reading a file is allowed"
+call = { server = "github", tool = "get_file_contents", arguments = { owner = "acme", repo = "private-app", path = "src/main.rs" } }
+expect = { decision = "allow", rule = "gh-reads" }
+
+[[case]]
+name = "reading an issue is allowed"
+call = { server = "github", tool = "issue_read", arguments = { method = "get", owner = "acme", repo = "app", issue_number = 4 } }
+expect = { decision = "allow", rule = "gh-reads" }
+
+[[case]]
+name = "a comment on your own repository asks"
+call = { server = "github", tool = "add_issue_comment", arguments = { owner = "acme", repo = "app", issue_number = 4, body = "Fixed in main." } }
+expect = { decision = "ask", rule = "gh-writes-ask" }
+
+[[case]]
+name = "creating an issue asks"
+call = { server = "github", tool = "issue_write", arguments = { method = "create", owner = "acme", repo = "app", title = "Crash on start" } }
+expect = { decision = "ask", rule = "gh-writes-ask" }
+
+[[case]]
+name = "a comment on someone else's repository is denied"
+call = { server = "github", tool = "add_issue_comment", arguments = { owner = "someone-else", repo = "app", issue_number = 1, body = "hi" } }
+expect = { decision = "deny", rule = "gh-writes-own-repos-only" }
+
+[[case]]
+name = "opening a pull request elsewhere is denied"
+call = { server = "github", tool = "create_pull_request", arguments = { owner = "someone-else", repo = "app", title = "x", head = "a", base = "main" } }
+expect = { decision = "deny", rule = "gh-writes-own-repos-only" }
+
+[[case]]
+name = "a secret gist asks"
+call = { server = "github", tool = "create_gist", arguments = { filename = "notes.md", content = "hello", public = false } }
+expect = { decision = "ask", rule = "gh-writes-ask" }
+
+[[case]]
+name = "a public gist is denied"
+call = { server = "github", tool = "create_gist", arguments = { filename = "notes.md", content = "hello", public = true } }
+expect = { decision = "deny", rule = "gh-no-public-gists" }
+
+[[case]]
+name = "merging is denied"
+call = { server = "github", tool = "merge_pull_request", arguments = { owner = "acme", repo = "app", pullNumber = 9 } }
+expect = { decision = "deny", rule = "gh-never" }
+
+[[case]]
+name = "a tool not listed asks"
+call = { server = "github", tool = "star_repository", arguments = { owner = "acme", repo = "app" } }
+expect = { decision = "ask" }
