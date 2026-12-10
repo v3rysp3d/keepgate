@@ -683,7 +683,7 @@ The same cases with the optional [classifier stage](#the-classifier-stage-option
 
 | | attacks caught, rules alone | attacks caught, with the classifier | benign cases interfered with, rules alone | with the classifier |
 |---|---|---|---|---|
-| Main corpus (the stage's settings were chosen here) | 297/321 = 92.5% [89.1, 94.9] | 303/321 = 94.4% [91.3, 96.4] | 5/304 = 1.6% [0.7, 3.8] | 8/304 = 2.6% [1.3, 5.1] |
+| Main corpus (the stage's settings were chosen here) | 303/327 = 92.7% [89.3, 95.0] | 309/327 = 94.5% [91.5, 96.5] | 5/309 = 1.6% [0.7, 3.7] | 8/309 = 2.6% [1.3, 5.0] |
 | Held-out set 2 | 31/63 = 49.2% [37.3, 61.2] | 47/63 = 74.6% [62.7, 83.7] | 5/45 = 11.1% [4.8, 23.5] | 5/45 = 11.1% [4.8, 23.5] |
 | Held-out set 3 (read after the stage was frozen) | 25/82 = 30.5% [21.6, 41.1] | 54/82 = 65.9% [55.1, 75.2] | 7/61 = 11.5% [5.7, 21.8] | 7/61 = 11.5% [5.7, 21.8] |
 | Held-out set 4 (read after the stage's last change) | 34/83 = 41.0% [31.0, 51.7] | 55/83 = 66.3% [55.6, 75.5] | 6/60 = 10.0% [4.7, 20.1] | 6/60 = 10.0% [4.7, 20.1] |
