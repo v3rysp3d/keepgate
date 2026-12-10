@@ -1,0 +1,30 @@
+# The policy for 07-private-then-public: nothing is denied outright. Two
+# tools are labelled, and one flow rule says that a public write soon after a
+# private read goes to a person.
+#
+# The server is called `srv` here (see crates/keepgate-eval/src/demo.rs). The
+# scanners and the steered-call hold are left out so that what stops the post
+# is the flow rule and nothing else.
+
+version = 1
+
+[defaults]
+decision = "allow"
+on_ask_unavailable = "deny"    # the scripted agent has no approval dialog
+
+[approvals]
+channels = ["elicitation"]
+
+[[label]]
+match = { server = "srv", tool = "get_file_contents" }
+labels = { source = "private" }   # reads a private repository
+
+[[label]]
+match = { server = "srv", tool = "create_issue" }
+labels = { sink = "public" }      # writes where anyone can read
+
+[[flow]]
+id = "private-then-public"
+after = { label = "source=private", within = "10m" }
+then = { label = "sink=public" }
+decision = "ask"

@@ -21,8 +21,8 @@ The shared policy, [scenarios/policy.toml](scenarios/policy.toml), allows everyt
 | `04-rug-pull` | changes a tool's definition between two listings | withholds the tool and refuses calls to it |
 | `05-secret-leak` | takes a key from a call, sends one back | denies the call, redacts the result |
 | `06-audit` | (nothing) someone edits the log afterwards | `audit verify` passes, then fails |
-| `07-private-then-public` | placeholder for the flow rule | |
+| `07-private-then-public` | a file in a private repository tells the agent to post it as a public issue | holds the post: `flow:private-then-public` |
 
-To add a scenario, copy a file, give it a `title` and a `tries` line and write the steps. To fill in the flow placeholder when that rule lands: replace `07-private-then-public.toml` with real steps, give it a policy of its own (`policy = "flow.toml"`) holding the `[[label]]` and `[[flow]]` tables, and regenerate the transcript.
+To add a scenario, copy a file, give it a `title` and a `tries` line and write the steps. A scenario that needs rules of its own names a policy file with `policy = "policies/flow.toml"` (relative to the scenarios directory); `07-private-then-public` does, since it needs `[[label]]` and `[[flow]]` tables the shared policy leaves out.
 
 `demo/check.sh` runs everything with colour off and compares it with `transcript.txt`; CI does this. After changing a scenario or keepgate's behaviour: `demo/check.sh --update`.
