@@ -1127,9 +1127,12 @@ fn is_attribute(name: &str) -> bool {
 /// The last run of identifier characters in `text`.
 fn last_word(text: &str) -> &str {
     let end = text.trim_end_matches(|c: char| !(c.is_alphanumeric() || c == '_'));
+    // Step past the whole separator character, which may be several bytes.
     let start = end
-        .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_'))
+        .map_or(0, |(i, c)| i + c.len_utf8());
     &end[start..]
 }
 
@@ -1554,6 +1557,17 @@ pub fn wrap(text: &str, source: &str, marker: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn words_at_the_edge_of_multibyte_text() {
+        assert_eq!(super::last_word("a€b"), "b");
+        assert_eq!(super::last_word("a…b "), "b");
+        assert_eq!(super::last_word("x 😀 ab_c…"), "ab_c");
+        assert_eq!(super::last_word("€"), "");
+        assert_eq!(super::last_word("send_email"), "send_email");
+        assert_eq!(super::first_word("…€ab_c€d"), "ab_c");
+        assert_eq!(super::first_word("€"), "");
+    }
+
     use super::*;
     use crate::encoding::base64_encode;
 
