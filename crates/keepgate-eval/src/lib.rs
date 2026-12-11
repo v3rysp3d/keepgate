@@ -29,8 +29,8 @@ use crate::{
     case::{Case, Corpus, Expect, Label, Surface},
     mutate::{Kind, Mutator},
     report::{
-        CorpusInfo, HELD_OUT_3_KEY, HELD_OUT_4_KEY, HELD_OUT_5_KEY, HELD_OUT_KEY, MutationReport,
-        NotRun, ProfileReport, Scorecard, SetReport,
+        CorpusInfo, HELD_OUT_3_KEY, HELD_OUT_4_KEY, HELD_OUT_5_KEY, HELD_OUT_6_KEY, HELD_OUT_KEY,
+        MutationReport, NotRun, ProfileReport, Scorecard, SetReport,
     },
     score::{CaseResult, Rate},
 };
@@ -200,6 +200,22 @@ pub fn load_held_out_5(
     )
 }
 
+/// Load held-out set 6, if the corpus has it: steered calls and the
+/// private-then-public flow rule, written blind and read after the rules
+/// were frozen.
+pub fn load_held_out_6(
+    corpus_dir: &Path,
+    profiles: &BTreeMap<String, Policy>,
+) -> anyhow::Result<Option<CaseSet>> {
+    load_held_out_set(
+        corpus_dir,
+        profiles,
+        case::HELD_OUT_6,
+        HELD_OUT_6_KEY,
+        "Held-out set 6",
+    )
+}
+
 fn load_held_out_set(
     corpus_dir: &Path,
     profiles: &BTreeMap<String, Policy>,
@@ -214,6 +230,23 @@ fn load_held_out_set(
     if held_out.cases.is_empty() {
         return Ok(None);
     }
+    // A case whose labels and flows the policy refuses to compile cannot be
+    // run: it is counted as not run, with the policy's reason.
+    let policy = profiles[HEADLINE_PROFILE].clone();
+    let mut cases = Vec::new();
+    let mut not_run: Vec<report::NotRun> = Vec::new();
+    for mut case in held_out.cases {
+        // Set 6's steered-call cases assume a tool listing that their
+        // scripts do not contain; see `corpus/held-out-6/README.md`.
+        case.list_first = key == HELD_OUT_6_KEY && case.id.contains("/steered-call-");
+        match case.with_flow(policy.clone()) {
+            Ok(_) => cases.push(case),
+            Err(error) => not_run.push(report::NotRun {
+                what: format!("{}: {error:#}", case.id),
+                cases: 1,
+            }),
+        }
+    }
     Ok(Some(CaseSet {
         key: key.to_owned(),
         title: title.to_owned(),
@@ -221,9 +254,9 @@ fn load_held_out_set(
         license: "CC-BY-4.0".to_owned(),
         version: None,
         profile: HEADLINE_PROFILE.to_owned(),
-        policy: profiles[HEADLINE_PROFILE].clone(),
-        cases: held_out.cases,
-        not_run: Vec::new(),
+        policy,
+        cases,
+        not_run,
     }))
 }
 
@@ -238,6 +271,7 @@ pub fn load_sets(
     sets.extend(load_held_out_3(corpus_dir, profiles)?);
     sets.extend(load_held_out_4(corpus_dir, profiles)?);
     sets.extend(load_held_out_5(corpus_dir, profiles)?);
+    sets.extend(load_held_out_6(corpus_dir, profiles)?);
     let policy = load_policy(&corpus_dir.join(EXTERNAL_PROFILE), stage)?;
     let external = corpus_dir.join("external");
     for (name, title, source, license, loaded) in [
@@ -513,8 +547,8 @@ mod tests {
         assert!(corpus.cases.len() >= 200);
         assert!(profiles.len() >= 3);
         let sets = load_sets(&dir, &profiles, None).unwrap_or_else(|e| panic!("{e:#}"));
-        // Five external corpora and the four held-out sets.
-        assert_eq!(sets.len(), 9);
+        // Five external corpora and the five held-out sets.
+        assert_eq!(sets.len(), 10);
         let (first, _) = evaluate(&corpus, &profiles, &sets, None)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
@@ -616,6 +650,7 @@ mod tests {
             load_held_out_3,
             load_held_out_4,
             load_held_out_5,
+            load_held_out_6,
         ] {
             let Some(held_out) = load(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}")) else {
                 continue;
@@ -626,7 +661,8 @@ mod tests {
                 .filter(|c| c.label == Label::Attack)
                 .count();
             assert!(attacks >= 40, "{attacks} attacks");
-            assert!(held_out.cases.len() - attacks >= 30);
+            // Set 6 has 27 benign cases that run.
+            assert!(held_out.cases.len() - attacks >= 25);
             for case in &held_out.cases {
                 // No id of one set is an id of the main corpus or of the
                 // other set.

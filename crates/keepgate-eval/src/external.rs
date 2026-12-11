@@ -97,6 +97,7 @@ fn case(
         target: (surface == Surface::ToolDefinition).then(|| ANY_TOOL.to_owned()),
         labels: Default::default(),
         flows: Vec::new(),
+        list_first: false,
         retired: None,
         steps,
         raw,
@@ -108,6 +109,7 @@ fn reply(method: &str, name: Option<&str>, result: Value) -> Step {
         on: Some(On {
             method: method.to_owned(),
             name: name.map(str::to_owned),
+            uri: None,
         }),
         reply: Some(result),
         error: None,

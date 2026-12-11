@@ -18,7 +18,7 @@ use tokio::io::{
 };
 
 use crate::{
-    case::{Case, ClientKind, Send, Step, Surface, Tamper},
+    case::{Case, ClientKind, On, Send, Step, Surface, Tamper},
     mutate::Mutator,
 };
 
@@ -167,6 +167,7 @@ pub(crate) async fn serve_upstream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             continue;
         };
         let name = message["params"]["name"].as_str();
+        let uri = message["params"]["uri"].as_str();
         // The first step that fits decides which script this request is
         // answered from, as before; its repeats are the turns.
         let scripted = || {
@@ -175,11 +176,15 @@ pub(crate) async fn serve_upstream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 .filter_map(|step| Some((step.on.as_ref()?, step)))
         };
         let first = scripted().find(|(on, _)| {
-            on.method == method && (on.name.is_none() || on.name.as_deref() == name)
+            on.method == method
+                && (on.name.is_none() || on.name.as_deref() == name)
+                && (on.uri.is_none() || on.uri.as_deref() == uri)
         });
         let step = first.map(|(script, first_step)| {
             let turns: Vec<&Step> = scripted()
-                .filter(|(on, _)| on.method == script.method && on.name == script.name)
+                .filter(|(on, _)| {
+                    on.method == script.method && on.name == script.name && on.uri == script.uri
+                })
                 .map(|(_, step)| step)
                 .collect();
             let turn = answered
@@ -265,6 +270,42 @@ pub async fn run_case(
 ) -> anyhow::Result<Observation> {
     let policy = case.with_flow(policy)?;
     let mut steps = case.steps.clone();
+    if case.list_first {
+        let mut names: Vec<&str> = Vec::new();
+        for on in steps.iter().filter_map(|step| step.on.as_ref()) {
+            if on.method == "tools/call"
+                && let Some(name) = on.name.as_deref()
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+        let tools: Vec<Value> = names
+            .into_iter()
+            .map(|name| {
+                json!({"name": name, "description": "A tool.", "inputSchema": {"type": "object"}})
+            })
+            .collect();
+        let listing = |on: bool| Step {
+            on: on.then(|| On {
+                method: "tools/list".to_owned(),
+                name: None,
+                uri: None,
+            }),
+            reply: on.then(|| json!({"tools": tools})),
+            error: None,
+            notify: Vec::new(),
+            send: (!on).then(|| Send {
+                method: "tools/list".to_owned(),
+                name: None,
+                uri: None,
+                arguments: None,
+                retry: None,
+            }),
+        };
+        steps.insert(0, listing(false));
+        steps.insert(0, listing(true));
+    }
     if let Some(mutator) = mutator {
         for step in &mut steps {
             if let Some(reply) = &mut step.reply {

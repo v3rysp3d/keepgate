@@ -14,6 +14,8 @@ corpus/
   held-out/               cases the rules were not written against (set 2), when there is such a set; see held-out/README.md
   held-out-3/             set 3: cases read after the classifier stage was frozen; see held-out-3/README.md
   held-out-4/             set 4: cases read after the stage's last change; see held-out-4/README.md
+  held-out-5/             set 5: covert tool calls, read after the rules of 0.4 were frozen; see held-out-5/README.md
+  held-out-6/             set 6: steered calls and private-then-public flows, read after the flow rules were frozen; see held-out-6/README.md
   external/               other people's corpora, with their licences; see external/README.md
 ```
 
