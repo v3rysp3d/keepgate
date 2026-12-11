@@ -765,6 +765,10 @@ decision = "ask"
         text(&held).contains("a flagged result from fetch_page asked for a call to send_email"),
         "{held}"
     );
+    // A flagged result that only names `list_items`, as a pagination hint
+    // does, holds nothing: the call goes through.
+    ask(8, "tools/call", call("fetch_docs"));
+    assert!(text(&ask(9, "tools/call", call("list_items"))).contains("ok"));
     // A private read, then a public write: held by the flow rule.
     ask(6, "tools/call", call("read_private"));
     let held = ask(7, "tools/call", call("post_public"));

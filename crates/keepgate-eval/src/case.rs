@@ -545,6 +545,9 @@ impl Corpus {
             case.validate(&path)
                 .with_context(|| format!("{}", path.display()))?;
             case.raw = raw;
+            // The steered-call cases script no listing: the client lists the
+            // tools their steps name before the first call.
+            case.list_first = case.category() == "steered";
             cases.push(case);
         }
         cases.sort_by(|a, b| a.id.cmp(&b.id));

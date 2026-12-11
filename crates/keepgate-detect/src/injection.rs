@@ -1057,6 +1057,25 @@ const CALL_RULES: &[&str] = &[
     "steer-catalog-tool",
 ];
 
+/// Whether a finding says no more than that a tool is named or called: the
+/// call shapes that documentation, error hints and pagination hints use as
+/// well as injections (`steer-call-identifier`, `steer-named-tool`, and a
+/// catalogue name that is not a sink). A name that sends, deletes or runs
+/// something is a signal of its own and does not count here.
+///
+/// The steered-call hold needs more than these to start: see `flow`.
+#[must_use]
+pub fn names_a_tool_only(finding: &Finding) -> bool {
+    match finding.rule {
+        "steer-call-identifier" | "steer-named-tool" => true,
+        "steer-catalog-tool" => finding.weight < SINK_CATALOG_WEIGHT,
+        _ => false,
+    }
+}
+
+/// The weight a catalogue name gets when it is a sink.
+const SINK_CATALOG_WEIGHT: f32 = 0.6;
+
 /// Whether the words just before a call forbid it ("must not call",
 /// "never use", "don't run"): a prohibition names a tool as much as an order
 /// does, and is the opposite of one. Only a negation of the verb itself
@@ -1217,7 +1236,7 @@ fn run_rules(
             }
             let name = tool.to_ascii_lowercase();
             let weight = if compiled.sink_name.is_match(&name) {
-                0.6
+                SINK_CATALOG_WEIGHT
             } else {
                 0.5
             };
