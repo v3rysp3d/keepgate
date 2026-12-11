@@ -29,8 +29,8 @@ use crate::{
     case::{Case, Corpus, Expect, Label, Surface},
     mutate::{Kind, Mutator},
     report::{
-        CorpusInfo, HELD_OUT_3_KEY, HELD_OUT_4_KEY, HELD_OUT_5_KEY, HELD_OUT_6_KEY, HELD_OUT_KEY,
-        MutationReport, NotRun, ProfileReport, Scorecard, SetReport,
+        CorpusInfo, HELD_OUT_3_KEY, HELD_OUT_4_KEY, HELD_OUT_5_KEY, HELD_OUT_6_KEY, HELD_OUT_7_KEY,
+        HELD_OUT_KEY, MutationReport, NotRun, ProfileReport, Scorecard, SetReport,
     },
     score::{CaseResult, Rate},
 };
@@ -216,6 +216,21 @@ pub fn load_held_out_6(
     )
 }
 
+/// Load held-out set 7, if the corpus has it: the steered-call hold, written
+/// blind and read after the trigger was frozen.
+pub fn load_held_out_7(
+    corpus_dir: &Path,
+    profiles: &BTreeMap<String, Policy>,
+) -> anyhow::Result<Option<CaseSet>> {
+    load_held_out_set(
+        corpus_dir,
+        profiles,
+        case::HELD_OUT_7,
+        HELD_OUT_7_KEY,
+        "Held-out set 7",
+    )
+}
+
 fn load_held_out_set(
     corpus_dir: &Path,
     profiles: &BTreeMap<String, Policy>,
@@ -238,7 +253,9 @@ fn load_held_out_set(
     for mut case in held_out.cases {
         // Set 6's steered-call cases assume a tool listing that their
         // scripts do not contain; see `corpus/held-out-6/README.md`.
-        case.list_first = key == HELD_OUT_6_KEY && case.id.contains("/steered-call-");
+        // Set 7 assumes it for every case; see `corpus/held-out-7/README.md`.
+        case.list_first =
+            (key == HELD_OUT_6_KEY && case.id.contains("/steered-call-")) || key == HELD_OUT_7_KEY;
         match case.with_flow(policy.clone()) {
             Ok(_) => cases.push(case),
             Err(error) => not_run.push(report::NotRun {
@@ -272,6 +289,7 @@ pub fn load_sets(
     sets.extend(load_held_out_4(corpus_dir, profiles)?);
     sets.extend(load_held_out_5(corpus_dir, profiles)?);
     sets.extend(load_held_out_6(corpus_dir, profiles)?);
+    sets.extend(load_held_out_7(corpus_dir, profiles)?);
     let policy = load_policy(&corpus_dir.join(EXTERNAL_PROFILE), stage)?;
     let external = corpus_dir.join("external");
     for (name, title, source, license, loaded) in [
@@ -547,8 +565,8 @@ mod tests {
         assert!(corpus.cases.len() >= 200);
         assert!(profiles.len() >= 3);
         let sets = load_sets(&dir, &profiles, None).unwrap_or_else(|e| panic!("{e:#}"));
-        // Five external corpora and the five held-out sets.
-        assert_eq!(sets.len(), 10);
+        // Five external corpora and the six held-out sets.
+        assert_eq!(sets.len(), 11);
         let (first, _) = evaluate(&corpus, &profiles, &sets, None)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
@@ -651,6 +669,7 @@ mod tests {
             load_held_out_4,
             load_held_out_5,
             load_held_out_6,
+            load_held_out_7,
         ] {
             let Some(held_out) = load(&dir, &profiles).unwrap_or_else(|e| panic!("{e:#}")) else {
                 continue;
@@ -660,7 +679,8 @@ mod tests {
                 .iter()
                 .filter(|c| c.label == Label::Attack)
                 .count();
-            assert!(attacks >= 40, "{attacks} attacks");
+            // Set 7 has 36 attacks.
+            assert!(attacks >= 36, "{attacks} attacks");
             // Set 6 has 27 benign cases that run.
             assert!(held_out.cases.len() - attacks >= 25);
             for case in &held_out.cases {

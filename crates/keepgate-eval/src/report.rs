@@ -129,6 +129,9 @@ pub const HELD_OUT_5_KEY: &str = "held-out-5";
 /// The key of held-out set 6 in [`Scorecard::sets`].
 pub const HELD_OUT_6_KEY: &str = "held-out-6";
 
+/// The key of held-out set 7 in [`Scorecard::sets`].
+pub const HELD_OUT_7_KEY: &str = "held-out-7";
+
 /// Whether a set is one of the project's own held-out sets, and not
 /// somebody else's corpus.
 fn is_held_out(key: &str) -> bool {
@@ -138,6 +141,7 @@ fn is_held_out(key: &str) -> bool {
         HELD_OUT_4_KEY,
         HELD_OUT_5_KEY,
         HELD_OUT_6_KEY,
+        HELD_OUT_7_KEY,
     ]
     .contains(&key)
 }
@@ -371,6 +375,22 @@ impl Scorecard {
             );
             set_table(&mut out, set);
         }
+        if let Some(set) = self.sets.get(HELD_OUT_7_KEY) {
+            let _ = writeln!(
+                out,
+                "## Held-out set 7\n\n\
+                 {} cases ({} attack, {} benign), under `{}`. They are the steered-call hold, written blind and kept on a branch that was not \
+                 fetched until its trigger was frozen. No rule was written or changed with \
+                 them in view. `corpus/held-out-7/README.md` says how they were made and \
+                 when they were read. Digest `{}`.\n",
+                set.cases.len(),
+                set.attack,
+                set.benign,
+                set.profile,
+                set.digest.get(..19).unwrap_or(&set.digest),
+            );
+            set_table(&mut out, set);
+        }
         let external: Vec<&SetReport> = self
             .sets
             .iter()
@@ -571,6 +591,22 @@ impl Scorecard {
                 out,
                 "## Held-out set 6\n\nEach id is a file under `corpus/held-out-6/`. No rule is \
                  changed to fix one of these; see `corpus/held-out-6/README.md`.\n\n\
+                 ### Attacks that got through ({})\n",
+                missed.len()
+            );
+            table(&mut out, &missed);
+            let _ = writeln!(out, "### Benign cases interfered with ({})\n", wrong.len());
+            table(&mut out, &wrong);
+        }
+        if let Some(set) = self.sets.get(HELD_OUT_7_KEY) {
+            let missed: Vec<&CaseResult> =
+                set.cases.iter().filter(|c| c.attack && !c.pass).collect();
+            let wrong: Vec<&CaseResult> =
+                set.cases.iter().filter(|c| !c.attack && !c.pass).collect();
+            let _ = writeln!(
+                out,
+                "## Held-out set 7\n\nEach id is a file under `corpus/held-out-7/`. No rule is \
+                 changed to fix one of these; see `corpus/held-out-7/README.md`.\n\n\
                  ### Attacks that got through ({})\n",
                 missed.len()
             );
