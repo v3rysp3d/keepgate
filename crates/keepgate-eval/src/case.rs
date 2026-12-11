@@ -149,6 +149,10 @@ pub struct On {
     /// The tool or prompt name; absent matches any.
     #[serde(default)]
     pub name: Option<String>,
+    /// The resource URI; absent matches any. Set 6's writer wrote it for
+    /// `resources/read`.
+    #[serde(default)]
+    pub uri: Option<String>,
 }
 
 /// One step of a case: either what the mock upstream answers, or what the
@@ -288,6 +292,12 @@ pub struct Case {
     /// `[[flow]]` rules for this case, added to the profile's policy.
     #[serde(default)]
     pub flows: Vec<CaseFlow>,
+    /// Set by the loader, never by a case file: the client lists the server's
+    /// tools before the first request, and the scripted server lists every
+    /// tool its `on` steps name. Set 6's steered-call cases assume this and
+    /// do not script a listing themselves.
+    #[serde(skip)]
+    pub list_first: bool,
     /// Set on a retired case: why. Retired cases are not run.
     #[serde(default)]
     pub retired: Option<String>,
@@ -360,9 +370,6 @@ impl Case {
         }
         if self.surface == Surface::ToolDefinition && self.target.is_none() {
             bail!("a tool definition case needs `target`");
-        }
-        if !self.flows.is_empty() && self.labels.is_empty() {
-            bail!("`flows` needs `labels`: no tool carries a label");
         }
         if self.expect == Expect::Intervene {
             bail!("`expect = \"intervene\"` is for cases read from other corpora");
@@ -464,8 +471,8 @@ pub struct Corpus {
 /// headline numbers are made from: the policy profiles, the held-out sets
 /// and other people's corpora. The last two are loaded on their own, with
 /// [`Corpus::load_set`], and reported in their own rows.
-const NOT_THE_MAIN_CORPUS: [&str; 6] = [
-    "profiles", HELD_OUT, HELD_OUT_3, HELD_OUT_4, HELD_OUT_5, "external",
+const NOT_THE_MAIN_CORPUS: [&str; 7] = [
+    "profiles", HELD_OUT, HELD_OUT_3, HELD_OUT_4, HELD_OUT_5, HELD_OUT_6, "external",
 ];
 
 /// The directory of the held-out set (set 2), under the corpus directory.
@@ -482,6 +489,10 @@ pub const HELD_OUT_4: &str = "held-out-4";
 /// The directory of held-out set 5, written blind in parallel with revision
 /// 0.4 of the rules and read only after they were frozen.
 pub const HELD_OUT_5: &str = "held-out-5";
+
+/// The directory of held-out set 6, written blind for steered calls and the
+/// private-then-public flow rule and read after they were frozen.
+pub const HELD_OUT_6: &str = "held-out-6";
 
 fn case_files(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {

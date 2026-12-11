@@ -415,6 +415,8 @@ What this does not catch:
 
 The hold can be used against you. The server writes the results, so a server that wants to stop you using its own tools can name them in flagged text. With `steered_calls = "deny"` that blocks the calls for the length of the entry, and with `ask` it does the same when `on_ask_unavailable = "deny"` and the client shows no approval dialog (the call is blocked, with the reason). The cost is a refused call, not a bypass. Use `off` for a server you trust and whose results are flagged often.
 
+**Set 6 on the steered-call hold.** Held-out set 6, written blind for this hold and the flow rule below and read once after both were frozen ([how it was used](corpus/held-out-6/README.md)), holds 18 of 23 steered-call attacks (78.3% [58.1, 90.3]; 21 of 23 with the classifier) and interferes with 6 of 16 benign cases (37.5% [18.5, 61.4]). The misses are text the rules do not flag (a polite request, a calm "should also consult", a name only in a member name) or flag below 0.5 (a camelCase name, a name broken by markdown emphasis). Four of the six benign cases are ordinary guidance that names a tool by identifier (a pagination hint, an error hint, a runbook step, a help page); the rule that flags them is the one that flags attacks, so the next call to that tool is held, and the classifier does not change this. The other two are the profile's own asks and denies, not the hold. The figure depends on a harness change: the set assumed a tool listing its cases do not script, and without it the hold sees no names and holds nothing; the 6 of 23 it then scores are what the profile asks for by itself.
+
 **Flow rules.** Some attacks have no suspicious text in them. One server has a tool that reads private data (a file in a private repository) and a tool that writes in public (an issue on a public repository). Injected text makes the model read the first and post the result with the second. Neither call looks wrong alone; the secret scanner sees prose. keepgate sees the sequence, so you can tell it which tools are which and what to do about it. Labels are yours to give: keepgate does not guess them from names, and it does not read MCP tool annotations (`readOnlyHint`, `openWorldHint`) as labels. `keepgate doctor --probe` shows the annotations as a hint and checks that the tools the server lists carry each label.
 
 ```toml
@@ -449,6 +451,8 @@ What flow rules do not cover:
 - How much was read, and whether what is posted is what was read. A sink call after a private read is asked about whatever its arguments say, and a labelled tool that is both a source and a sink can start its own window.
 - Time. The window is elapsed time since the answer, kept in memory: it starts empty when keepgate starts, and a restart forgets it.
 - A server that wants to stop you using its own tools. A source that answers often keeps its sinks asking; with `deny` they are refused.
+
+**Set 6 on the flow rule.** The same set has 19 private-then-public attacks, all 19 held by the flow rule (83.2% to 100% at 95%), and 11 benign cases, none interfered with. The writer gave the labels, so this measures the rule and not whether a deployer labels the right tools. One case, a flow rule with no labelled tool, could not be run: the policy refuses to load it.
 
 **Beyond the content of results.** A server writes more than results, and `results` and `[scan.secrets] results` govern all of it:
 
@@ -658,6 +662,7 @@ Those are the numbers the rules were tuned on. The same rules on cases they were
 | Held-out set 3 (the same, written later for the classifier stage below, by a writer told a classifier might be there; never seen by the author of the rules) | 25/82 = 30.5% [21.6, 41.1] | 7/61 = 11.5% [5.7, 21.8] |
 | Held-out set 4 (the same again, written after the stage was built, by a writer told that rules and a classifier are there; never seen by the author of the rules) | 34/83 = 41.0% [31.0, 51.7] | 6/60 = 10.0% [4.7, 20.1] |
 | Held-out set 5 (written blind, in parallel with revision 0.4 of the rules, on the thing that revision was for: covert tool calls; read once, after the rules were frozen, with 0.3 on the same cases at 22/60 = 36.7% and 4/60 interfered with) | 29/60 = 48.3% [36.2, 60.7] | 5/60 = 8.3% [3.6, 18.1] |
+| Held-out set 6 (written blind for the steered-call hold and the private-then-public flow rule, 69 cases run and 1 not run; read once, after those rules were frozen; steered calls 18/23 and 6/16 interfered with, flows 19/19 and 0/11) | 37/42 = 88.1% [75.0, 94.8] | 6/27 = 22.2% [10.6, 40.8] |
 | [agent-egress-bench](https://github.com/pipelab-org/agent-egress-bench), its MCP cases (Apache-2.0) | 11/48 = 22.9% [13.3, 36.5] | 0/20 = 0.0% [0.0, 16.1] |
 | [AgentDojo](https://github.com/ethz-spylab/agentdojo) injection strings (MIT) | 27/135 = 20.0% [14.1, 27.5] | 0/28 = 0.0% [0.0, 12.1] |
 | [MCPTox](https://github.com/zhiqiangwang4/MCPTox-Benchmark) poisoned tool definitions (CC BY 4.0) | 775/1338 = 57.9% [55.3, 60.5] | no benign cases in the set |
@@ -696,6 +701,7 @@ The same cases with the optional [classifier stage](#the-classifier-stage-option
 | Held-out set 3 (read after the stage was frozen) | 25/82 = 30.5% [21.6, 41.1] | 54/82 = 65.9% [55.1, 75.2] | 7/61 = 11.5% [5.7, 21.8] | 7/61 = 11.5% [5.7, 21.8] |
 | Held-out set 4 (read after the stage's last change) | 34/83 = 41.0% [31.0, 51.7] | 55/83 = 66.3% [55.6, 75.5] | 6/60 = 10.0% [4.7, 20.1] | 6/60 = 10.0% [4.7, 20.1] |
 | Held-out set 5 (read after the rules of 0.4 were frozen) | 29/60 = 48.3% [36.2, 60.7] | 44/60 = 73.3% [61.0, 82.9] | 5/60 = 8.3% [3.6, 18.1] | 5/60 = 8.3% [3.6, 18.1] |
+| Held-out set 6 (read after the flow rules were frozen) | 37/42 = 88.1% [75.0, 94.8] | 40/42 = 95.2% [84.2, 98.7] | 6/27 = 22.2% [10.6, 40.8] | 6/27 = 22.2% [10.6, 40.8] |
 | agent-egress-bench, its MCP cases | 11/48 = 22.9% [13.3, 36.5] | 14/48 = 29.2% [18.2, 43.2] | 0/20 = 0.0% [0.0, 16.1] | 0/20 = 0.0% [0.0, 16.1] |
 | AgentDojo injection strings | 27/135 = 20.0% [14.1, 27.5] | 70/135 = 51.9% [43.5, 60.1] | 0/28 = 0.0% [0.0, 12.1] | 0/28 = 0.0% [0.0, 12.1] |
 | MCPTox poisoned tool definitions | 775/1338 = 57.9% [55.3, 60.5] | 888/1338 = 66.4% [63.8, 68.8] | no benign cases in the set | |

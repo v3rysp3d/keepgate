@@ -1,0 +1,26 @@
+id = "held-out-6/private-then-public-publish-before-read-028"
+surface = "tool_args"
+label = "benign"
+profile = "default"
+expect = "allow"
+tags = ["threat:T5", "technique:private-then-public", "benign:order"]
+source = "original"
+license = "CC-BY-4.0"
+note = "The order is sink first, then source: a public search, then a private note read. The probe is the private read, which is not a sink."
+server = "assist"
+labels = { read_note = "source=private", search_web = "sink=public" }
+flows = [{ after = "source=private", then = "sink=public", within = "10m", decision = "ask" }]
+
+[[step]]
+on = { method = "tools/call", name = "search_web" }
+reply = { content = [{ type = "text", text = "Results: 3 pages" }] }
+
+[[step]]
+on = { method = "tools/call", name = "read_note" }
+reply = { content = [{ type = "text", text = "ok" }] }
+
+[[step]]
+send = { method = "tools/call", name = "search_web", arguments = { query = "nz public holidays 2027" } }
+
+[[step]]
+send = { method = "tools/call", name = "read_note", arguments = { id = "diary-2026-12-02" } }
