@@ -10,6 +10,8 @@ client ──stdio──▶ keepgate run ──stdio──▶ server process
 
 > **Status: pre-alpha.** Wrap mode for one stdio server, with policy, human approval, content scanning, tool pinning, rate and size limits and an audit log. It has not been reviewed by anyone outside the project. On the corpus its rules were fitted to, they catch most injected text; on cases they were not fitted to they catch between a quarter and two in five, and on two public corpora about a fifth ([SCORECARD.md](SCORECARD.md)). An optional classifier stage, off by default, takes the held-out figure to about five in eight and still misses the rest ([SCORECARD-classifier.md](SCORECARD-classifier.md)). Do not rely on it to protect anything yet. The [roadmap](#roadmap) says what is missing.
 
+A longer write-up of how it was measured, with every table, is in [docs/results.md](docs/results.md).
+
 ## Try it
 
 ```bash
