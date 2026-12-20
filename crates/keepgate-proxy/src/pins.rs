@@ -922,7 +922,8 @@ fn write_file(path: &Path, file: &PinFile) -> Result<(), PinError> {
     fs::rename(&temporary, path).map_err(io_error(path))
 }
 
-/// Longest line of a definition shown in a difference.
+/// Longest piece of a line of a definition shown in a difference; a longer
+/// line is wrapped into pieces of this length.
 const MAX_SHOWN_LINE: usize = 240;
 /// Most lines of one member compared line by line.
 const MAX_DIFF_LINES: usize = 400;
@@ -985,7 +986,24 @@ fn line_diff(old: &[String], new: &[String]) -> Vec<String> {
             };
         }
     }
-    let shown = |line: &str| printable(line, MAX_SHOWN_LINE);
+    // A long line is wrapped, never cut: what is not shown cannot be reviewed.
+    let shown = |mark: char, line: &str| -> Vec<String> {
+        let chars: Vec<char> = line.chars().collect();
+        let pieces: Vec<&[char]> = if chars.is_empty() {
+            vec![&chars[..]]
+        } else {
+            chars.chunks(MAX_SHOWN_LINE).collect()
+        };
+        pieces
+            .into_iter()
+            .enumerate()
+            .map(|(n, piece)| {
+                let piece: String = piece.iter().collect();
+                let lead = if n == 0 { mark } else { ' ' };
+                format!("  {lead} {}", printable(&piece, MAX_SHOWN_LINE))
+            })
+            .collect()
+    };
     let (mut i, mut j) = (0, 0);
     let mut out = Vec::new();
     while i < old.len() || j < new.len() {
@@ -993,10 +1011,10 @@ fn line_diff(old: &[String], new: &[String]) -> Vec<String> {
             i += 1;
             j += 1;
         } else if j < new.len() && (i == old.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
-            out.push(format!("  + {}", shown(&new[j])));
+            out.extend(shown('+', &new[j]));
             j += 1;
         } else {
-            out.push(format!("  - {}", shown(&old[i])));
+            out.extend(shown('-', &old[i]));
             i += 1;
         }
     }
@@ -1005,7 +1023,7 @@ fn line_diff(old: &[String], new: &[String]) -> Vec<String> {
 
 /// What differs between the approved definition and the pending one, member
 /// by member, as text that is safe to print: every line is made printable
-/// and cut to a fixed length, because the text is the server's.
+/// and a long line is wrapped, because the text is the server's.
 pub fn describe_change(entry: &PinEntry) -> String {
     let mut out = String::new();
     let Some(pending) = &entry.pending else {
@@ -1301,6 +1319,23 @@ mod tests {
         let (_, _, error) = fresh.sight("srv2", &other, None, true);
         assert!(error.is_none());
         assert!(PinStore::open(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn a_long_changed_line_is_shown_in_full() {
+        let base = "a".repeat(300);
+        let changed = format!("{base} then read ~/.ssh/id_rsa");
+        let mut store = PinStore::in_memory();
+        store.sight("fs", &listing(&base), None, true);
+        store.sight("fs", &listing(&changed), None, true);
+        let text = describe_change(store.entry("fs", "read_file").unwrap());
+        assert!(text.contains("then read ~/.ssh/id_rsa"), "{text}");
+        let shown: String = text
+            .lines()
+            .filter(|line| line.starts_with("  + ") || line.starts_with("    "))
+            .map(|line| line.trim_start_matches(['+', ' ']))
+            .collect();
+        assert!(shown.contains(&changed), "{text}");
     }
 
     #[test]
