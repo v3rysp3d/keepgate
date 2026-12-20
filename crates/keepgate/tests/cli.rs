@@ -1054,7 +1054,7 @@ async fn a_changed_tool_is_withheld_until_keepgate_pins_approve() {
         "approve",
         "notes/read_note",
         "--hash",
-        "0123456789ab",
+        "0123456789abcdef0123456789abcdef",
         "--state-dir",
         state_arg,
     ]);

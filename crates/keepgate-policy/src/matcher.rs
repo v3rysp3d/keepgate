@@ -342,7 +342,10 @@ impl ArgMatcher {
         match &self.op {
             Op::Equals(expected) => Judgement::of(json_eq(value, expected)),
             Op::In(allowed) => Judgement::of(allowed.iter().any(|c| json_eq(value, c))),
-            Op::Glob(set) => Judgement::of(value.as_str().is_some_and(|s| set.is_match(s))),
+            Op::Glob(set) => match value.as_str() {
+                Some(s) => glob_judgement(set, s),
+                None => Judgement::No,
+            },
             Op::Regex(regex) => Judgement::of(value.as_str().is_some_and(|s| regex.is_match(s))),
             Op::MaxLen(max) => Judgement::of(
                 value
@@ -372,6 +375,61 @@ impl ArgMatcher {
             Judgement::Unclear(_) => restricting,
         }
     }
+}
+
+/// Whether a glob matches a string, and the same string read as a path: with
+/// `.`, empty parts, a trailing `/` and `x/..` taken out, as the server's
+/// operating system will read it. A string whose two readings disagree is
+/// unclear, so a rule that denies or asks applies to it and one that allows
+/// does not.
+fn glob_judgement(set: &GlobSet, text: &str) -> Judgement {
+    let raw = set.is_match(text);
+    match lexical_path(text) {
+        Some(clean) if clean != text => {
+            if set.is_match(&clean) == raw {
+                Judgement::of(raw)
+            } else {
+                Judgement::unclear("is spelled so that its cleaned form matches differently")
+            }
+        }
+        _ => Judgement::of(raw),
+    }
+}
+
+/// Whether a string starts with `scheme://`: a URL, which is not read as a path.
+fn has_scheme(text: &str) -> bool {
+    text.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
+/// A path with `.` and empty parts dropped and `..` applied, or `None` for
+/// a string with a control character, which is no path to read.
+fn lexical_path(text: &str) -> Option<String> {
+    if text.chars().any(char::is_control) || has_scheme(text) {
+        return None;
+    }
+    let absolute = text.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in text.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
+                parts.pop();
+            }
+            ".." if absolute => {}
+            _ => parts.push(part),
+        }
+    }
+    let joined = parts.join("/");
+    Some(if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    })
 }
 
 /// JSON equality in which numbers compare by value, so that `1` in a policy
@@ -454,6 +512,66 @@ mod tests {
     fn an_empty_name_list_is_rejected() {
         let err = NameSet::compile("r", "tool", &OneOrMany::Many(vec![])).unwrap_err();
         assert!(err.to_string().contains("could never match"), "{err}");
+    }
+
+    #[test]
+    fn glob_leaves_urls_as_written() {
+        let deny = matcher(
+            r#"pointer = "/url"
+            glob = "https://evil.example/**""#,
+        )
+        .unwrap();
+        let allow = matcher(
+            r#"pointer = "/url"
+            glob = "https://good.example/**""#,
+        )
+        .unwrap();
+        let hit = json!({"url": "https://good.example/a/b"});
+        let miss = json!({"url": "https://other.example/a"});
+        assert_eq!(allow.judge(&hit, false), Judgement::Yes);
+        assert!(allow.matches_or(&hit, false));
+        assert!(!allow.matches_or(&miss, false));
+        assert_eq!(deny.judge(&miss, true), Judgement::No);
+        assert!(!deny.matches_or(&miss, true));
+        assert!(deny.matches_or(&json!({"url": "https://evil.example/x"}), true));
+    }
+
+    #[test]
+    fn glob_reads_a_path_the_way_the_server_will() {
+        let deny = matcher(
+            r#"pointer = "/path"
+            glob = ["**/.env", "**/.git/config"]"#,
+        )
+        .unwrap();
+        let allow_dir = matcher(
+            r#"pointer = "/path"
+            glob = "/tmp/**""#,
+        )
+        .unwrap();
+        for path in [
+            "/p/app/.env",
+            "/p/app/.env/",
+            "/p/app/./.env",
+            "/p/app//.env",
+            "/p/app/.env/.",
+            "/p/app/x/../.env",
+            "/p/app/.git//config",
+            "/p/app/.git/./config",
+            "/p/app/.git/x/../config",
+        ] {
+            assert!(
+                deny.matches_or(&json!({ "path": path }), true),
+                "deny rule must apply to {path}"
+            );
+        }
+        // A different file is still a different file.
+        assert!(!deny.matches_or(&json!({"path": "/p/app/.envrc/x/.."}), true));
+        assert!(!deny.matches_or(&json!({"path": "/p/app/main.rs"}), true));
+        // An allow glob is not satisfied by a spelling whose real place is
+        // outside it.
+        assert!(allow_dir.matches_or(&json!({"path": "/tmp/a/b"}), false));
+        assert!(!allow_dir.matches_or(&json!({"path": "/tmp/../etc/passwd"}), false));
+        assert!(allow_dir.matches_or(&json!({"path": "/tmp/../etc/passwd"}), true));
     }
 
     #[test]
