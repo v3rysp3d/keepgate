@@ -198,6 +198,11 @@ impl Report {
     pub(crate) fn redacted(&self) -> bool {
         self.actions.contains(&"redact")
     }
+
+    /// Whether text over the scan limit was cut.
+    pub(crate) fn truncated(&self) -> bool {
+        self.actions.contains(&"truncate")
+    }
 }
 
 /// What the argument scan says to do with a call.
