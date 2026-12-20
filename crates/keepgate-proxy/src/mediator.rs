@@ -969,6 +969,38 @@ impl Mediator {
                     ));
                 }
                 ArgumentVerdict::Redacted => {
+                    // The call goes on with the placeholders in it, and what
+                    // the server does with them is not what the policy
+                    // judged: a replaced span can change what a path or a
+                    // URL resolves to. Judge the call as it will be sent.
+                    let after = self.policy.evaluate(&ToolCall {
+                        server: &self.server,
+                        tool,
+                        arguments: &arguments,
+                    });
+                    let schema_broken = self.policy.schema_mode() == SchemaMode::Enforce
+                        && self.schema_problems(tool, &arguments).is_some();
+                    if after.decision != verdict.decision
+                        || after.deciding_rule_ids() != verdict.deciding_rule_ids()
+                        || schema_broken
+                    {
+                        self.log(&call_event(
+                            Decision::Deny,
+                            vec![SECRET_RULE.to_owned()],
+                            Action::Blocked,
+                        ))?;
+                        return Ok(CallDecision::Block(blocked_result(
+                            format!(
+                                "keepgate denied this call to {target}: its arguments hold what \
+                                 looks like a secret ({}), and with the secret replaced the call \
+                                 would no longer be the one that was checked. The call was not \
+                                 made. If the value is needed, pass a reference to it instead of \
+                                 the value.",
+                                printable(&summary)
+                            ),
+                            json!({ "decision": "deny", "action": "blocked", "cause": "secret", "rules": [SECRET_RULE], "policy": policy_hash }),
+                        )));
+                    }
                     redacted = arguments.as_object().cloned();
                 }
                 ArgumentVerdict::Pass => {}
@@ -3650,6 +3682,39 @@ mod tests {
             .unwrap();
         let sent = serde_json::to_string(&result).unwrap();
         assert!(!sent.contains("Ignore all"), "{}", sent.len());
+    }
+
+    #[test]
+    fn a_call_whose_redacted_arguments_would_be_judged_differently_is_refused() {
+        let mut mediator = mediator(
+            "version = 1\n[defaults]\ndecision = \"deny\"\n[scan.secrets]\narguments = \"redact\"\n\
+             [[rule]]\nid = \"reads-in-app\"\nmatch = { server = \"fs\", tool = \"read_file\" }\n\
+             args = [{ pointer = \"/path\", path_within = [\"/home/me/projects/app\"] }]\n\
+             decision = \"allow\"\n",
+        );
+        let secret = "a/b/c/d/e/f/aB3dE6gH9jK2mN5pQ8sT1vW4yZ7b";
+        // Cleaned as it was sent this stays inside the project; with the
+        // secret replaced by a placeholder it would not.
+        let path =
+            format!("/home/me/projects/app/aws_secret_key={secret}.x/../../../../../../.netrc");
+        let sent = arguments(json!({ "path": path }));
+        assert!(
+            matches!(
+                call(&mut mediator, "read_file", Some(&sent)),
+                CallDecision::Block(_)
+            ),
+            "a call that only passes the path check as sent was forwarded"
+        );
+
+        // A secret that changes nothing the policy looks at is still replaced.
+        let sent = arguments(
+            json!({ "path": format!("/home/me/projects/app/aws_secret_key={secret}.txt") }),
+        );
+        let CallDecision::Forward { arguments, .. } = call(&mut mediator, "read_file", Some(&sent))
+        else {
+            panic!("the call was not forwarded");
+        };
+        assert!(!serde_json::to_string(&arguments).unwrap().contains(secret));
     }
 
     #[test]
