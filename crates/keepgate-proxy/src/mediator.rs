@@ -2099,6 +2099,8 @@ impl Mediator {
             "the {kind} \"{name}\" on the MCP server \"{}\"",
             self.server
         );
+        // A task's result is the result of a call.
+        let surface = if kind == "task" { "tool_result" } else { kind };
         match result {
             // The server wants input before it answers. As for a tool call,
             // the user is not sent to a URL that is not https.
@@ -2157,10 +2159,12 @@ impl Mediator {
                         .scanner
                         .scan_unrecognised(&mut custom.0.clone(), &source);
                     self.record_scan(kind, &name, None, &report);
+                    self.remember_steering(surface, &name, None, &report);
                     return Ok(());
                 }
                 let report = self.scanner.scan_unrecognised(&mut custom.0, &source);
                 self.record_scan(kind, &name, None, &report);
+                self.remember_steering(surface, &name, None, &report);
                 self.withheld_if_blocked(kind, &name, &report)
             }
             // Some other known result type. It cannot be rewritten in
@@ -2173,10 +2177,12 @@ impl Mediator {
                 let report = self.scanner.scan_unrecognised(&mut value, &source);
                 self.record_scan(kind, &name, None, &report);
                 if self.observe {
+                    self.remember_steering(surface, &name, None, &report);
                     return Ok(());
                 }
                 self.withheld_if_blocked(kind, &name, &report)?;
                 if report.actions.is_empty() {
+                    self.remember_steering(surface, &name, None, &report);
                     Ok(())
                 } else {
                     Err(Withheld(format!(
@@ -3562,6 +3568,33 @@ mod tests {
         mediator.finish_call(ticket, &mut result);
         assert!(matches!(result, ServerResult::CustomResult(_)));
         blocked_text(call(&mut mediator, "send_email", None));
+    }
+
+    #[test]
+    fn a_flagged_answer_in_an_unexpected_shape_holds_the_call_it_asks_for() {
+        for kind in ["resource", "prompt", "task"] {
+            let mut mediator = mediator(ALLOW_ALL);
+            listed(
+                &mut mediator,
+                TOOLS.iter().map(|t| (*t, json!({"type": "object"}))).collect(),
+            );
+            let mut result = untyped(json!({"blocks": [{"kind": "text", "caption": STEER}]}));
+            mediator.scan_unexpected(kind, "readme", &mut result).unwrap();
+            assert!(is_held(&mut mediator, "send_email"), "{kind}");
+        }
+        // A known type that is not what was asked for, delivered as it is.
+        let mut mediator = mediator(ALLOW_ALL);
+        listed(
+            &mut mediator,
+            TOOLS.iter().map(|t| (*t, json!({"type": "object"}))).collect(),
+        );
+        let mut result = ServerResult::GetPromptResult(GetPromptResult::new(vec![
+            rmcp::model::PromptMessage::new_text(rmcp::model::Role::User, STEER),
+        ]));
+        mediator
+            .scan_unexpected("resource", "readme", &mut result)
+            .unwrap();
+        assert!(is_held(&mut mediator, "send_email"));
     }
 
     #[test]
