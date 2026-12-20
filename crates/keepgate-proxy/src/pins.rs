@@ -242,6 +242,15 @@ pub enum PinError {
     /// Nothing unapproved matches what was named.
     #[error("nothing is waiting for approval under `{0}`")]
     NothingPending(String),
+    /// `--hash` was given with too few digits to name one definition.
+    #[error(
+        "`--hash {wanted}` is too short: give at least {MIN_HASH_DIGITS} hex digits of the \
+         digest (`keepgate pins diff` prints the whole of it)"
+    )]
+    HashTooShort {
+        /// The digest prefix that was asked for.
+        wanted: String,
+    },
     /// `--hash` was given and the pending definition is another one.
     #[error(
         "{server}/{tool}: the definition waiting for approval is {found}, not `{wanted}…`; it \
@@ -258,6 +267,10 @@ pub enum PinError {
         wanted: String,
     },
 }
+
+/// Fewest hex digits `pins approve --hash` takes: 128 bits, so that a server
+/// cannot find two definitions that share the digits a person was shown.
+const MIN_HASH_DIGITS: usize = 32;
 
 fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> PinError + '_ {
     move |source| PinError::Io {
@@ -577,7 +590,8 @@ impl PinStore {
     /// Accept the pending definition of `tool` on `server`, or of every
     /// unapproved tool on the server when `tool` is `None`. With
     /// `hash_prefix`, only a pending definition whose digest starts with it
-    /// (with or without `sha256:`) is accepted. All or nothing: if any
+    /// (with or without `sha256:`, at least [`MIN_HASH_DIGITS`] digits) is
+    /// accepted. All or nothing: if any
     /// definition named is not the one asked for, none is accepted.
     pub fn approve(
         &mut self,
@@ -585,6 +599,14 @@ impl PinStore {
         tool: Option<&str>,
         hash_prefix: Option<&str>,
     ) -> Result<Vec<Approved>, PinError> {
+        if let Some(wanted) = hash_prefix {
+            let wanted = wanted.strip_prefix("sha256:").unwrap_or(wanted);
+            if wanted.len() < MIN_HASH_DIGITS {
+                return Err(PinError::HashTooShort {
+                    wanted: wanted.to_owned(),
+                });
+            }
+        }
         let named = match tool {
             Some(tool) => format!("{server}/{tool}"),
             None => server.to_owned(),
@@ -1139,12 +1161,12 @@ mod tests {
 
         // The wrong hash approves nothing.
         assert!(matches!(
-            store.approve("fs", Some("read_file"), Some("0000")),
+            store.approve("fs", Some("read_file"), Some(&"0".repeat(MIN_HASH_DIGITS))),
             Err(PinError::HashMismatch { .. })
         ));
         assert_eq!(store.entry("fs", "read_file").unwrap().status(), "CHANGED");
 
-        let prefix = &pending["sha256:".len()..][..12];
+        let prefix = &pending["sha256:".len()..][..MIN_HASH_DIGITS];
         let approved = store
             .approve("fs", Some("read_file"), Some(prefix))
             .unwrap();
@@ -1213,7 +1235,7 @@ mod tests {
         let (_, sightings, _) = store.sight("fs", &catalog("two", "three"), None, true);
         // The hash of `a`'s pending definition does not fit `b`'s: nothing
         // is accepted, in memory or in the file.
-        let prefix = &sightings[0].hash["sha256:".len()..][..16];
+        let prefix = &sightings[0].hash["sha256:".len()..][..MIN_HASH_DIGITS];
         assert!(matches!(
             store.approve("fs", None, Some(prefix)),
             Err(PinError::HashMismatch { .. })
@@ -1224,6 +1246,33 @@ mod tests {
         }
         assert_eq!(
             store.approve("fs", Some("a"), Some(prefix)).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_short_hash_prefix_approves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PinStore::open(dir.path()).unwrap();
+        store.sight("fs", &listing("one"), None, true);
+        let (_, sightings, _) = store.sight("fs", &listing("two"), None, true);
+        let hex = &sightings[0].hash["sha256:".len()..];
+        for short in [&hex[..12], &hex[..MIN_HASH_DIGITS - 1], ""] {
+            assert!(
+                matches!(
+                    store.approve("fs", Some("read_file"), Some(short)),
+                    Err(PinError::HashTooShort { .. })
+                ),
+                "{short}"
+            );
+        }
+        assert_eq!(store.entry("fs", "read_file").unwrap().status(), "CHANGED");
+        let enough = &hex[..MIN_HASH_DIGITS];
+        assert_eq!(
+            store
+                .approve("fs", Some("read_file"), Some(enough))
+                .unwrap()
+                .len(),
             1
         );
     }
