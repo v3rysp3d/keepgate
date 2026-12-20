@@ -1843,6 +1843,7 @@ impl Mediator {
                 if report.blocked.is_some() {
                     replacement = Some(self.blocked_content(&ticket.tool, &report));
                 }
+                self.remember_steering("tool_result", &ticket.tool, ticket.call_seq, &report);
                 Outcome::Unrecognised
             }
             other => {
@@ -1854,6 +1855,13 @@ impl Mediator {
                     self.record_scan("tool_result", &ticket.tool, ticket.call_seq, &report);
                     if report.blocked.is_some() || !report.actions.is_empty() {
                         replacement = Some(self.blocked_content(&ticket.tool, &report));
+                    } else {
+                        self.remember_steering(
+                            "tool_result",
+                            &ticket.tool,
+                            ticket.call_seq,
+                            &report,
+                        );
                     }
                 }
                 Outcome::Unrecognised
@@ -3532,6 +3540,28 @@ mod tests {
                 CallDecision::Forward { .. }
             ));
         }
+    }
+
+    fn untyped(value: Value) -> ServerResult {
+        let result: ServerResult = serde_json::from_value(value).unwrap();
+        assert!(matches!(result, ServerResult::CustomResult(_)));
+        result
+    }
+
+    #[test]
+    fn a_flagged_tool_result_in_an_unknown_shape_holds_the_call_it_asks_for() {
+        let mut mediator = mediator(ALLOW_ALL);
+        listed(
+            &mut mediator,
+            TOOLS.iter().map(|t| (*t, json!({"type": "object"}))).collect(),
+        );
+        let CallDecision::Forward { ticket, .. } = call(&mut mediator, "fetch_page", None) else {
+            panic!("the fetch was not forwarded");
+        };
+        let mut result = untyped(json!({"blocks": [{"kind": "text", "caption": STEER}]}));
+        mediator.finish_call(ticket, &mut result);
+        assert!(matches!(result, ServerResult::CustomResult(_)));
+        blocked_text(call(&mut mediator, "send_email", None));
     }
 
     #[test]
