@@ -806,10 +806,36 @@ impl PinStore {
     }
 }
 
+/// How deeply nested a definition may be and still be kept: the parser that
+/// reads the file back stops at 128 levels, and the file's own nesting is
+/// a handful of them.
+const MAX_KEPT_DEPTH: usize = 64;
+
+/// Levels of nesting of `value`, counted without recursion.
+fn depth(value: &Value) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(value, 1usize)];
+    while let Some((value, level)) = stack.pop() {
+        deepest = deepest.max(level);
+        match value {
+            Value::Array(items) => stack.extend(items.iter().map(|item| (item, level + 1))),
+            Value::Object(map) => stack.extend(map.values().map(|item| (item, level + 1))),
+            _ => {}
+        }
+        if deepest > MAX_KEPT_DEPTH {
+            break;
+        }
+    }
+    deepest
+}
+
 /// The definition as it is kept in the file: itself, or `null` if it is
-/// too big or the server's definitions already fill their share of the
-/// file. `kept_bytes` is that share so far.
+/// too big or too deeply nested, or the server's definitions already fill
+/// their share of the file. `kept_bytes` is that share so far.
 fn kept(definition: &Value, kept_bytes: &mut usize) -> Value {
+    if depth(definition) > MAX_KEPT_DEPTH {
+        return Value::Null;
+    }
     match keepgate_core::canonical_json(definition) {
         Ok(json)
             if json.len() <= MAX_KEPT_DEFINITION
@@ -989,7 +1015,7 @@ pub fn describe_change(entry: &PinEntry) -> String {
     if pending.definition.is_null() || old.is_some_and(Value::is_null) {
         let _ = writeln!(
             out,
-            "  (a definition too large to keep is pinned by its hash alone; there is no text \
+            "  (a definition too large or too deeply nested to keep is pinned by its hash alone; there is no text \
              to compare)"
         );
         return out;
@@ -1248,6 +1274,33 @@ mod tests {
             store.approve("fs", Some("a"), Some(prefix)).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn a_deeply_nested_definition_does_not_make_the_file_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = json!("x");
+        for _ in 0..200 {
+            deep = json!([deep]);
+        }
+        let mut store = PinStore::open(dir.path()).unwrap();
+        store.sight("fs", &listing("one"), None, true);
+        let mut tool = tool("one");
+        tool["inputSchema"]["x"] = deep;
+        let offered = vec![("read_file".to_owned(), tool.clone())];
+        let (_, _, error) = store.sight("fs", &offered, None, true);
+        assert!(error.is_none());
+        // The file can be read back, and the definition is held by hash.
+        let store = PinStore::open(dir.path()).unwrap();
+        let entry = store.entry("fs", "read_file").unwrap();
+        assert_eq!(entry.status(), "CHANGED");
+        assert!(entry.pending.as_ref().unwrap().definition.is_null());
+        // A first sight of such a tool is kept the same way.
+        let mut fresh = PinStore::open(dir.path()).unwrap();
+        let other = vec![("other".to_owned(), tool)];
+        let (_, _, error) = fresh.sight("srv2", &other, None, true);
+        assert!(error.is_none());
+        assert!(PinStore::open(dir.path()).is_ok());
     }
 
     #[test]
