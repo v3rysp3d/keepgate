@@ -396,10 +396,20 @@ fn glob_judgement(set: &GlobSet, text: &str) -> Judgement {
     }
 }
 
+/// Whether a string starts with `scheme://`: a URL, which is not read as a path.
+fn has_scheme(text: &str) -> bool {
+    text.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
 /// A path with `.` and empty parts dropped and `..` applied, or `None` for
 /// a string with a control character, which is no path to read.
 fn lexical_path(text: &str) -> Option<String> {
-    if text.chars().any(char::is_control) {
+    if text.chars().any(char::is_control) || has_scheme(text) {
         return None;
     }
     let absolute = text.starts_with('/');
@@ -502,6 +512,28 @@ mod tests {
     fn an_empty_name_list_is_rejected() {
         let err = NameSet::compile("r", "tool", &OneOrMany::Many(vec![])).unwrap_err();
         assert!(err.to_string().contains("could never match"), "{err}");
+    }
+
+    #[test]
+    fn glob_leaves_urls_as_written() {
+        let deny = matcher(
+            r#"pointer = "/url"
+            glob = "https://evil.example/**""#,
+        )
+        .unwrap();
+        let allow = matcher(
+            r#"pointer = "/url"
+            glob = "https://good.example/**""#,
+        )
+        .unwrap();
+        let hit = json!({"url": "https://good.example/a/b"});
+        let miss = json!({"url": "https://other.example/a"});
+        assert_eq!(allow.judge(&hit, false), Judgement::Yes);
+        assert!(allow.matches_or(&hit, false));
+        assert!(!allow.matches_or(&miss, false));
+        assert_eq!(deny.judge(&miss, true), Judgement::No);
+        assert!(!deny.matches_or(&miss, true));
+        assert!(deny.matches_or(&json!({"url": "https://evil.example/x"}), true));
     }
 
     #[test]
