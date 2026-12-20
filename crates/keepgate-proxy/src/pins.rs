@@ -590,7 +590,7 @@ impl PinStore {
     /// Accept the pending definition of `tool` on `server`, or of every
     /// unapproved tool on the server when `tool` is `None`. With
     /// `hash_prefix`, only a pending definition whose digest starts with it
-    /// (with or without `sha256:`, at least [`MIN_HASH_DIGITS`] digits) is
+    /// (with or without `sha256:`, at least `MIN_HASH_DIGITS` digits) is
     /// accepted. All or nothing: if any
     /// definition named is not the one asked for, none is accepted.
     pub fn approve(
