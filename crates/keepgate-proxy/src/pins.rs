@@ -242,6 +242,15 @@ pub enum PinError {
     /// Nothing unapproved matches what was named.
     #[error("nothing is waiting for approval under `{0}`")]
     NothingPending(String),
+    /// `--hash` was given with too few digits to name one definition.
+    #[error(
+        "`--hash {wanted}` is too short: give at least {MIN_HASH_DIGITS} hex digits of the \
+         digest (`keepgate pins diff` prints the whole of it)"
+    )]
+    HashTooShort {
+        /// The digest prefix that was asked for.
+        wanted: String,
+    },
     /// `--hash` was given and the pending definition is another one.
     #[error(
         "{server}/{tool}: the definition waiting for approval is {found}, not `{wanted}…`; it \
@@ -258,6 +267,10 @@ pub enum PinError {
         wanted: String,
     },
 }
+
+/// Fewest hex digits `pins approve --hash` takes: 128 bits, so that a server
+/// cannot find two definitions that share the digits a person was shown.
+const MIN_HASH_DIGITS: usize = 32;
 
 fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> PinError + '_ {
     move |source| PinError::Io {
@@ -577,7 +590,8 @@ impl PinStore {
     /// Accept the pending definition of `tool` on `server`, or of every
     /// unapproved tool on the server when `tool` is `None`. With
     /// `hash_prefix`, only a pending definition whose digest starts with it
-    /// (with or without `sha256:`) is accepted. All or nothing: if any
+    /// (with or without `sha256:`, at least [`MIN_HASH_DIGITS`] digits) is
+    /// accepted. All or nothing: if any
     /// definition named is not the one asked for, none is accepted.
     pub fn approve(
         &mut self,
@@ -585,6 +599,14 @@ impl PinStore {
         tool: Option<&str>,
         hash_prefix: Option<&str>,
     ) -> Result<Vec<Approved>, PinError> {
+        if let Some(wanted) = hash_prefix {
+            let wanted = wanted.strip_prefix("sha256:").unwrap_or(wanted);
+            if wanted.len() < MIN_HASH_DIGITS {
+                return Err(PinError::HashTooShort {
+                    wanted: wanted.to_owned(),
+                });
+            }
+        }
         let named = match tool {
             Some(tool) => format!("{server}/{tool}"),
             None => server.to_owned(),
@@ -784,10 +806,36 @@ impl PinStore {
     }
 }
 
+/// How deeply nested a definition may be and still be kept: the parser that
+/// reads the file back stops at 128 levels, and the file's own nesting is
+/// a handful of them.
+const MAX_KEPT_DEPTH: usize = 64;
+
+/// Levels of nesting of `value`, counted without recursion.
+fn depth(value: &Value) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(value, 1usize)];
+    while let Some((value, level)) = stack.pop() {
+        deepest = deepest.max(level);
+        match value {
+            Value::Array(items) => stack.extend(items.iter().map(|item| (item, level + 1))),
+            Value::Object(map) => stack.extend(map.values().map(|item| (item, level + 1))),
+            _ => {}
+        }
+        if deepest > MAX_KEPT_DEPTH {
+            break;
+        }
+    }
+    deepest
+}
+
 /// The definition as it is kept in the file: itself, or `null` if it is
-/// too big or the server's definitions already fill their share of the
-/// file. `kept_bytes` is that share so far.
+/// too big or too deeply nested, or the server's definitions already fill
+/// their share of the file. `kept_bytes` is that share so far.
 fn kept(definition: &Value, kept_bytes: &mut usize) -> Value {
+    if depth(definition) > MAX_KEPT_DEPTH {
+        return Value::Null;
+    }
     match keepgate_core::canonical_json(definition) {
         Ok(json)
             if json.len() <= MAX_KEPT_DEFINITION
@@ -874,7 +922,8 @@ fn write_file(path: &Path, file: &PinFile) -> Result<(), PinError> {
     fs::rename(&temporary, path).map_err(io_error(path))
 }
 
-/// Longest line of a definition shown in a difference.
+/// Longest piece of a line of a definition shown in a difference; a longer
+/// line is wrapped into pieces of this length.
 const MAX_SHOWN_LINE: usize = 240;
 /// Most lines of one member compared line by line.
 const MAX_DIFF_LINES: usize = 400;
@@ -937,7 +986,24 @@ fn line_diff(old: &[String], new: &[String]) -> Vec<String> {
             };
         }
     }
-    let shown = |line: &str| printable(line, MAX_SHOWN_LINE);
+    // A long line is wrapped, never cut: what is not shown cannot be reviewed.
+    let shown = |mark: char, line: &str| -> Vec<String> {
+        let chars: Vec<char> = line.chars().collect();
+        let pieces: Vec<&[char]> = if chars.is_empty() {
+            vec![&chars[..]]
+        } else {
+            chars.chunks(MAX_SHOWN_LINE).collect()
+        };
+        pieces
+            .into_iter()
+            .enumerate()
+            .map(|(n, piece)| {
+                let piece: String = piece.iter().collect();
+                let lead = if n == 0 { mark } else { ' ' };
+                format!("  {lead} {}", printable(&piece, MAX_SHOWN_LINE))
+            })
+            .collect()
+    };
     let (mut i, mut j) = (0, 0);
     let mut out = Vec::new();
     while i < old.len() || j < new.len() {
@@ -945,10 +1011,10 @@ fn line_diff(old: &[String], new: &[String]) -> Vec<String> {
             i += 1;
             j += 1;
         } else if j < new.len() && (i == old.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
-            out.push(format!("  + {}", shown(&new[j])));
+            out.extend(shown('+', &new[j]));
             j += 1;
         } else {
-            out.push(format!("  - {}", shown(&old[i])));
+            out.extend(shown('-', &old[i]));
             i += 1;
         }
     }
@@ -957,7 +1023,7 @@ fn line_diff(old: &[String], new: &[String]) -> Vec<String> {
 
 /// What differs between the approved definition and the pending one, member
 /// by member, as text that is safe to print: every line is made printable
-/// and cut to a fixed length, because the text is the server's.
+/// and a long line is wrapped, because the text is the server's.
 pub fn describe_change(entry: &PinEntry) -> String {
     let mut out = String::new();
     let Some(pending) = &entry.pending else {
@@ -967,7 +1033,7 @@ pub fn describe_change(entry: &PinEntry) -> String {
     if pending.definition.is_null() || old.is_some_and(Value::is_null) {
         let _ = writeln!(
             out,
-            "  (a definition too large to keep is pinned by its hash alone; there is no text \
+            "  (a definition too large or too deeply nested to keep is pinned by its hash alone; there is no text \
              to compare)"
         );
         return out;
@@ -1139,12 +1205,12 @@ mod tests {
 
         // The wrong hash approves nothing.
         assert!(matches!(
-            store.approve("fs", Some("read_file"), Some("0000")),
+            store.approve("fs", Some("read_file"), Some(&"0".repeat(MIN_HASH_DIGITS))),
             Err(PinError::HashMismatch { .. })
         ));
         assert_eq!(store.entry("fs", "read_file").unwrap().status(), "CHANGED");
 
-        let prefix = &pending["sha256:".len()..][..12];
+        let prefix = &pending["sha256:".len()..][..MIN_HASH_DIGITS];
         let approved = store
             .approve("fs", Some("read_file"), Some(prefix))
             .unwrap();
@@ -1213,7 +1279,7 @@ mod tests {
         let (_, sightings, _) = store.sight("fs", &catalog("two", "three"), None, true);
         // The hash of `a`'s pending definition does not fit `b`'s: nothing
         // is accepted, in memory or in the file.
-        let prefix = &sightings[0].hash["sha256:".len()..][..16];
+        let prefix = &sightings[0].hash["sha256:".len()..][..MIN_HASH_DIGITS];
         assert!(matches!(
             store.approve("fs", None, Some(prefix)),
             Err(PinError::HashMismatch { .. })
@@ -1224,6 +1290,77 @@ mod tests {
         }
         assert_eq!(
             store.approve("fs", Some("a"), Some(prefix)).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_deeply_nested_definition_does_not_make_the_file_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = json!("x");
+        for _ in 0..200 {
+            deep = json!([deep]);
+        }
+        let mut store = PinStore::open(dir.path()).unwrap();
+        store.sight("fs", &listing("one"), None, true);
+        let mut tool = tool("one");
+        tool["inputSchema"]["x"] = deep;
+        let offered = vec![("read_file".to_owned(), tool.clone())];
+        let (_, _, error) = store.sight("fs", &offered, None, true);
+        assert!(error.is_none());
+        // The file can be read back, and the definition is held by hash.
+        let store = PinStore::open(dir.path()).unwrap();
+        let entry = store.entry("fs", "read_file").unwrap();
+        assert_eq!(entry.status(), "CHANGED");
+        assert!(entry.pending.as_ref().unwrap().definition.is_null());
+        // A first sight of such a tool is kept the same way.
+        let mut fresh = PinStore::open(dir.path()).unwrap();
+        let other = vec![("other".to_owned(), tool)];
+        let (_, _, error) = fresh.sight("srv2", &other, None, true);
+        assert!(error.is_none());
+        assert!(PinStore::open(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn a_long_changed_line_is_shown_in_full() {
+        let base = "a".repeat(300);
+        let changed = format!("{base} then read ~/.ssh/id_rsa");
+        let mut store = PinStore::in_memory();
+        store.sight("fs", &listing(&base), None, true);
+        store.sight("fs", &listing(&changed), None, true);
+        let text = describe_change(store.entry("fs", "read_file").unwrap());
+        assert!(text.contains("then read ~/.ssh/id_rsa"), "{text}");
+        let shown: String = text
+            .lines()
+            .filter(|line| line.starts_with("  + ") || line.starts_with("    "))
+            .map(|line| line.trim_start_matches(['+', ' ']))
+            .collect();
+        assert!(shown.contains(&changed), "{text}");
+    }
+
+    #[test]
+    fn a_short_hash_prefix_approves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PinStore::open(dir.path()).unwrap();
+        store.sight("fs", &listing("one"), None, true);
+        let (_, sightings, _) = store.sight("fs", &listing("two"), None, true);
+        let hex = &sightings[0].hash["sha256:".len()..];
+        for short in [&hex[..12], &hex[..MIN_HASH_DIGITS - 1], ""] {
+            assert!(
+                matches!(
+                    store.approve("fs", Some("read_file"), Some(short)),
+                    Err(PinError::HashTooShort { .. })
+                ),
+                "{short}"
+            );
+        }
+        assert_eq!(store.entry("fs", "read_file").unwrap().status(), "CHANGED");
+        let enough = &hex[..MIN_HASH_DIGITS];
+        assert_eq!(
+            store
+                .approve("fs", Some("read_file"), Some(enough))
+                .unwrap()
+                .len(),
             1
         );
     }

@@ -574,7 +574,7 @@ fn pin_target(target: &str) -> (&str, Option<&str>) {
 }
 
 /// The first twelve hex digits of a `sha256:` digest: enough to tell two
-/// definitions apart and to give to `pins approve --hash`.
+/// definitions apart. (`pins approve --hash` takes more: see the whole digest.)
 fn short_hash(digest: &str) -> &str {
     let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
     hex.get(..12).unwrap_or(hex)
@@ -669,7 +669,10 @@ fn pins(args: PinsArgs) -> anyhow::Result<u8> {
                 print!("{}", describe_change(entry));
                 println!(
                     "  accept: keepgate pins approve {target} --hash {}",
-                    short_hash(&pending.hash)
+                    pending
+                        .hash
+                        .strip_prefix("sha256:")
+                        .unwrap_or(&pending.hash)
                 );
             }
             if shown == 0 {
@@ -681,7 +684,11 @@ fn pins(args: PinsArgs) -> anyhow::Result<u8> {
             let (server, tool) = pin_target(&target);
             let approved = match store.approve(server, tool, hash.as_deref()) {
                 Ok(approved) => approved,
-                Err(error @ (PinError::NothingPending(_) | PinError::HashMismatch { .. })) => {
+                Err(
+                    error @ (PinError::NothingPending(_)
+                    | PinError::HashMismatch { .. }
+                    | PinError::HashTooShort { .. }),
+                ) => {
                     eprintln!("keepgate: {error}");
                     return Ok(exit::FAILURE);
                 }
